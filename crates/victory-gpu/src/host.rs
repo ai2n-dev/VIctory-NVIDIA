@@ -7500,6 +7500,7 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::watch::sync_line(frames);
+        crate::queue::present_line(frames);
         card_clock_line(frames, ms);
         crate::queue2::line(frames);
         crate::shadow::back_line(frames);

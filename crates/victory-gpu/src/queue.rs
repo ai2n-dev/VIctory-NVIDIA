@@ -60,11 +60,63 @@ enum Held {
     /// title can add to its end meanwhile; whatever is added stays behind
     /// this (the line is not empty), signals too.
     Running,
+    /// With [`present_queued`]: the title's present (its number), in every
+    /// queue's line. A line stands at it until every line does; then what
+    /// the lines held before it has been sent (forced as a present forces,
+    /// [`forces`]) and the present runs ([`run_present`]).
+    Present(u64),
 }
 
 /// The queues that hold something (their addresses).
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Every live queue (their addresses): a queued present goes into each
+/// one's line ([`present_queued`]). Taken before a line and before
+/// [`WAITING`] and [`PRESENTS`], never while one of them is held.
+#[cfg(windows)]
+static QUEUES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// A present the title made and the queues have not run yet
+/// ([`present_queued`]).
+#[cfg(windows)]
+struct Queued {
+    number: u64,
+    /// The plane's first resource (a reference of ours), or null.
+    resource: usize,
+    /// When the title called it.
+    at: std::time::Instant,
+}
+
+#[cfg(windows)]
+struct Presents {
+    /// The one queued and not yet taken from the lines (at most one: the
+    /// title waits for it before it queues the next).
+    pending: Option<Queued>,
+    /// Presents queued so far, and run so far.
+    queued: u64,
+    done: u64,
+}
+
+#[cfg(windows)]
+static PRESENTS: std::sync::Mutex<Presents> = std::sync::Mutex::new(Presents { pending: None, queued: 0, done: 0 });
+/// Notified when a queued present has run.
+#[cfg(windows)]
+static PRESENT_RAN: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Counters of the line "present queue per frame:" ([`present_line`]):
+/// 0 µs the title waited in a present for the present before it, 1 such
+/// presents, 2 µs from a queued present's call to its run, 3 presents run
+/// from the lines, 4 submission parts the lines held when a present was
+/// queued, 5 µs the submitting thread stood idle, 6 µs title waits at frame
+/// events, page mappings and blocking fence waits for a queued present.
+#[cfg(windows)]
+static PRESENT_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The submitting thread ([`worker`]) is gone (it panicked): whoever
+/// waits for a queued present runs the lines itself.
+#[cfg(windows)]
+static WORKER_GONE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -375,16 +427,296 @@ fn wake() {
 /// to run, each time something was added or a fence moved.
 #[cfg(windows)]
 fn worker() {
+    struct Gone;
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            WORKER_GONE.store(true, Ordering::Release);
+            let _p = lock(&PRESENTS);
+            PRESENT_RAN.notify_all();
+        }
+    }
+    let _gone = Gone;
     loop {
         {
             let mut work = lock(&WORK.0);
+            let idle = std::time::Instant::now();
             while !*work {
                 work = WORK.1.wait(work).unwrap_or_else(|e| e.into_inner());
             }
             *work = false;
+            PRESENT_STATS[5].fetch_add(idle.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         release_held_now(false);
     }
+}
+
+/// Whether the title's present is queued behind what its frame submitted
+/// and runs on the submitting thread ([`worker`]) when that is sent, while
+/// the title goes on with the next frame (`VICTORY_PRESENT_QUEUED=1`; off
+/// by default; only with [`behind`] and the present sent ahead,
+/// `crate::host::late_free_present`, both of which the default relay
+/// gives; off while frames are captured or listed).
+///
+/// Why: with [`behind`] alone the title's present waited for our thread
+/// to prepare and send every submission of the frame (135 of 155 ms a
+/// frame in `lock`, profile of 2026-11-25): the title built frame N+1 only
+/// after frame N was sent, and our thread stood idle while it did.
+///
+/// What a present did, and where it is now:
+/// * what the queues hold before it runs first, in order, and what is
+///   still held then is forced ([`forces`]): the queued present
+///   ([`Held::Present`]) is in every queue's line, a line stands at it,
+///   and when nothing else moves the lines are forced up to it, never
+///   past it ([`release_held_now`]); what the title gives the queues after
+///   the call stays behind it;
+/// * fences: a signal the title gives a queue after the call is held
+///   behind the present (the line is not empty), so it is set after the
+///   frame before it has been sent, as before; nothing is signalled at a
+///   present itself;
+/// * the frame counter (`frames_presented`, the frame's statistics
+///   and log lines, captures) moves when the present runs, on our thread:
+///   the submissions of frame N are prepared with the counter as before;
+///   the frame number (`crate::frame::current`) seen by the thread that
+///   prepares is the one of the present's call while it is queued;
+/// * back-pressure: the title never runs more than one frame ahead. A
+///   present waits for the present before it to have run (not for what
+///   was given after it), and so do the things that the console orders
+///   behind the card's work or that tell the title a frame is done: page
+///   mapping updates (`copy_page_mappings`, which run at once), frame
+///   events other than the origin (a flip follows the frame's work on the
+///   console), blocking fence waits, and every submission of ours that
+///   waits (`before_sync` runs the lines through the present).
+///
+/// What it assumes beyond [`behind`]: title memory a submission of frame
+/// N reads may now be rewritten by the title in frame N+1, before our
+/// thread prepares it, only where the console lets the card read it then
+/// too: there the card runs frame N while the title builds frame N+1, and
+/// the title learns that it is done only from fences, bottom-of-pipe
+/// writes and frame events, all of which come after it is prepared here.
+#[cfg(windows)]
+pub(crate) fn present_queued() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !std::env::var_os("VICTORY_PRESENT_QUEUED").is_some_and(|v| v == "1") {
+            return false;
+        }
+        let capture = ["VICTORY_CAPTURE", "VICTORY_CAPTURE_FRAMES", "VICTORY_CAPTURE_WORLD", "VICTORY_CAPTURE_WORLD_ALSO"]
+            .iter()
+            .any(|v| std::env::var_os(v).is_some());
+        let on = behind() && crate::host::late_free_present() && !capture;
+        if on {
+            crate::frame::before_events(event_waits_for_present);
+            tracing::info!("the title's present is queued behind its frame's submissions (VICTORY_PRESENT_QUEUED=1)");
+        } else {
+            tracing::warn!(
+                async_submit = behind(),
+                present_sent_ahead = crate::host::late_free_present(),
+                capture,
+                "VICTORY_PRESENT_QUEUED=1 does nothing here: it needs VICTORY_ASYNC_SUBMIT=1, the present sent ahead and no frame captures"
+            );
+        }
+        on
+    })
+}
+
+/// Waits (at most `timeout_ms`) until every queued present has run:
+/// whether they have. Counted in `PRESENT_STATS[stat]` (µs).
+#[cfg(windows)]
+fn wait_for_presents(timeout_ms: u32, stat: usize) -> bool {
+    let started = std::time::Instant::now();
+    let limit = std::time::Duration::from_millis(u64::from(timeout_ms));
+    let mut presents = lock(&PRESENTS);
+    if presents.done >= presents.queued {
+        return true;
+    }
+    let ran = loop {
+        if WORKER_GONE.load(Ordering::Acquire) {
+            // Nobody else runs the lines: this thread does.
+            drop(presents);
+            release_held_now(false);
+            presents = lock(&PRESENTS);
+            if presents.done >= presents.queued {
+                break true;
+            }
+        }
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break false;
+        }
+        presents = PRESENT_RAN
+            .wait_timeout(presents, left.min(std::time::Duration::from_millis(50)))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        if presents.done >= presents.queued {
+            break true;
+        }
+    };
+    drop(presents);
+    PRESENT_STATS[stat].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    ran
+}
+
+/// A wait of the title for a frame event other than the origin
+/// (`crate::frame::wait`): first the queued present, if any.
+#[cfg(windows)]
+fn event_waits_for_present(timeout_ms: u32) -> bool {
+    wait_for_presents(timeout_ms, 6)
+}
+
+/// With [`present_queued`]: before something the title does at once that
+/// the console orders behind the frame before (see there), the queued
+/// present runs.
+#[cfg(windows)]
+pub(crate) fn wait_for_queued_present() {
+    if present_queued() {
+        wait_for_presents(u32::MAX, 6);
+    }
+}
+
+/// The present the title calls is queued ([`present_queued`]): first the
+/// one before it has run (back-pressure), then this one goes into every
+/// queue's line, and the submitting thread is woken. `resource` is the
+/// plane's first resource or null.
+#[cfg(windows)]
+fn queue_present(resource: This) {
+    if !resource.is_null() {
+        // Kept until the present has run: the title may let it go first.
+        object::add_ref(resource);
+    }
+    enqueue_present(resource);
+    release_held(false);
+}
+
+/// [`queue_present`] but for the waking: the present before has run, then
+/// this one goes into every queue's line. Its number.
+#[cfg(windows)]
+fn enqueue_present(resource: This) -> u64 {
+    {
+        let presents = lock(&PRESENTS);
+        let ahead = presents.done < presents.queued;
+        drop(presents);
+        if ahead {
+            PRESENT_STATS[1].fetch_add(1, Ordering::Relaxed);
+            wait_for_presents(u32::MAX, 0);
+        }
+    }
+    let queues = lock(&QUEUES);
+    let number = {
+        let mut presents = lock(&PRESENTS);
+        presents.queued += 1;
+        let number = presents.queued;
+        presents.pending = Some(Queued {
+            number,
+            resource: resource as usize,
+            at: std::time::Instant::now(),
+        });
+        crate::frame::present_queued_in(crate::frame::begun());
+        number
+    };
+    let mut parts = 0;
+    for &q in queues.iter() {
+        // SAFETY: a live queue (released ones leave the list).
+        let mut held = lock(unsafe { &(*(q as *const Queue)).held });
+        parts += held.iter().filter(|h| matches!(h, Held::Run(..))).count() as u64;
+        held.push(Held::Present(number));
+    }
+    PRESENT_STATS[4].fetch_add(parts, Ordering::Relaxed);
+    if queues.is_empty() {
+        drop(queues);
+        // No line to stand in (not reached: a present is a queue's).
+        let _ = run_present(number);
+        return number;
+    }
+    let mut waiting = lock(&WAITING);
+    for &q in queues.iter() {
+        if !waiting.contains(&q) {
+            waiting.push(q);
+        }
+    }
+    number
+}
+
+/// Runs the queued present `number` if every queue's line stands at it
+/// (or has none): takes it from the lines and does what a present does
+/// once the queues have run ([`present_now`]). Whether it ran. Called by
+/// the one releaser ([`release_held_now`]).
+#[cfg(windows)]
+fn run_present(number: u64) -> bool {
+    let queued = {
+        let queues = lock(&QUEUES);
+        let lines: Vec<&std::sync::Mutex<Vec<Held>>> = queues
+            .iter()
+            // SAFETY: live queues (released ones leave the list).
+            .map(|&q| unsafe { &(*(q as *const Queue)).held })
+            .collect();
+        let at_it = |held: &Vec<Held>| matches!(held.first(), Some(&Held::Present(n)) if n == number);
+        if !lines.iter().all(|line| {
+            let held = lock(line);
+            held.is_empty() || at_it(&held)
+        }) {
+            return false;
+        }
+        for (line, &q) in lines.iter().zip(queues.iter()) {
+            let mut held = lock(line);
+            if at_it(&held) {
+                held.remove(0);
+            }
+            if held.is_empty() {
+                lock(&WAITING).retain(|&w| w != q);
+            }
+        }
+        let mut presents = lock(&PRESENTS);
+        let queued = presents.pending.take_if(|p| p.number == number);
+        // Before the title can queue the next one (it waits for `done`).
+        crate::frame::present_ran();
+        queued
+    };
+    let resource = queued.as_ref().map_or(0, |q| q.resource) as This;
+    if let Some(q) = &queued {
+        PRESENT_STATS[2].fetch_add(q.at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        PRESENT_STATS[3].fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    tests::trace(format!("present {number}"));
+    present_now(resource);
+    if !resource.is_null() {
+        // Ours, taken in `queue_present`.
+        object::release_through_table(resource);
+    }
+    let mut presents = lock(&PRESENTS);
+    presents.done = presents.done.max(number);
+    PRESENT_RAN.notify_all();
+    true
+}
+
+/// The present queued and not yet run, if any.
+#[cfg(windows)]
+fn pending_present() -> Option<u64> {
+    lock(&PRESENTS).pending.as_ref().map(|p| p.number)
+}
+
+/// The line "present queue per frame:" (with [`behind`]), beside the
+/// frame line's others; `frames` presented since the last.
+#[cfg(windows)]
+pub(crate) fn present_line(frames: f64) {
+    if !behind() {
+        return;
+    }
+    let s: Vec<u64> = PRESENT_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    let per = |v: u64| v as f64 / frames.max(1.0);
+    let ran = s[3].max(1) as f64;
+    tracing::info!(
+        "present queue per frame: the title waited {:.1} ms in {:.2} presents for the present before it, {:.1} ms at frame events, \
+         page mappings and fence waits for it; a present ran {:.1} ms after its call, the lines holding {:.1} submission parts at \
+         the call; the submitting thread stood idle {:.1} ms (VICTORY_PRESENT_QUEUED {})",
+        per(s[0]) / 1000.0,
+        per(s[1]),
+        per(s[6]) / 1000.0,
+        s[2] as f64 / ran / 1000.0,
+        s[4] as f64 / ran,
+        per(s[5]) / 1000.0,
+        if present_queued() { "on" } else { "off" }
+    );
 }
 
 #[cfg(windows)]
@@ -412,14 +744,42 @@ fn release_held_now(all: bool) {
     }
     let _one = lock(&RELEASING);
     let was_here = RELEASING_HERE.replace(true);
-    struct Leave(bool);
+    // (What the frame counter says to this thread: `crate::frame::current`.)
+    let was_preparing = crate::frame::preparing(true);
+    struct Leave(bool, bool);
     impl Drop for Leave {
         fn drop(&mut self) {
             RELEASING_HERE.set(self.0);
+            crate::frame::preparing(self.1);
         }
     }
-    let _leave = Leave(was_here);
+    let _leave = Leave(was_here, was_preparing);
     loop {
+        if drain(all, false) {
+            continue;
+        }
+        // Nothing moves any more. A queued present ([`present_queued`])
+        // runs now, as the title's present did: what is still held before
+        // it is forced first ([`forces`]), never what was given after it.
+        let Some(number) = pending_present() else {
+            break;
+        };
+        if forces() {
+            while drain(true, true) {}
+        }
+        if !run_present(number) {
+            break;
+        }
+    }
+}
+
+/// One pass of [`release_held_now`] over the waiting queues: each line run
+/// as far as it may (`all`: forced), never past a queued present. `open`:
+/// a forced part is prepared and sent with its line open, as an unforced
+/// one is with [`behind`]. Whether anything moved.
+#[cfg(windows)]
+fn drain(all: bool, open: bool) -> bool {
+    {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
@@ -432,7 +792,7 @@ fn release_held_now(all: bool) {
                 // force (`crate::watch::epoch_moves`).
                 let (mut by_memory, mut forced) = (false, false);
                 match held.first() {
-                    None | Some(Held::Running) => break,
+                    None | Some(Held::Running) | Some(Held::Present(_)) => break,
                     Some(&Held::Wait(fence, value))
                         if (!all || crate::watch::burst()) && crate::fence::completed(fence as This) < value =>
                     {
@@ -507,7 +867,7 @@ fn release_held_now(all: bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            if behind() && !all {
+                            if behind() && (!all || open) {
                                 // The line is open while this part is
                                 // prepared and sent: only this thread takes
                                 // from its head (one releaser at a time).
@@ -552,10 +912,14 @@ fn release_held_now(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
+                        #[cfg(test)]
+                        tests::trace(format!("signal {fence:#x} {value}"));
                         if !crate::host::late_signal(fence, value) {
                             crate::fence::set(fence as This, value);
                         }
                     }
+                    // (Not reached: a line stands at it, above.)
+                    Held::Present(_) => {}
                 }
                 moved = true;
             }
@@ -563,9 +927,7 @@ fn release_held_now(all: bool) {
                 lock(&WAITING).retain(|&w| w != q);
             }
         }
-        if !moved {
-            break;
-        }
+        moved
     }
 }
 
@@ -630,7 +992,24 @@ pub(crate) extern "system" fn create(
         #[cfg(windows)]
         held: Default::default(),
     });
-    object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
+    let hr = object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out);
+    #[cfg(windows)]
+    if hr == S_OK
+        // SAFETY: checked by the result: the title's out pointer, written.
+        && let made = unsafe { *out }
+        && !made.is_null()
+    {
+        let mut queues = lock(&QUEUES);
+        // A present queued before the queue was made: what the title gives
+        // it now is of the next frame, behind that present.
+        if let Some(number) = pending_present() {
+            // SAFETY: the queue just made.
+            lock(&unsafe { &*made.cast::<Queue>() }.held).push(Held::Present(number));
+            lock(&WAITING).push(made as usize);
+        }
+        queues.push(made as usize);
+    }
+    hr
 }
 
 /// The console's queue description: an engine or pipe and a queue on it
@@ -678,6 +1057,7 @@ extern "system" fn release(this: This) -> u32 {
     let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
     if left == 0 {
+        lock(&QUEUES).retain(|&q| q != this as usize);
         lock(&WAITING).retain(|&q| q != this as usize);
     }
     left
@@ -957,6 +1337,13 @@ extern "system" fn present(
     crate::watch::epoch_moves(crate::watch::MOVED_BY_PRESENT);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::profile::frame();
+    // Queued behind the frame's submissions, run by our thread once they
+    // are sent; the title goes on (`VICTORY_PRESENT_QUEUED=1`).
+    #[cfg(windows)]
+    if present_queued() && crate::host::host().is_some() {
+        queue_present(plane_resource(planes, plane_parameters));
+        return S_OK;
+    }
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
@@ -978,6 +1365,29 @@ extern "system" fn present(
     // its fence: a wait is not kept across frames.
     #[cfg(windows)]
     release_held(forces());
+    present_now(plane_resource(planes, plane_parameters));
+    S_OK
+}
+
+/// The resource a present shows: the first plane's first, or null.
+fn plane_resource(planes: u32, plane_parameters: *const Plane) -> This {
+    if planes > 0
+        // SAFETY: the title passes `planes` plane descriptions.
+        && let Some(plane) = unsafe { plane_parameters.as_ref() }
+        && plane.count > 0
+        && !plane.resources.is_null()
+    {
+        // SAFETY: the plane lists `count` resources.
+        unsafe { *plane.resources }
+    } else {
+        std::ptr::null()
+    }
+}
+
+/// What a present does once the queues have run what was given before it:
+/// counts the frame and shows `resource` (null: nothing). On the title's
+/// thread, or with [`present_queued`] on the thread that runs the lines.
+fn present_now(resource: This) {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1015,13 +1425,7 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
+    if !resource.is_null()
         && let Some(texture) = crate::resource::host_resource(resource)
         && let Some(host) = crate::host::host()
     {
@@ -1036,8 +1440,7 @@ extern "system" fn present(
         let _ = shown;
     }
     #[cfg(not(windows))]
-    let _ = (planes, plane_parameters);
-    S_OK
+    let _ = resource;
 }
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
@@ -1108,6 +1511,10 @@ extern "system" fn copy_page_mappings(
     pool_pages: u32,
     _flags: u32,
 ) -> HRESULT {
+    // A queue's operation on the console, behind the frame before: with a
+    // present queued, that frame is sent first (`VICTORY_PRESENT_QUEUED`).
+    #[cfg(windows)]
+    wait_for_queued_present();
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
@@ -1201,7 +1608,7 @@ static FUNCTIONS: Table<36> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::object::slot;
 
@@ -1218,8 +1625,235 @@ mod tests {
         }
     }
 
+    /// Tests that make queues or queue presents take it: a queued present
+    /// goes into every live queue's line.
+    pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the lines ran, in order, while a test follows them.
+    static TRACE: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+    pub(super) fn trace(what: String) {
+        if let Some(t) = TRACE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            t.push(what);
+        }
+    }
+
+    fn follow() {
+        *TRACE.lock().unwrap() = Some(Vec::new());
+    }
+
+    fn traced() -> Vec<String> {
+        TRACE.lock().unwrap().take().unwrap_or_default()
+    }
+
+    /// With `VICTORY_ASYNC_SUBMIT=1` a thread of ours runs the lines when
+    /// woken; these tests run them themselves.
+    fn skipped() -> bool {
+        let on = behind();
+        if on {
+            eprintln!("skipped: VICTORY_ASYNC_SUBMIT=1 runs the queues' lines on a thread of its own");
+        }
+        on
+    }
+
+    fn new_queue() -> This {
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        q
+    }
+
+    fn new_fence() -> This {
+        let mut f = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), S_OK);
+        f
+    }
+
+    fn value(f: This) -> u64 {
+        crate::fence::completed(f)
+    }
+
+    fn signaled(f: This, v: u64) -> String {
+        format!("signal {:#x} {v}", f as usize)
+    }
+
+    fn position(trace: &[String], what: &str) -> usize {
+        trace.iter().position(|t| t == what).unwrap_or_else(|| panic!("{what} not in {trace:?}"))
+    }
+
+    /// Every present queued so far runs (forced), and the test's queues go.
+    fn finish(queues: &[This]) {
+        release_held_now(false);
+        crate::host::settle_for_present();
+        let p = lock(&PRESENTS);
+        assert_eq!(p.done, p.queued);
+        assert!(p.pending.is_none());
+        drop(p);
+        for &q in queues {
+            assert!(lock(&queue(q).held).is_empty());
+            assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
+        }
+    }
+
+    /// A queued present runs after everything given to the queues before
+    /// it, with what was still held then forced (the wait for `w` is never
+    /// met); what is given after it, to any queue, even one made after the
+    /// call, waits behind it, so its fences are not set before the present
+    /// has run; and it forces nothing given after it.
+    #[cfg(windows)]
+    #[test]
+    fn queued_present_runs_behind_its_frame_and_ahead_of_the_next() {
+        let _one = test_lock();
+        if skipped() {
+            return;
+        }
+        let (q1, q2) = (new_queue(), new_queue());
+        let [w, a, b, c, d, e, w2] = [(); 7].map(|_| new_fence());
+        // Frame N: q1 waits for w (never signalled), then signals a.
+        assert_eq!(wait(q1, w, 1), S_OK);
+        assert_eq!(signal(q1, a, 1), S_OK);
+        assert_eq!(value(a), 0, "held behind the wait");
+        follow();
+        let number = enqueue_present(std::ptr::null());
+        // Frame N+1, before the present has run.
+        assert_eq!(signal(q1, b, 1), S_OK);
+        assert_eq!(signal(q2, c, 1), S_OK);
+        let q3 = new_queue();
+        assert_eq!(signal(q3, e, 1), S_OK);
+        lock(&queue(q2).held).push(Held::Wait(w2 as usize, 5));
+        assert_eq!(signal(q2, d, 1), S_OK);
+        for f in [a, b, c, d, e] {
+            assert_eq!(value(f), 0, "no fence is set before the present has run");
+        }
+        // Our thread's turn: frame N is forced, the present runs, then
+        // frame N+1 as far as it may (the wait for w2 is not forced).
+        release_held_now(false);
+        // (Signals behind flights other tests left in the air are set
+        // when those land.)
+        crate::host::settle_for_present();
+        let t = traced();
+        let present = position(&t, &format!("present {number}"));
+        assert!(position(&t, &signaled(a, 1)) < present, "{t:?}");
+        for f in [b, c, e] {
+            assert!(position(&t, &signaled(f, 1)) > present, "{t:?}");
+            assert_eq!(value(f), 1);
+        }
+        assert_eq!(value(a), 1);
+        assert_eq!(value(d), 0, "a wait after the present is not forced by it");
+        assert!(matches!(lock(&queue(q2).held).first(), Some(&Held::Wait(f, 5)) if f == w2 as usize));
+        // The next present forces it.
+        follow();
+        let next = enqueue_present(std::ptr::null());
+        finish(&[q1, q2, q3]);
+        let t = traced();
+        assert!(position(&t, &signaled(d, 1)) < position(&t, &format!("present {next}")), "{t:?}");
+    }
+
+    /// The title is never more than one frame ahead: a present waits while
+    /// the one before it has not run, and goes on once it has, whatever
+    /// the lines hold behind it.
+    #[cfg(windows)]
+    #[test]
+    fn queued_present_waits_for_the_present_before_it_only() {
+        let _one = test_lock();
+        if skipped() {
+            return;
+        }
+        let q = new_queue();
+        let [w, x] = [(); 2].map(|_| new_fence());
+        let first = enqueue_present(std::ptr::null());
+        // Frame N+1 holds a wait nothing meets, then a signal.
+        lock(&queue(q).held).push(Held::Wait(w as usize, 1));
+        assert_eq!(signal(q, x, 1), S_OK);
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let title = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let second = enqueue_present(std::ptr::null());
+                done.store(true, Ordering::SeqCst);
+                (second, std::time::Instant::now())
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!done.load(Ordering::SeqCst), "the second present waited for the first");
+        assert_eq!(value(x), 0);
+        // Only the first present is run (the line stands at the wait).
+        let running = std::time::Instant::now();
+        assert!(run_present_alone(first));
+        let (second, went_on) = title.join().unwrap();
+        assert_eq!(second, first + 1);
+        assert!(went_on >= running, "the second present went on only once the first ran");
+        assert_eq!(value(x), 0, "behind the wait, forced only at the second present");
+        finish(&[q]);
+        assert_eq!(value(x), 1);
+    }
+
+    /// The title's call itself, with the switch on (`VICTORY_ASYNC_SUBMIT=1
+    /// VICTORY_PRESENT_QUEUED=1`, else it does nothing): the present runs on
+    /// our thread behind what was given before it, ahead of what was given
+    /// after it, and the next present waits for it.
+    #[cfg(windows)]
+    #[test]
+    fn queued_present_through_the_title_call_on_our_thread() {
+        let _one = test_lock();
+        if !present_queued() || crate::host::host().is_none() {
+            eprintln!("skipped: needs VICTORY_ASYNC_SUBMIT=1 VICTORY_PRESENT_QUEUED=1 and a host device");
+            return;
+        }
+        let q = new_queue();
+        let [w, a, b] = [(); 3].map(|_| new_fence());
+        follow();
+        assert_eq!(wait(q, w, 1), S_OK);
+        assert_eq!(signal(q, a, 1), S_OK);
+        let after = lock(&PRESENTS).queued + 1;
+        assert_eq!(present(q, 0, std::ptr::null(), std::ptr::null()), S_OK);
+        assert_eq!(signal(q, b, 1), S_OK);
+        // The next present waits for this one; then everything has run.
+        assert_eq!(present(q, 0, std::ptr::null(), std::ptr::null()), S_OK);
+        assert!(lock(&PRESENTS).done >= after);
+        assert!(wait_for_presents(10_000, 6));
+        crate::host::settle_for_present();
+        let t = traced();
+        let ran = position(&t, &format!("present {after}"));
+        assert!(position(&t, &signaled(a, 1)) < ran, "{t:?}");
+        assert!(position(&t, &signaled(b, 1)) > ran, "{t:?}");
+        assert!(position(&t, &format!("present {}", after + 1)) > position(&t, &signaled(b, 1)), "{t:?}");
+        assert_eq!((value(a), value(b)), (1, 1));
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
+    }
+
+    /// Runs present `number` with the lines forced up to it, as the
+    /// releaser does, and nothing after it.
+    fn run_present_alone(number: u64) -> bool {
+        while drain(true, true) {}
+        run_present(number)
+    }
+
+    /// While a present is queued, the thread that prepares sees the frame
+    /// of its call; the title, the frame begun last.
+    #[cfg(windows)]
+    #[test]
+    fn queued_present_keeps_the_frame_of_its_call_for_the_preparing_thread() {
+        let _one = test_lock();
+        let begun = crate::frame::begun();
+        crate::frame::present_queued_in(begun + 7);
+        assert_eq!(crate::frame::current(), begun, "the title's view");
+        let was = crate::frame::preparing(true);
+        assert_eq!(crate::frame::current(), begun + 7);
+        crate::frame::present_ran();
+        assert_eq!(crate::frame::current(), begun);
+        crate::frame::preparing(was);
+    }
+
     #[test]
     fn queue_signals_complete_at_once() {
+        #[cfg(windows)]
+        let _one = test_lock();
         let null = std::ptr::null();
         let desc = QueueDesc {
             kind: 0,

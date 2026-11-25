@@ -358,6 +358,14 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
     table
 }
 
+/// Releases a reference to `object` through its own table (whatever kind
+/// of object it is): what is left.
+pub(crate) fn release_through_table(object: This) -> u32 {
+    // SAFETY: `object` is ours; slot 2 of every table is its release.
+    let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*object).functions.add(2)) };
+    f(object)
+}
+
 #[cfg(test)]
 pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
     // SAFETY: `object` is ours and its table has the slot.
