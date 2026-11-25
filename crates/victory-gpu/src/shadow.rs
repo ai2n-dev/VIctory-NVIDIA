@@ -2614,6 +2614,15 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // EXPERIMENT, not a mode to play with: `VICTORY_NO_COPY_BACK=1` declares nothing as
+        // shader-written, so nothing is compared, fetched or landed and no flight holds a
+        // range. It measures the upper bound of what the whole copy-back costs a frame. The
+        // picture is wrong with it: the title never sees what shaders wrote, and a refresh
+        // copies title bytes over shader results on the card.
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("VICTORY_NO_COPY_BACK").is_some_and(|v| v == "1")) {
+            return;
+        }
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
