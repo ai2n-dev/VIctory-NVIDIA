@@ -146,7 +146,9 @@ fn heap_sync_batch() -> bool {
 /// `VICTORY_RECORD_FAST=1` (off by default): the recording threads' ways
 /// around locks that change what waits for what, for an A/B of their cost:
 /// host slots made from the record the title has there now are answered
-/// without the heap's lock (`host::HostHeap::mirror`, its `published`).
+/// without the heap's lock (`host::HostHeap::mirror`, its `published`),
+/// and the list of shader-visible heaps is shared by its readers
+/// ([`heaps_read`]).
 pub(crate) fn record_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RECORD_FAST").is_some_and(|v| v == "1"))
@@ -177,9 +179,19 @@ impl std::ops::Deref for HeapsRead {
     }
 }
 
+///
+/// `VICTORY_RECORD_FAST` shares it too: the pass over copied pages then no
+/// longer holds back the title's `Create*View` calls into shader-visible
+/// heaps ([`shader_slot`], 48 to 57 ms a frame of the recording threads'
+/// waits, summed) nor lists giving back dynamic slots. Nothing taken under
+/// the list needs it alone: a view the title makes during the pass is
+/// mirrored from the record the slot holds then (`HostHeap::mirror` reads
+/// the slot, not the pass's copy of the page), under the heap's own locks,
+/// as the draws' mirroring already runs beside the pass; heaps are still
+/// added and removed alone.
 #[cfg(windows)]
 fn heaps_read() -> HeapsRead {
-    if heap_sync_batch() {
+    if heap_sync_batch() || record_fast() {
         HeapsRead::Shared(SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()))
     } else {
         HeapsRead::Alone(heaps_alone())
@@ -350,7 +362,8 @@ fn changed_slots(
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = heaps_alone();
+    // (Only read: alone without `heaps_read`'s sharing, as it was.)
+    let heaps = heaps_read();
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
@@ -1274,6 +1287,93 @@ mod tests {
         assert_eq!(increment_size(null, 9), 0);
         let bad = HeapDesc { kind: 9, ..desc };
         assert_eq!(create(bad, none, &mut h), E_INVALIDARG);
+    }
+
+    /// Views the title makes into a placed shader-visible heap, and records
+    /// it copies in as bytes, while the pass over copied pages runs on
+    /// another thread (with `VICTORY_RECORD_FAST` both hold the list of
+    /// heaps at once): nothing waits for ever, and after one more pass
+    /// every slot written is made, from the record it holds.
+    #[cfg(windows)]
+    #[test]
+    fn warp_views_made_while_the_pass_runs_are_mirrored() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const SLOTS: usize = 64;
+        // SAFETY: a plain allocation of ours, freed at the end.
+        let memory = unsafe {
+            VirtualAlloc(std::ptr::null(), crate::watch::PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: SAMPLERS,
+            count: SLOTS as u32,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: (SLOTS * 16) as u64,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        let Some(host) = heap(h).host() else {
+            eprintln!("descriptor tests: skipped, no host device");
+            return;
+        };
+        let base = memory as u64;
+        let mut elsewhere = [[0u64; 2]; 3];
+        for (k, filter) in [(0usize, 21u32), (1, 5), (2, 0)] {
+            let sampler = [filter, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, elsewhere[k].as_mut_ptr() as u64);
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    sync_heaps();
+                }
+            });
+            let began = std::time::Instant::now();
+            let mut n = 3usize;
+            while began.elapsed() < std::time::Duration::from_millis(300) {
+                n = n.wrapping_mul(1103515245).wrapping_add(12345);
+                let i = (n >> 8) % SLOTS;
+                let filter = [21u32, 5, 0][(n >> 4) % 3];
+                if i % 2 == 0 {
+                    // Through the device method (mirrored at once).
+                    let sampler = [filter, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+                    create_sampler(std::ptr::null(), &sampler, base + 16 * i as u64);
+                } else {
+                    // Copied in as bytes (left to the pass).
+                    // SAFETY: slot `i` of the heap's memory, a record of ours.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            elsewhere[(n >> 4) % 3].as_ptr().cast::<u8>(),
+                            (base + 16 * i as u64) as *mut u8,
+                            16,
+                        )
+                    };
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        sync_heaps();
+        for i in 0..SLOTS {
+            let handle = base + 16 * i as u64;
+            if view(handle).is_none() {
+                continue;
+            }
+            assert!(host.made(i as u32), "slot {i} holds a view and is not made");
+            assert_ne!(host.published_agrees(i as u32), Some(false), "slot {i}");
+            // Made from the record it holds: mirroring it again makes nothing.
+            assert!(host.mirror(i as u32, handle, false).is_some());
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
     /// A descriptor copied into a placed heap as bytes is mirrored before
