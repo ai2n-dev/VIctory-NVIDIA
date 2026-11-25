@@ -175,7 +175,7 @@ pub(crate) fn slow_asks() -> [u64; 3] {
 /// otherwise (title memory remapped, written behind the guards, written by a
 /// step of ours that does not say where); writes of ours noted; and the
 /// epoch's moves by cause ([`MOVED_BY_SUBMIT`]..).
-pub(crate) static SYNC: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+pub(crate) static SYNC: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 pub(crate) const SYNC_EXECUTES: usize = 0;
 const SYNC_GUARDS: usize = 1;
 const SYNC_QUERIES: usize = 2;
@@ -195,6 +195,9 @@ pub(crate) const MOVED_BY_PRESENT: usize = 11;
 pub(crate) const MOVED_BY_SIGNAL: usize = 12;
 pub(crate) const MOVED_BY_WAIT: usize = 13;
 pub(crate) const MOVED_BY_FORCE: usize = 14;
+/// With `VICTORY_REFRESH_EDGES=1`: bytes of pages only partly in their
+/// range that the copy's notes of such parts found current, and left.
+pub(crate) const SYNC_EDGE_LEFT: usize = 15;
 
 /// Adds `n` to [`SYNC`]'s place `at`.
 pub(crate) fn count(at: usize, n: u64) {
@@ -209,12 +212,14 @@ pub(crate) fn sync_line(frames: f64) {
         .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "memory sync per frame: {:.1} title submit calls; {:.0} guard calls, {:.0} VirtualQuery and {:.0} VirtualProtect \
-         calls by the guards; {:.2} MB refreshed of pages only partly in their range (never noted copied)",
+         calls by the guards; {:.2} MB refreshed of pages only partly in their range (never noted copied); \
+         {:.2} MB of such parts found current by the copy's notes of them and left (VICTORY_REFRESH_EDGES=1)",
         s[SYNC_EXECUTES],
         s[SYNC_GUARDS],
         s[SYNC_QUERIES],
         s[SYNC_PROTECTS],
         s[SYNC_EDGE_BYTES] / 1e6,
+        s[SYNC_EDGE_LEFT] / 1e6,
     );
     if burst() {
         tracing::info!(
