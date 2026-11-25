@@ -2377,14 +2377,81 @@ struct Flight {
 /// The frame a flight sent now belongs to and its place among that
 /// frame's flights.
 fn flight_place() -> (u64, u32) {
-    static PLACE: Mutex<(u64, u32)> = Mutex::new((0, 0));
     let frame = crate::queue::frames_presented();
-    let mut place = PLACE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut place = FLIGHT_PLACE.lock().unwrap_or_else(|e| e.into_inner());
     if place.0 != frame {
         *place = (frame, 0);
     }
     place.1 += 1;
     (frame, place.1 - 1)
+}
+
+/// [`flight_place`]'s frame and the flights sent in it so far.
+static FLIGHT_PLACE: Mutex<(u64, u32)> = Mutex::new((0, 0));
+
+/// The frame now and the place a flight sent now would take in it (the
+/// flights sent in the frame so far), leaving it as it is.
+fn flight_place_now() -> (u64, u32) {
+    let frame = crate::queue::frames_presented();
+    let place = FLIGHT_PLACE.lock().unwrap_or_else(|e| e.into_inner());
+    (frame, if place.0 == frame { place.1 } else { 0 })
+}
+
+/// Counter C1 (`relay waits split per frame:`): each [`relay_wait`] cut in
+/// two, since the last frame line: microseconds until the host's fence
+/// reached the line's target as it was when the wait began, microseconds
+/// after that (the relay landing what the card had run), and the waits.
+/// A wait that began with the fence there already is all tail.
+static RELAY_SPLIT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Counter C1: where in their frame the waits of [`relay_wait`] came, as
+/// (place, why): the place is the flights sent in the frame before the
+/// wait began ([`flight_place_now`]), so the submission being prepared
+/// when it was one. The frame being counted, and the last frame done.
+struct SettlePlaces {
+    frame: u64,
+    now: Vec<(u32, usize)>,
+    last: Vec<(u32, usize)>,
+    /// Since the last frame line: waits and their places summed.
+    waits: u64,
+    places: u64,
+}
+
+static SETTLE_PLACES: Mutex<SettlePlaces> = Mutex::new(SettlePlaces {
+    frame: 0,
+    now: Vec::new(),
+    last: Vec::new(),
+    waits: 0,
+    places: 0,
+});
+
+/// A [`relay_wait`] for `why` begins: its place in the frame is noted.
+fn settle_place(why: usize) {
+    let (frame, place) = flight_place_now();
+    let mut s = SETTLE_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    if s.frame != frame {
+        s.last = std::mem::take(&mut s.now);
+        s.frame = frame;
+    }
+    s.now.push((place, why));
+    s.waits += 1;
+    s.places += u64::from(place);
+}
+
+/// The short name of a `WHY_` place, for the frame line.
+fn why_name(why: usize) -> &'static str {
+    match why {
+        WHY_SYNC => "sync",
+        WHY_CARD_DONE => "card-done",
+        WHY_VALUE => "value",
+        WHY_STALE => "stale",
+        WHY_READ => "read",
+        WHY_RUN => "ours",
+        WHY_MOST => "most",
+        WHY_WRITES => "writes",
+        WHY_FENCE => "fence",
+        _ => "?",
+    }
 }
 
 /// With [`relay`], for the relay's frame line (prefix "flights on the card
@@ -3226,25 +3293,64 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
-fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+///
+/// `whole`: `done` holds only once the line is empty (a settle), so only
+/// once the host's fence has reached the line's target. Counter C1 then
+/// waits for that fence first and for the landing after it: the same end,
+/// its time cut exactly where the card was done. Otherwise the fence is
+/// looked at each millisecond until it is there (the cut is that coarse).
+fn relay_wait(why: usize, whole: bool, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
     }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
+    settle_place(why);
     // For the frame line: whether the card is what this waits for, or the
     // relay's landing of what the card has run.
+    let target = line.target;
+    let fence = host().map(|h| &h.fence);
     // SAFETY: a plain query.
-    let card_busy = host().is_some_and(|h| unsafe { h.fence.GetCompletedValue() } < line.target);
+    let reached = || fence.is_none_or(|f| unsafe { f.GetCompletedValue() } >= target);
+    let card_busy = !reached();
     let was_working = working(false);
     let waiting = std::time::Instant::now();
+    // When the fence was found at the target (C1).
+    let mut fence_at: Option<std::time::Instant> = (!card_busy).then_some(waiting);
+    if card_busy && whole {
+        drop(line);
+        // SAFETY: an event of our own, closed below; the host's fence.
+        unsafe {
+            if let (Some(fence), Ok(event)) = (fence, CreateEventW(None, false, false, None)) {
+                if fence.SetEventOnCompletion(target, event).is_ok() {
+                    WaitForSingleObject(event, INFINITE);
+                }
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            }
+        }
+        fence_at = Some(std::time::Instant::now());
+        line = self::line();
+    }
     while !done(&line) {
-        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        if fence_at.is_none() {
+            if reached() {
+                fence_at = Some(std::time::Instant::now());
+                continue;
+            }
+            line = LINE_LANDED.wait_timeout(line, std::time::Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
+        } else {
+            line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
     }
     drop(line);
     stood(waiting);
     working(was_working);
+    let ended = std::time::Instant::now();
+    let fence_at = fence_at.unwrap_or(ended);
+    RELAY_SPLIT[0].fetch_add(fence_at.saturating_duration_since(waiting).as_micros() as u64, Ordering::Relaxed);
+    RELAY_SPLIT[1].fetch_add(ended.saturating_duration_since(fence_at).as_micros() as u64, Ordering::Relaxed);
+    RELAY_SPLIT[2].fetch_add(1, Ordering::Relaxed);
     let us = waiting.elapsed().as_micros() as u64;
     let split = if card_busy { 0 } else { 2 };
     RELAY_WAITS[split].fetch_add(us, Ordering::Relaxed);
@@ -3461,6 +3567,22 @@ fn late_line(frames: f64) {
             w[2] / 1000.0,
             w[3],
         );
+        {
+            let [fence_us, tail_us, waits] = [0, 1, 2].map(|i| RELAY_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let mut s = SETTLE_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+            let (n, sum) = (std::mem::take(&mut s.waits), std::mem::take(&mut s.places));
+            let last: Vec<String> = s.last.iter().take(16).map(|&(place, why)| format!("{place}:{}", why_name(why))).collect();
+            drop(s);
+            tracing::info!(
+                "relay waits split per frame (C1): {:.1} ms until the card reached the line's target, {:.1} ms of relay \
+                 landing tail after it, in {waits:.1} waits; place in the frame of the submission that waited (flights \
+                 sent before it in its frame): mean {:.1}, the last frame done [{}]",
+                fence_us / 1000.0,
+                tail_us / 1000.0,
+                if n > 0 { sum as f64 / n as f64 } else { 0.0 },
+                last.join(", ")
+            );
+        }
         let done = std::mem::take(&mut ON_CARD.lock().unwrap_or_else(|e| e.into_inner()).done);
         if done[0] > 0 {
             let n = done[0] as f64;
@@ -5180,7 +5302,7 @@ impl Host {
             self.settle(&mut submitted, WHY_WRITES);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            relay_wait(WHY_MOST, false, |line| line.lists < late_most());
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
@@ -5251,7 +5373,7 @@ impl Host {
             // nothing is being landed. Every point that settled before
             // comes here, so each still sees title memory, fences and
             // bottom-of-pipe values as after a settle.
-            relay_wait(why, |line| line.line.is_empty() && !line.settling);
+            relay_wait(why, true, |line| line.line.is_empty() && !line.settling);
             return;
         }
         let was_working = working(true);
@@ -5406,7 +5528,7 @@ impl Host {
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, runs, false).is_none());
+                relay_wait(why, false, |line| blocked_by(&line.written, runs, false).is_none());
             } else {
                 self.settle(&mut submitted, why);
             }
