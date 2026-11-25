@@ -15,7 +15,7 @@
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -35,6 +35,11 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// With [`refresh_edges`]: per page (its number) only partly in the
+    /// ranges refreshed, the parts of it the copy took and the asking
+    /// after which each was taken ([`Shadow::copy_stale_fine`]). Locked
+    /// inside `copied`'s lock.
+    edges: Mutex<HashMap<usize, Vec<(usize, usize, u64)>>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -2207,6 +2212,131 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
         .collect()
 }
 
+/// Whether refreshes keep notes of the parts of pages only partly in their
+/// range (`VICTORY_REFRESH_EDGES=1`; off by default): such a page is then
+/// copied again only where the title wrote it since
+/// ([`Shadow::copy_stale_fine`]). Without it every refresh copies those
+/// parts again (run exp-h: 26.8 MB a frame of 134).
+pub(crate) fn refresh_edges() -> bool {
+    #[cfg(test)]
+    if EDGES_HERE.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_EDGES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`refresh_edges`] for this test thread.
+    pub(crate) static EDGES_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The 4 KiB pieces of a tracked page (bit `k` for the `k`-th) that may
+/// have changed since a copy took them after asking `since`, the page last
+/// found written at asking `write`: all of them if never taken (`since`
+/// 0) or written after, else none.
+fn stale_pieces(since: u64, write: u64) -> u16 {
+    if since == 0 || write > since { u16::MAX } else { 0 }
+}
+
+/// Bytes `[lo, hi)` of the pieces of `mask` of the page at `page_at`, as
+/// ranges in order, joined where they touch.
+fn pieces_in(mask: u16, page_at: usize, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    const PIECE: usize = PAGE / 16;
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for k in 0..16 {
+        if mask & (1 << k) == 0 {
+            continue;
+        }
+        let (a, b) = ((page_at + k * PIECE).max(lo), (page_at + (k + 1) * PIECE).min(hi));
+        if a >= b {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.1 == a => last.1 = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// `ranges` (in order, apart) without `[a, b)`.
+fn without(ranges: Vec<(usize, usize)>, a: usize, b: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(ranges.len() + 1);
+    for (lo, hi) in ranges {
+        if b <= lo || a >= hi {
+            out.push((lo, hi));
+            continue;
+        }
+        if lo < a {
+            out.push((lo, a));
+        }
+        if b < hi {
+            out.push((b, hi));
+        }
+    }
+    out
+}
+
+/// Notes kept of a page's parts, at most (the oldest go first; a part
+/// whose note is dropped is only copied again).
+const EDGE_NOTES: usize = 8;
+
+/// [`Shadow::copy_stale_fine`] for a page (at `page_at`) only partly in a
+/// refresh: `part` is what of it the range holds, `whole` what of it the
+/// copy holds, `at` when the copy last took it whole (0: never), `notes`
+/// the parts taken since, each with its asking, and `stale` which of its
+/// 4 KiB pieces may have changed since an asking. Returns the bytes of
+/// `part` to copy (those not known current: changed since the page was
+/// taken whole, and not in a note made since they last changed), and, if
+/// the notes now cover `whole`, the asking to note the page taken whole
+/// at. `notes` takes `part` at asking `now`.
+fn edge_plan(
+    page_at: usize,
+    part: (usize, usize),
+    whole: (usize, usize),
+    at: u64,
+    now: u64,
+    notes: &mut Vec<(usize, usize, u64)>,
+    stale: impl Fn(u64) -> u16,
+) -> (Vec<(usize, usize)>, Option<u64>) {
+    let (lo, hi) = part;
+    let mut take = pieces_in(stale(at), page_at, lo, hi);
+    for &(a, b, when) in notes.iter() {
+        // What of the note is current: its bytes in pieces unchanged since.
+        for (c, d) in pieces_in(!stale(when), page_at, a, b) {
+            take = without(take, c, d);
+        }
+    }
+    // The part is current from `now` on; older notes inside it say no more.
+    notes.retain(|&(a, b, when)| !(lo <= a && b <= hi && when <= now) && stale(when) != u16::MAX);
+    notes.push((lo, hi, now));
+    if notes.len() > EDGE_NOTES {
+        notes.sort_by_key(|n| std::cmp::Reverse(n.2));
+        notes.truncate(EDGE_NOTES);
+    }
+    // Notes of current parts that hold all the copy has of the page: it is
+    // taken whole, at the oldest of them.
+    let mut current: Vec<(usize, usize, u64)> = notes.iter().copied().filter(|&(_, _, when)| stale(when) == 0).collect();
+    current.sort_unstable();
+    let (mut reach, mut oldest) = (whole.0, u64::MAX);
+    for &(a, b, when) in &current {
+        if a > reach {
+            break;
+        }
+        if b > reach {
+            reach = b;
+        }
+        oldest = oldest.min(when);
+    }
+    let promoted = (reach >= whole.1 && oldest != u64::MAX && oldest > at).then_some(oldest);
+    if let Some(taken) = promoted {
+        notes.retain(|n| n.2 > taken);
+    }
+    (take, promoted)
+}
+
 #[cfg(test)]
 mod stale_tests {
     use super::*;
@@ -2440,6 +2570,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            edges: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -3107,7 +3238,11 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::refresh_writes(from, to, true) {
                 self.watched.store(1, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = if refresh_edges() || crate::watch::small() {
+                    self.copy_stale_fine(from, to, now, &written)
+                } else {
+                    self.copy_stale(from, to, now, &written)
+                };
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3235,6 +3370,103 @@ impl Shadow {
         if let Some((first, c)) = run {
             bytes += self.copy_run((first * PAGE).max(from), ((last + 1) * PAGE).min(to), c);
         }
+        bytes
+    }
+
+    /// [`Shadow::copy_stale`] with [`refresh_edges`]: a page only partly in
+    /// `[from, to)` is not copied again at every refresh. The part of it
+    /// the range holds is copied where it is not known current, and noted
+    /// taken at `now` (`edges`); a later refresh leaves what its notes hold
+    /// and the title has not written since. A page whose parts so noted
+    /// come to cover all of it that is in the copy is noted taken whole
+    /// (at the oldest of their askings). Pages wholly in the range go as
+    /// before.
+    ///
+    /// Why that is exact: a note says what a whole page's stamp says, for
+    /// its bytes alone: those bytes were read from title memory after
+    /// asking `now`, so they are what the title holds unless the journal
+    /// finds the page written after `now` (then the note no longer
+    /// counts). Two ranges of one copy that hold different parts of a
+    /// page each leave only their own part noted; the rest of the page is
+    /// as stale as it was. What else changes the copy's bytes (shaders,
+    /// the landings of what they wrote) also notes the page written, as it
+    /// does for whole pages.
+    fn copy_stale_fine(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        let base = self.start as usize / PAGE;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut edges = self.edges.lock().unwrap_or_else(|e| e.into_inner());
+        let compare = self.card.is_some() && refresh_compare();
+        let mut writes = written.iter().peekable();
+        // What to copy, in order, joined where they touch: (from, to,
+        // compared as in `copy_stale`).
+        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        for page in from / PAGE..=(to - 1) / PAGE {
+            let write = match writes.peek() {
+                Some(&&(p, w)) if p == page => {
+                    writes.next();
+                    w
+                }
+                _ => 0,
+            };
+            let at = copied[page - base];
+            if at != 0 && write <= at {
+                continue;
+            }
+            // The 4 KiB pieces of the page written after asking `since`
+            // (with `VICTORY_WATCH_4K=1` the kernel's own pieces).
+            let stale = |since: u64| match stale_pieces(since, write) {
+                0 => 0,
+                _ if since != 0 => crate::watch::small_written(page, since),
+                all => all,
+            };
+            let (lo, hi) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+            let (whole_lo, whole_hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+            let take = if whole_lo >= from && whole_hi <= to {
+                copied[page - base] = now;
+                if let Some(notes) = edges.get_mut(&page) {
+                    notes.retain(|n| n.2 > now);
+                    if notes.is_empty() {
+                        edges.remove(&page);
+                    }
+                }
+                let take = pieces_in(stale(at), page * PAGE, lo, hi);
+                let n: usize = take.iter().map(|&(a, b)| b - a).sum();
+                crate::watch::count(crate::watch::SYNC_SMALL_LEFT, (hi - lo - n) as u64);
+                take
+            } else if !refresh_edges() {
+                // As `copy_stale`, but only the 4 KiB pieces written since
+                // the page was taken whole.
+                let take = pieces_in(stale(at), page * PAGE, lo, hi);
+                let n: usize = take.iter().map(|&(a, b)| b - a).sum();
+                crate::watch::count(crate::watch::SYNC_EDGE_BYTES, n as u64);
+                crate::watch::count(crate::watch::SYNC_SMALL_LEFT, (hi - lo - n) as u64);
+                take
+            } else {
+                let notes = edges.entry(page).or_default();
+                let (take, whole) = edge_plan(page * PAGE, (lo, hi), (whole_lo, whole_hi), at, now, notes, stale);
+                if notes.is_empty() {
+                    edges.remove(&page);
+                }
+                if let Some(taken) = whole {
+                    copied[page - base] = taken;
+                }
+                let n: usize = take.iter().map(|&(a, b)| b - a).sum();
+                crate::watch::count(crate::watch::SYNC_EDGE_BYTES, n as u64);
+                crate::watch::count(crate::watch::SYNC_EDGE_LEFT, (hi - lo - n) as u64);
+                take
+            };
+            let compared = compare && at != 0;
+            for (a, b) in take {
+                match runs.last_mut() {
+                    Some(last) if last.1 == a && last.2 == compared => last.1 = b,
+                    _ => runs.push((a, b, compared)),
+                }
+            }
+        }
+        drop(edges);
+        let bytes = runs.into_iter().map(|(a, b, c)| self.copy_run(a, b, c)).sum();
+        drop(copied);
         bytes
     }
 
@@ -4207,7 +4439,7 @@ mod card_merge_tests {
 
     /// A plain buffer on the software adapter: what a copy's `buffer` and
     /// its card's `staging` are; the merge never touches them.
-    fn warp_buffer() -> Option<ID3D12Resource> {
+    pub(super) fn warp_buffer() -> Option<ID3D12Resource> {
         // SAFETY: plain DXGI and D3D12 creation calls on the software adapter.
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
@@ -4290,6 +4522,218 @@ mod card_merge_tests {
         // older card byte is taken for a shader's write.
         let before = land(7);
         assert_eq!(before[title_byte], content[title_byte]);
+    }
+}
+
+#[cfg(test)]
+mod fine_tests {
+    use super::*;
+
+    const P: usize = PAGE;
+
+    /// Two ranges hold the two halves of one page: each notes its own half
+    /// only, and once both are noted the page counts as taken whole.
+    #[test]
+    fn edge_notes_of_two_ranges_keep_their_own_halves() {
+        let page = 0x10 * P;
+        let whole = (page, page + P);
+        let (left, right) = ((page, page + P / 2), (page + P / 2, page + P));
+        let mut notes = Vec::new();
+        // Never taken: the left half is copied, nothing else is known.
+        let stale = |write: u64| move |since: u64| stale_pieces(since, write);
+        let (take, promoted) = edge_plan(page, left, whole, 0, 5, &mut notes, stale(3));
+        assert_eq!(take, [left]);
+        assert_eq!(promoted, None);
+        // The left half again, the page not written since: nothing to copy.
+        let (take, _) = edge_plan(page, left, whole, 0, 6, &mut notes, stale(3));
+        assert!(take.is_empty());
+        // The right half is not the left's: copied, and the page is whole.
+        let (take, promoted) = edge_plan(page, right, whole, 0, 7, &mut notes, stale(3));
+        assert_eq!(take, [right]);
+        assert_eq!(promoted, Some(6));
+        assert!(notes.iter().all(|n| n.2 > 6));
+    }
+
+    /// A write after a note makes its part stale again, and only parts of
+    /// the range asked are copied.
+    #[test]
+    fn edge_notes_go_stale_with_a_write() {
+        let page = 0x20 * P;
+        let whole = (page + 0x100, page + P);
+        let part = (page + 0x100, page + 0x3000);
+        let mut notes = Vec::new();
+        let stale = |write: u64| move |since: u64| stale_pieces(since, write);
+        let (take, promoted) = edge_plan(page, part, whole, 0, 5, &mut notes, stale(2));
+        assert_eq!((take, promoted), (vec![part], None));
+        let (take, _) = edge_plan(page, part, whole, 0, 6, &mut notes, stale(5));
+        assert!(take.is_empty(), "written at the note's own asking: copied after it");
+        let (take, _) = edge_plan(page, part, whole, 0, 7, &mut notes, stale(7));
+        assert_eq!(take, [part]);
+        // A smaller part inside a noted one.
+        let inner = (page + 0x200, page + 0x400);
+        let (take, _) = edge_plan(page, inner, whole, 0, 8, &mut notes, stale(7));
+        assert!(take.is_empty());
+    }
+
+    /// Only the 4 KiB pieces a mask names are taken, cut to the part.
+    #[test]
+    fn pieces_are_cut_to_the_part() {
+        let page = 0x30 * P;
+        assert_eq!(pieces_in(0b0110, page, page + 0x1800, page + P), [(page + 0x1800, page + 0x3000)]);
+        assert_eq!(pieces_in(0b0101, page, page, page + P), [(page, page + 0x1000), (page + 0x2000, page + 0x3000)]);
+        assert!(pieces_in(0, page, page, page + P).is_empty());
+        assert_eq!(without(vec![(0, 10)], 3, 5), [(0, 3), (5, 10)]);
+    }
+
+    /// Write-watched title-like memory of `pages` 64 KiB pages, kept for
+    /// the rest of the run.
+    pub(super) struct Watched(pub(super) *mut u8, usize);
+    impl Watched {
+        pub(super) fn new(pages: usize) -> Watched {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            const MEM_WRITE_WATCH: u32 = 0x20_0000;
+            // SAFETY: a fresh reservation of our own.
+            let p = unsafe {
+                VirtualAlloc(std::ptr::null(), pages * P, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            };
+            assert!(!p.is_null());
+            Watched(p.cast(), pages * P)
+        }
+        pub(super) fn bytes(&self) -> &mut [u8] {
+            // SAFETY: our committed reservation.
+            unsafe { std::slice::from_raw_parts_mut(self.0, self.1) }
+        }
+    }
+    // Never given back: the journal keeps the pages' last writes, and a
+    // test given the same addresses would find them written.
+
+    /// A real copy over write-watched memory, refreshed by two ranges that
+    /// share a page: with the notes the shared page's parts are not copied
+    /// again while the title leaves them (a byte changed in the copy alone
+    /// stays, which shows it), and a title write in either part reaches
+    /// the copy through the range that holds it.
+    #[test]
+    fn warp_a_page_shared_by_two_ranges_is_copied_where_written() {
+        let Some(buffer) = card_merge_tests_buffer() else {
+            return;
+        };
+        EDGES_HERE.with(|e| e.set(true));
+        let title = Watched::new(3);
+        for (i, b) in title.bytes().iter_mut().enumerate() {
+            *b = (i * 13 + 1) as u8;
+        }
+        let base = title.0 as usize;
+        let mut side = vec![0u8; 3 * P];
+        let shadow = Shadow::new(buffer, side.as_mut_ptr(), 0, base as u64, (3 * P) as u64);
+        let (a, split, b) = (base + 0x100, base + P + 0x8000, base + 2 * P + 0x200);
+        let refresh = |from: usize, to: usize| shadow.update(from, to - from);
+        let same = |from: usize, to: usize, side: &[u8]| side[from - base..to - base] == title.bytes()[from - base..to - base];
+        refresh(a, split);
+        refresh(split, b);
+        assert!(same(a, b, &side));
+        // The copy alone changed in the shared page's two parts: left there
+        // (the parts are noted current), on both sides of the split.
+        let (left, right) = (split - 0x10 - base, split + 0x10 - base);
+        side[left] ^= 0xff;
+        side[right] ^= 0xff;
+        refresh(a, split);
+        refresh(split, b);
+        assert_ne!(side[left], title.bytes()[left]);
+        assert_ne!(side[right], title.bytes()[right]);
+        side[left] ^= 0xff;
+        side[right] ^= 0xff;
+        // The title writes the shared page's left part: the right range
+        // leaves the copy's left part alone, the left range brings it.
+        title.bytes()[left - 0x100] ^= 0x5a;
+        refresh(split, b);
+        assert_ne!(side[left - 0x100], title.bytes()[left - 0x100]);
+        refresh(a, split);
+        assert!(same(a, b, &side), "the title's write did not reach the copy");
+        // And one in the right part through the right range.
+        title.bytes()[right + 0x100] ^= 0x33;
+        refresh(split, b);
+        assert!(same(a, b, &side));
+        drop(shadow);
+        EDGES_HERE.with(|e| e.set(false));
+    }
+
+    /// `VICTORY_WATCH_4K`: two copies of the same write-watched memory. A
+    /// title write into one 4 KiB page of a 64 KiB page brings that 4 KiB
+    /// page into each (a byte changed in a copy alone elsewhere in the
+    /// page stays, which shows the rest was not copied); our own write
+    /// (as a landing makes it) reaches both; a 4 KiB page decommitted and
+    /// committed again (it reads zeros) reaches both; and the edges' notes
+    /// work with it.
+    #[test]
+    fn warp_a_4k_write_is_copied_alone_and_every_copy_sees_it() {
+        let Some(buffer) = card_merge_tests_buffer() else {
+            return;
+        };
+        const K: usize = 4096;
+        crate::watch::SMALL_HERE.with(|s| s.set(true));
+        let title = Watched::new(2);
+        for (i, b) in title.bytes().iter_mut().enumerate() {
+            *b = (i * 7 + 5) as u8;
+        }
+        let base = title.0 as usize;
+        let (mut one, mut two) = (vec![0u8; 2 * P], vec![0u8; 2 * P]);
+        let a = Shadow::new(buffer.clone(), one.as_mut_ptr(), 0, base as u64, (2 * P) as u64);
+        let b = Shadow::new(buffer, two.as_mut_ptr(), 0, base as u64, (2 * P) as u64);
+        a.update(base, 2 * P);
+        b.update(base, 2 * P);
+        assert!(one == title.bytes() && two == title.bytes());
+        // A mark in each copy alone, in 4 KiB page 5; the title writes
+        // 4 KiB page 2 of the same 64 KiB page.
+        let mark = 5 * K + 17;
+        one[mark] ^= 0xff;
+        two[mark] ^= 0xff;
+        title.bytes()[2 * K + 9] ^= 0x5a;
+        a.update(base, 2 * P);
+        assert_eq!(one[2 * K + 9], title.bytes()[2 * K + 9], "the written 4 KiB page was not copied");
+        assert_ne!(one[mark], title.bytes()[mark], "a 4 KiB page not written was copied");
+        // The other copy asks after the first: the journal tells it.
+        b.update(base, 2 * P);
+        assert_eq!(two[2 * K + 9], title.bytes()[2 * K + 9], "the second copy missed the write");
+        assert_ne!(two[mark], title.bytes()[mark]);
+        one[mark] ^= 0xff;
+        two[mark] ^= 0xff;
+        // Our own write into title memory, as a landing writes it.
+        let ours = [0xa5u8; 40];
+        crate::host::write_mapped((base + P + 9 * K + 100) as *mut u8, ours.as_ptr(), ours.len());
+        a.update(base, 2 * P);
+        b.update(base, 2 * P);
+        assert!(one == title.bytes() && two == title.bytes(), "our own write was missed");
+        // A 4 KiB page given back and taken again reads zeros.
+        {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+            let at = (base + 11 * K) as *mut std::ffi::c_void;
+            // SAFETY: a page of our own reservation.
+            unsafe {
+                assert_ne!(VirtualFree(at, K, MEM_DECOMMIT), 0);
+                assert!(!VirtualAlloc(at, K, MEM_COMMIT, PAGE_READWRITE).is_null());
+            }
+        }
+        assert_eq!(title.bytes()[11 * K], 0);
+        a.update(base, 2 * P);
+        b.update(base, 2 * P);
+        assert!(one == title.bytes() && two == title.bytes(), "a page committed again was missed");
+        // With the edges' notes: a range ending inside 4 KiB page 3.
+        EDGES_HERE.with(|e| e.set(true));
+        let end = base + 3 * K + 50;
+        title.bytes()[3 * K + 10] ^= 0x11;
+        title.bytes()[3 * K + 60] ^= 0x22;
+        a.update(base, end - base);
+        assert_eq!(one[3 * K + 10], title.bytes()[3 * K + 10]);
+        assert_ne!(one[3 * K + 60], title.bytes()[3 * K + 60], "copied past the range");
+        a.update(base, 2 * P);
+        assert!(one == title.bytes());
+        EDGES_HERE.with(|e| e.set(false));
+        drop((a, b));
+        crate::watch::SMALL_HERE.with(|s| s.set(false));
+    }
+
+    pub(super) fn card_merge_tests_buffer() -> Option<ID3D12Resource> {
+        super::card_merge_tests::warp_buffer()
     }
 }
 
