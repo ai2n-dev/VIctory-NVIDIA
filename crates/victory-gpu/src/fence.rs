@@ -123,6 +123,11 @@ pub(crate) fn set(this: This, value: u64) {
     });
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    // The title's own signal: what waits for it may read what the title
+    // wrote before it (`VICTORY_ASK_BURST=1`: a new epoch, before the
+    // fence moves, so a queue that sees it moved sees the epoch moved).
+    #[cfg(windows)]
+    crate::watch::epoch_moves(crate::watch::MOVED_BY_SIGNAL);
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]

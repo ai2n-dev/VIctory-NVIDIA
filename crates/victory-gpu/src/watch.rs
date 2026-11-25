@@ -70,6 +70,11 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// With [`burst`]: page ranges asked (by the kernel or the guards) since
+    /// the epoch `burst_epoch` began, in order, apart; refreshes of the
+    /// title's submissions answer for a range inside one from the journal.
+    burst: Vec<(usize, usize)>,
+    burst_epoch: u64,
 }
 
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
@@ -79,6 +84,8 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    burst: Vec::new(),
+    burst_epoch: 0,
 });
 
 /// Ranges of one submission closer than this are asked about together:
@@ -157,6 +164,78 @@ pub(crate) fn slow_asks() -> [u64; 3] {
     [0, 1, 2].map(|i| SLOW[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Since the last frame line, for [`sync_line`] (counted in every build;
+/// nothing reads them but the line): the title's submit calls
+/// (`crate::queue` `execute`); [`guard`] calls; `VirtualQuery` calls made
+/// here; `VirtualProtect` calls made here; bytes refreshed of pages only
+/// partly in their range (`crate::shadow` `copy_stale` does not note such
+/// a page copied, so every refresh reads it again). Then, with [`burst`]:
+/// epochs whose asked ranges were let go at a submission; refreshes
+/// answered from those ranges; ranges asked and kept; ranges let go
+/// otherwise (title memory remapped, written behind the guards, written by a
+/// step of ours that does not say where); writes of ours noted; and the
+/// epoch's moves by cause ([`MOVED_BY_SUBMIT`]..).
+pub(crate) static SYNC: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+pub(crate) const SYNC_EXECUTES: usize = 0;
+const SYNC_GUARDS: usize = 1;
+const SYNC_QUERIES: usize = 2;
+const SYNC_PROTECTS: usize = 3;
+pub(crate) const SYNC_EDGE_BYTES: usize = 4;
+const BURST_EPOCHS: usize = 5;
+const BURST_ANSWERS: usize = 6;
+const BURST_KEPT: usize = 7;
+const BURST_DROPS: usize = 8;
+const BURST_OURS: usize = 9;
+/// Why the epoch moved ([`epoch_moves`]): a title submit call; a present;
+/// a fence signalled by the title's processor; a queue passing a wait for a
+/// memory value that memory met but had not when the title submitted; a
+/// queue passing a wait it was forced past.
+pub(crate) const MOVED_BY_SUBMIT: usize = 10;
+pub(crate) const MOVED_BY_PRESENT: usize = 11;
+pub(crate) const MOVED_BY_SIGNAL: usize = 12;
+pub(crate) const MOVED_BY_WAIT: usize = 13;
+pub(crate) const MOVED_BY_FORCE: usize = 14;
+
+/// Adds `n` to [`SYNC`]'s place `at`.
+pub(crate) fn count(at: usize, n: u64) {
+    SYNC[at].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The frame line's look at the memory sync (prefix "memory sync per
+/// frame:"), [`SYNC`] taken.
+pub(crate) fn sync_line(frames: f64) {
+    let s = SYNC
+        .each_ref()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "memory sync per frame: {:.1} title submit calls; {:.0} guard calls, {:.0} VirtualQuery and {:.0} VirtualProtect \
+         calls by the guards; {:.2} MB refreshed of pages only partly in their range (never noted copied)",
+        s[SYNC_EXECUTES],
+        s[SYNC_GUARDS],
+        s[SYNC_QUERIES],
+        s[SYNC_PROTECTS],
+        s[SYNC_EDGE_BYTES] / 1e6,
+    );
+    if burst() {
+        tracing::info!(
+            "ask burst per frame (VICTORY_ASK_BURST=1): {:.1} epochs let go, {:.0} refreshes answered from the burst's \
+             askings, {:.0} ranges asked and kept, {:.1} let go by a remap or a write behind the guards, {:.0} writes of \
+             ours noted; the epoch moved for {:.1} submit calls, {:.1} presents, {:.1} fence signals, {:.1} waits met in \
+             memory since their submission, {:.1} waits forced",
+            s[BURST_EPOCHS],
+            s[BURST_ANSWERS],
+            s[BURST_KEPT],
+            s[BURST_DROPS],
+            s[BURST_OURS],
+            s[MOVED_BY_SUBMIT],
+            s[MOVED_BY_PRESENT],
+            s[MOVED_BY_SIGNAL],
+            s[MOVED_BY_WAIT],
+            s[MOVED_BY_FORCE],
+        );
+    }
+}
+
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -197,6 +276,10 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
+    if live() {
+        ask_burst(ranges);
+        return;
+    }
     ask_ahead(ranges);
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
@@ -220,6 +303,41 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         }
     }
     j.kept = !j.ahead.is_empty();
+}
+
+/// [`ask_once`] for a title submission with [`burst`] ([`burst_begin`]):
+/// only the ranges the epoch's askings do not hold are asked, as
+/// `ask_once` asks; what is asked is kept for the epoch. The asking stands
+/// for the submission even if nothing was asked (`kept`: no flush asks
+/// ahead again, and our buffer copies are noted, [`wrote`]).
+fn ask_burst(ranges: &[(usize, usize)]) {
+    let left: Vec<(usize, usize)> = {
+        let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        ranges
+            .iter()
+            .copied()
+            .filter(|&(start, end)| start < end && !covered(&j.burst, start / PAGE, end.div_ceil(PAGE)))
+            .collect()
+    };
+    ask_ahead(&left);
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let j = &mut *j;
+    if j.ahead.is_empty() {
+        j.asked += 1;
+        j.ahead_asked = j.asked;
+    }
+    for &(start, end) in &left {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+            j.ahead.push((first, last));
+        }
+    }
+    for k in 0..j.ahead.len() {
+        let (a, b) = j.ahead[k];
+        keep(&mut j.burst, a, b);
+        count(BURST_KEPT, 1);
+    }
+    j.kept = true;
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -251,6 +369,228 @@ pub(crate) fn wrote(at: usize, len: usize) {
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.written.insert(page, now);
     }
+}
+
+/// Whether the title's submissions ask the kernel and the guards once per
+/// burst, not once per submission (`VICTORY_ASK_BURST=1`; off by default;
+/// only with `VICTORY_ASYNC_SUBMIT=1` and [`once`]).
+///
+/// Our thread prepares some 28 title submissions a frame one after the
+/// other, and each asked again for what it refreshes: the write watch over
+/// the same big heaps (13.9 ms a frame) and, for view memory, a guard pass
+/// per refresh (2,085 a frame, with their `VirtualQuery` and
+/// `VirtualProtect` calls: some 20 ms). With the switch, what one of them
+/// asked stands for the next ones while the epoch ([`epoch_moves`]) stays
+/// the same.
+///
+/// Why that is exact: a title submission reads what the title wrote before
+/// its submit call (what `crate::queue::behind` already assumes), or, for
+/// one held at a wait, before what let it pass. The epoch moves at every
+/// such moment: each submit call, each present, each fence the title's
+/// processor signals, each wait for a memory value that memory met only
+/// after the submission was made (the title may have written the value, so
+/// its data too), and each wait passed by force. A submission prepared in
+/// an epoch was made, or let pass, before the epoch began, and every asking
+/// kept for the epoch was made after it began: a title write the asking
+/// missed came after that, and the next epoch's asking finds it (the kernel
+/// keeps its bit, a block written stays opened, not clean).
+///
+/// What is not the title's is told: our own writes into title memory
+/// ([`ours`]) are noted in the journal once they are there, which the
+/// refreshes then see; a step of ours that writes title memory without
+/// saying where lets every kept range go ([`unknown_written`]), and so does
+/// a remap or a write behind the guards for the ranges it touches
+/// ([`burst_drop`]). Only the shader-copy refreshes of title submissions
+/// use the kept ranges (`refresh_writes`, on the thread preparing one); the
+/// texture refreshes, the descriptor heaps and our own submissions ask as
+/// before.
+pub(crate) fn burst() -> bool {
+    #[cfg(test)]
+    if burst_tests::BURST_HERE.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_ASK_BURST").is_some_and(|v| v == "1") && once() && crate::queue::behind()
+    })
+}
+
+/// The epoch of [`burst`]: moved at each moment from which the title's
+/// submissions may read what the title wrote before it.
+static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With [`burst`]: a new epoch begins (`why`, one of the `MOVED_BY_`
+/// places). Called before the submission it lets in is put in its queue's
+/// line, or let pass there.
+pub(crate) fn epoch_moves(why: usize) {
+    if burst() {
+        EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        count(why, 1);
+    }
+}
+
+thread_local! {
+    /// This thread prepares a title submission (`crate::host` `execute_late`).
+    static TITLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread prepares a title submission with [`burst`] and its
+    /// refreshes may use the burst's askings ([`burst_begin`]).
+    static LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Held while this thread prepares and sends one of the title's
+/// submissions ([`title_submission`]).
+pub(crate) struct TitleSubmission(bool);
+
+impl Drop for TitleSubmission {
+    fn drop(&mut self) {
+        TITLE.with(|t| t.set(self.0));
+    }
+}
+
+/// What this thread prepares until the result is dropped is a title
+/// submission, made or let pass before the epoch read at [`burst_begin`].
+pub(crate) fn title_submission() -> TitleSubmission {
+    TitleSubmission(TITLE.with(|t| t.replace(true)))
+}
+
+/// At a submission's one asking ([`ask_once`] follows): with [`burst`], for
+/// a title submission, the epoch is read; a new one lets go of the ranges
+/// kept for the last, and the submission's refreshes on this thread use
+/// those kept until [`burst_end`].
+pub(crate) fn burst_begin() {
+    if !burst() || !TITLE.with(std::cell::Cell::get) {
+        return;
+    }
+    // After the dequeue of the submission (or the pass of its wait), which
+    // came after the epoch's move for it.
+    let epoch = EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    if j.burst_epoch != epoch {
+        j.burst_epoch = epoch;
+        if !j.burst.is_empty() {
+            count(BURST_EPOCHS, 1);
+        }
+        j.burst.clear();
+    }
+    LIVE.with(|l| l.set(true));
+}
+
+/// The submission's refreshes are done ([`burst_begin`]).
+pub(crate) fn burst_end() {
+    LIVE.with(|l| l.set(false));
+}
+
+fn live() -> bool {
+    LIVE.with(std::cell::Cell::get)
+}
+
+/// Whether page range `[first, last)` lies in one of `set`'s (in order,
+/// apart).
+fn covered(set: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let i = set.partition_point(|&(a, _)| a <= first);
+    i > 0 && set[i - 1].1 >= last
+}
+
+/// Adds page range `[first, last)` to `set` (in order, apart).
+fn keep(set: &mut Vec<(usize, usize)>, first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    // The ranges that touch it, joined with it.
+    let from = set.partition_point(|&(_, b)| b < first);
+    let to = set.partition_point(|&(a, _)| a <= last);
+    let (mut a, mut b) = (first, last);
+    if from < to {
+        a = a.min(set[from].0);
+        b = b.max(set[to - 1].1);
+    }
+    set.splice(from..to, [(a, b)]);
+}
+
+/// Takes page range `[first, last)` out of `set` (in order, apart); whether
+/// anything was in it.
+fn let_go(set: &mut Vec<(usize, usize)>, first: usize, last: usize) -> bool {
+    let from = set.partition_point(|&(_, b)| b <= first);
+    let to = set.partition_point(|&(a, _)| a < last);
+    if from >= to {
+        return false;
+    }
+    let mut rest = Vec::new();
+    if set[from].0 < first {
+        rest.push((set[from].0, first));
+    }
+    if set[to - 1].1 > last {
+        rest.push((last, set[to - 1].1));
+    }
+    set.splice(from..to, rest);
+    true
+}
+
+/// With [`burst`]: what was asked of `[at, at + len)` stands no longer (the
+/// runtime remapped it, or wrote it behind the guards).
+pub(crate) fn burst_drop(at: usize, len: usize) {
+    if !burst() || len == 0 {
+        return;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    if let_go(&mut j.burst, first, last) {
+        count(BURST_DROPS, 1);
+    }
+}
+
+/// With [`burst`]: a step of ours wrote title memory, where is not known
+/// (`crate::host` `Step::Run`): nothing asked stands.
+pub(crate) fn unknown_written() {
+    if !burst() {
+        return;
+    }
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !j.burst.is_empty() {
+        j.burst.clear();
+        count(BURST_DROPS, 1);
+    }
+}
+
+/// With [`burst`]: we have written title memory `[at, at + len)` (what
+/// shaders wrote put back, a read-back, a bottom-of-pipe value, a title
+/// buffer copy), from any thread. Once the bytes are there, not before: a
+/// refresh between a note and the write would take the old bytes as new.
+/// The pages count as written after every asking so far, so the refreshes
+/// that answer from the burst's askings copy them; the kernel and the
+/// guards still say so to askings made later (nothing is reset here).
+pub(crate) fn ours(at: usize, len: usize) {
+    if !burst() || len == 0 {
+        return;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    if JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).burst.is_empty() {
+        // Nothing kept: an asking made from now on finds the write itself.
+        return;
+    }
+    // The same physical pages at the title's other views of them changed
+    // too: there `open` opened the guards (`writing`, before the write),
+    // and the asking a refresh of those views no longer makes would have
+    // found them. Not a page of more views than [`MANY_VIEWS`]: its other
+    // views are not opened either. (Looked up before the journal's lock.)
+    let mut aliases: Vec<usize> = Vec::new();
+    if view_guard() {
+        for page in first..last {
+            let shown = crate::inplace::pages_of(page * PAGE);
+            if (2..=MANY_VIEWS).contains(&shown.len()) {
+                aliases.extend(shown.into_iter().map(|a| a / PAGE).filter(|a| !(first..last).contains(a)));
+            }
+        }
+    }
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    j.asked += 1;
+    let now = j.asked;
+    // The asking that stands moves with it, as in `wrote`.
+    j.ahead_asked = now;
+    for page in (first..last).chain(aliases) {
+        j.written.insert(page, now);
+    }
+    count(BURST_OURS, 1);
 }
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
@@ -320,9 +660,9 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    // (With [`burst`], on the thread preparing a title submission: the
+    // epoch's askings too.)
+    (j.ahead.iter().any(|&(a, b)| a <= first && last <= b) || (live() && covered(&j.burst, first, last)))
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -332,11 +672,34 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_as(start, end, guarded, false)
+}
+
+/// [`writes`], for a refresh of a host copy (`crate::shadow`): on the
+/// thread preparing a title submission with [`burst`], answered from the
+/// epoch's askings where they hold the range, and what it asks is kept.
+pub(crate) fn refresh_writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_as(start, end, guarded, true)
+}
+
+fn writes_as(start: usize, end: usize, guarded: bool, refresh: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
+    let burst_here = refresh && live();
+    // Asked by the epoch's askings ([`burst`]): the journal has it.
+    if burst_here && covered(&j.burst, first, last) {
+        count(BURST_ANSWERS, 1);
+        return Some((
+            j.ahead_asked,
+            j.written
+                .range(first..last)
+                .map(|(&p, &w)| (p, w))
+                .collect(),
+        ));
+    }
     // Asked ahead with the submission's other ranges: the journal has it.
     if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
         return Some((
@@ -405,6 +768,16 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
     for page in pages.collect::<Vec<_>>() {
         j.written.insert(page, now);
+    }
+    if burst() {
+        // The asking that stands moves with it (as in `wrote`): the
+        // epoch's askings outlast the submission, and a page found here
+        // would stay stale for every copy that answers from them.
+        j.ahead_asked = now;
+        if burst_here {
+            keep(&mut j.burst, first, last);
+            self::count(BURST_KEPT, 1);
+        }
     }
     Some((
         now,
@@ -502,6 +875,7 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    count(SYNC_GUARDS, 1);
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -598,6 +972,7 @@ fn is_view(start: usize, end: usize) -> bool {
     loop {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        count(SYNC_QUERIES, 1);
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
         if n == 0 {
@@ -685,6 +1060,7 @@ fn protect_alias(g: &mut Guards, block: usize) {
         return;
     }
     let mut old = 0;
+    count(SYNC_PROTECTS, 1);
     // SAFETY: title view memory; only its protection changes.
     if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0 {
         g.protected.insert(block);
@@ -695,6 +1071,7 @@ fn protect_alias(g: &mut Guards, block: usize) {
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
+        count(SYNC_PROTECTS, 1);
         let mut old = 0;
         // SAFETY: title view memory; only its protection changes.
         unsafe {
@@ -730,6 +1107,7 @@ fn uncommitted_end(block: usize) -> usize {
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    count(SYNC_QUERIES, 1);
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
@@ -775,6 +1153,7 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
         g.protected.remove(&block);
         g.clean.remove(&block);
         let mut old = 0;
+        count(SYNC_PROTECTS, 1);
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
     }
@@ -785,11 +1164,21 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
-pub fn writing(at: usize, len: usize) {
+pub(crate) fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     open(&mut guards(), at, at.saturating_add(len));
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+}
+
+/// [`writing`], for the runtime: the title's kernel reads into its own
+/// memory (`fread`, DirectStorage). With [`burst`] what was asked of the
+/// range stands no longer (a length saturated by `fread` lets go of all
+/// above `at`); DirectStorage's reads finish on a thread of the runtime,
+/// at no moment the epoch knows, and say so with [`title_memory_written`].
+pub fn kernel_will_write(at: usize, len: usize) {
+    burst_drop(at, len);
+    writing(at, len);
 }
 
 /// What `VICTORY_PAGE_WRITES` asks to be done with a write the guards do
@@ -843,6 +1232,15 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    // Neither the kernel nor the guards may have seen it, and it lands at
+    // no moment the epoch knows: what was asked of the range stands no
+    // longer ([`burst`]), whatever `page_writes` says. A plain address
+    // (DirectStorage's read into it is done) is let go here: the kernel's
+    // bits hold the write. Physical pages are let go after their guards
+    // are opened below (an asking between would find them clean).
+    if !pages {
+        burst_drop(at, len);
+    }
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -863,6 +1261,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         if mode & 1 != 0 && guarded != 0 {
             open(&mut g, at, end);
         }
+    }
+    if pages {
+        burst_drop(at, len);
     }
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
@@ -887,6 +1288,13 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
             #[cfg(feature = "diagnostics")]
             ALIASES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+    drop(g);
+    // The bytes guarded at those views can now be written through the new
+    // one with no fault: what was asked of them stands no longer
+    // ([`burst`]; after they are opened, as in `title_memory_remapped`).
+    for &(at, n) in &ranges {
+        burst_drop(at, n);
     }
 }
 
@@ -965,6 +1373,11 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     for block in aliased {
         g.aliased.remove(&block);
     }
+    drop(g);
+    // What the range shows changed with no write: nothing asked of it
+    // stands ([`burst`]). After the guards forgot it: an asking between
+    // the two found the blocks clean and kept the range again.
+    burst_drop(at, len);
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -1357,7 +1770,7 @@ mod tests {
     /// A pagefile section mapped twice: two views of the same physical
     /// pages, the second left for the test; the section handle, the two
     /// addresses.
-    fn two_views(bytes: usize) -> (usize, usize, usize) {
+    pub(super) fn two_views(bytes: usize) -> (usize, usize, usize) {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile,
@@ -1560,5 +1973,171 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::tests::two_views;
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    thread_local! {
+        /// [`burst`] is on for this thread alone (a test's).
+        pub(super) static BURST_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// One burst test at a time (the epoch and the kept ranges are shared),
+    /// with [`burst`] on for its thread and a title submission prepared.
+    struct BurstTest(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, #[allow(dead_code)] TitleSubmission);
+
+    impl Drop for BurstTest {
+        fn drop(&mut self) {
+            burst_end();
+            BURST_HERE.with(|b| b.set(false));
+        }
+    }
+
+    fn burst_test() -> BurstTest {
+        static ONE: Mutex<()> = Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        BURST_HERE.with(|b| b.set(true));
+        let title = title_submission();
+        // A new epoch: nothing kept from another test.
+        epoch_moves(MOVED_BY_SUBMIT);
+        burst_begin();
+        BurstTest(one, title)
+    }
+
+    /// The stamp `pages` gives `page`, if any.
+    fn stamp(pages: &[(usize, u64)], page: usize) -> Option<u64> {
+        pages.iter().find(|&&(p, _)| p == page).map(|&(_, w)| w)
+    }
+
+    #[test]
+    fn kept_ranges_join_and_let_go() {
+        let mut set = Vec::new();
+        keep(&mut set, 10, 20);
+        keep(&mut set, 30, 40);
+        assert!(covered(&set, 12, 20) && covered(&set, 30, 31) && !covered(&set, 19, 21) && !covered(&set, 5, 6));
+        keep(&mut set, 20, 30);
+        assert_eq!(set, [(10, 40)], "touching ranges join");
+        keep(&mut set, 50, 60);
+        keep(&mut set, 5, 55);
+        assert_eq!(set, [(5, 60)], "a range over several joins them all");
+        assert!(let_go(&mut set, 20, 30));
+        assert_eq!(set, [(5, 20), (30, 60)]);
+        assert!(!let_go(&mut set, 20, 30), "nothing there");
+        assert!(let_go(&mut set, 0, 35));
+        assert_eq!(set, [(35, 60)]);
+        assert!(let_go(&mut set, 0, usize::MAX));
+        assert!(set.is_empty());
+    }
+
+    /// `VICTORY_ASK_BURST`, write-watched memory: within an epoch a refresh
+    /// answers from the burst's asking, so a title write after it is not
+    /// reported (not the business of the submissions let in before the
+    /// epoch began) until the epoch moves; our own write is reported at
+    /// once; a remap lets the range go.
+    #[test]
+    fn a_burst_answers_from_its_asking_until_the_epoch_moves() {
+        let _burst = burst_test();
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) }
+            as usize;
+        assert_ne!(p, 0);
+        let (start, end, first) = (p, p + 4 * PAGE, p / PAGE);
+        let write = |at: usize| {
+            // SAFETY: committed pages of ours.
+            unsafe { (at as *mut u8).write_volatile(1) }
+        };
+        let (now, before) = refresh_writes(start, end, false).expect("watched");
+        assert!(before.is_empty());
+        assert!(covered(&JOURNAL.lock().unwrap().burst, first, first + 4), "the asking is kept");
+        // The title writes page 1 after the asking.
+        write(p + PAGE + 8);
+        let (_, after) = refresh_writes(start, end, false).expect("watched");
+        assert_eq!(stamp(&after, first + 1), None, "a title write after the burst's asking waits for the next epoch");
+        // A write of ours into page 2, told once its bytes are there.
+        write(p + 2 * PAGE + 16);
+        ours(p + 2 * PAGE + 16, 1);
+        let (later, ours_seen) = refresh_writes(start, end, false).expect("watched");
+        assert!(later > now);
+        assert_eq!(stamp(&ours_seen, first + 2), Some(later), "our write is reported at once, as written at the answer's asking");
+        assert_eq!(stamp(&ours_seen, first + 1), None);
+        // A remap of page 1 lets it go: the next refresh asks the kernel.
+        title_memory_remapped(p + PAGE, PAGE);
+        assert!(!covered(&JOURNAL.lock().unwrap().burst, first, first + 4));
+        let (asked, remapped) = refresh_writes(start, p + 2 * PAGE, false).expect("watched");
+        assert_eq!(stamp(&remapped, first + 1), Some(asked), "asked again after the remap");
+        // A write in page 3, then a new epoch: asked again, reported.
+        write(p + 3 * PAGE);
+        let (_, kept) = refresh_writes(start, end, false).expect("watched");
+        assert_eq!(stamp(&kept, first + 3), None);
+        burst_end();
+        epoch_moves(MOVED_BY_SUBMIT);
+        burst_begin();
+        let (next, moved) = refresh_writes(start, end, false).expect("watched");
+        assert_eq!(stamp(&moved, first + 3), Some(next), "the next epoch's asking finds the title's write");
+        // Not on a thread that prepares no title submission, nor through
+        // `writes`: asked each time, as before.
+        write(p + 3 * PAGE);
+        let (plain, asked_again) = writes(start, end, false).expect("watched");
+        assert_eq!(stamp(&asked_again, first + 3), Some(plain));
+        // A step of ours that does not say where it wrote: nothing stands.
+        unknown_written();
+        assert!(JOURNAL.lock().unwrap().burst.is_empty());
+        // Not freed: the journal keeps its pages' last writes, and a test
+        // given the same addresses would find them written.
+    }
+
+    /// `VICTORY_ASK_BURST`, two views of the same pages, each kept after a
+    /// guard pass: a write of ours through one view is reported at the
+    /// other from the journal (the guards are not asked again within the
+    /// epoch); the title's write through a view after the asking waits for
+    /// the next epoch, whose guard pass reports it.
+    #[test]
+    fn a_burst_reports_our_write_at_every_view() {
+        const SIZE: usize = 2 * BLOCK;
+        let _burst = burst_test();
+        let (section, one, two) = two_views(SIZE);
+        let (p1, p2) = (one / PAGE, two / PAGE);
+        let (_, taken) = refresh_writes(one, one + SIZE, true).expect("a view");
+        assert_eq!(taken.len(), 2, "the first guard pass takes the pages in");
+        refresh_writes(two, two + SIZE, true).expect("a view");
+        {
+            let j = JOURNAL.lock().unwrap();
+            assert!(covered(&j.burst, p1, p1 + 2) && covered(&j.burst, p2, p2 + 2), "both views kept");
+        }
+        let (now, _) = refresh_writes(one, one + SIZE, true).expect("a view");
+        // Ours through view two, block 1, as a landing writes: the guards
+        // opened first, the bytes, then the journal told.
+        writing(two + BLOCK, 8);
+        // SAFETY: view two, opened just now.
+        unsafe { ((two + BLOCK) as *mut u8).write_volatile(7) };
+        ours(two + BLOCK, 8);
+        let (later, at_one) = refresh_writes(one, one + SIZE, true).expect("a view");
+        assert!(later > now);
+        assert_eq!(stamp(&at_one, p1 + 1), Some(later), "our write through view two is reported at view one");
+        assert!(stamp(&at_one, p1).is_none_or(|w| w <= now), "block 0 not written");
+        // The title writes block 0 through view one (the fault opens it).
+        // SAFETY: view one; the guard's handler opens the block.
+        unsafe { (one as *mut u8).write_volatile(9) };
+        let (_, within) = refresh_writes(one, one + SIZE, true).expect("a view");
+        assert!(stamp(&within, p1).is_none_or(|w| w <= now), "the title's write after the asking waits for the next epoch");
+        burst_end();
+        epoch_moves(MOVED_BY_SUBMIT);
+        burst_begin();
+        let (next, moved) = refresh_writes(one, one + SIZE, true).expect("a view");
+        assert_eq!(stamp(&moved, p1), Some(next), "the next epoch's guard pass reports it");
+        // Told unmapped (and left mapped: the journal keeps the pages' last
+        // writes, and a test given the same addresses would find them
+        // written).
+        title_memory_remapped(one, SIZE);
+        title_memory_remapped(two, SIZE);
+        let j = JOURNAL.lock().unwrap();
+        assert!(!covered(&j.burst, p1, p1 + 1) && !covered(&j.burst, p2, p2 + 1), "unmapped views are let go");
+        let _ = section;
     }
 }

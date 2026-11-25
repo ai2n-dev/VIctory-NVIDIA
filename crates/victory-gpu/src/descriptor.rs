@@ -124,14 +124,63 @@ const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
-/// start, end, heap.
+/// start, end, heap. Taken alone ([`heaps_alone`]) but where
+/// [`heap_sync_batch`] lets the readers share it.
 #[cfg(windows)]
-static SHADER_HEAPS: std::sync::Mutex<Vec<(u64, u64, usize)>> = std::sync::Mutex::new(Vec::new());
+static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether the pass over heap pages copied as bytes ([`sync_heaps`]) takes
+/// a page's fingerprints at once, and shares the list of heaps with the
+/// recording threads' lookups (`VICTORY_HEAP_SYNC_BATCH=1`; off by
+/// default). It looks at some 250,000 slots a frame for 13,000 mirrored,
+/// taking the fingerprints' lock for each, and held the list of heaps for
+/// the whole pass, which every descriptor the title makes in a
+/// shader-visible heap looks up ([`shader_slot`]): up to 56 ms a frame of
+/// the recording threads' waits, summed.
+#[cfg(windows)]
+fn heap_sync_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_BATCH").is_some_and(|v| v == "1"))
+}
+
+/// The list of heaps, alone (as the mutex it was).
+#[cfg(windows)]
+fn heaps_alone() -> std::sync::RwLockWriteGuard<'static, Vec<(u64, u64, usize)>> {
+    SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The list of heaps for a reader: shared with [`heap_sync_batch`], alone
+/// without it. (Nothing that holds it takes it again.)
+#[cfg(windows)]
+enum HeapsRead {
+    Shared(std::sync::RwLockReadGuard<'static, Vec<(u64, u64, usize)>>),
+    Alone(std::sync::RwLockWriteGuard<'static, Vec<(u64, u64, usize)>>),
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for HeapsRead {
+    type Target = Vec<(u64, u64, usize)>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            HeapsRead::Shared(g) => g,
+            HeapsRead::Alone(g) => g,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn heaps_read() -> HeapsRead {
+    if heap_sync_batch() {
+        HeapsRead::Shared(SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        HeapsRead::Alone(heaps_alone())
+    }
+}
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 #[cfg(windows)]
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = heaps_read();
     let &(_, _, at) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))?;
@@ -178,7 +227,11 @@ pub(crate) fn sync_heaps() {
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored) = (0u64, 0u64, 0u64);
     let mut page_bytes: Vec<u8> = Vec::new();
-    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let batch = heap_sync_batch();
+    // A page's slots, for `HostHeap::mirror_copied_page`: index, handle,
+    // where the record is in `page_bytes`.
+    let mut page_slots: Vec<(u32, u64, std::ops::Range<usize>)> = Vec::new();
+    let heaps = heaps_read();
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
@@ -205,6 +258,7 @@ pub(crate) fn sync_heaps() {
                 if crate::host::read_into_unless_failed(from as *const u8, &mut page_bytes) {
                     pages += 1;
                     let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                    page_slots.clear();
                     for index in slots {
                         let handle = start + index * step;
                         // A record that straddles the range's ends is left
@@ -216,11 +270,19 @@ pub(crate) fn sync_heaps() {
                             continue;
                         };
                         looked += 1;
+                        if batch {
+                            page_slots.push((index as u32, handle, at..at + step as usize));
+                            continue;
+                        }
                         // Only a record that is not the one last seen there
                         // (`HostHeap::mirror_copied`).
                         if host.mirror_copied(index as u32, handle, record) {
                             mirrored += 1;
                         }
+                    }
+                    // The page's slots together (`VICTORY_HEAP_SYNC_BATCH`).
+                    if batch {
+                        mirrored += host.mirror_copied_page(&page_slots, &page_bytes);
                     }
                 }
                 page += crate::watch::PAGE;
@@ -279,7 +341,7 @@ fn changed_slots(
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = heaps_alone();
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
@@ -292,7 +354,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heaps = heaps_alone();
         heaps.retain(|&(_, _, h)| h != at);
     }
 }
@@ -1098,7 +1160,7 @@ pub(crate) extern "system" fn create_heap(
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        let mut heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heaps = heaps_alone();
         heaps.push((start, start + size, at));
     }
     #[cfg(not(windows))]
@@ -1255,6 +1317,100 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_HEAP_SYNC_BATCH`: a page's slots taken together
+    /// (`HostHeap::mirror_copied_page`) are mirrored as one by one
+    /// (`HostHeap::mirror_copied`): the same slots made, the same counts,
+    /// nothing again for records seen, one for a record changed, none for
+    /// a slot never looked at that holds nothing. (Named for the software
+    /// adapter's set: the host heaps need the host device.)
+    #[cfg(windows)]
+    #[test]
+    fn warp_heap_sync_batch_mirrors_what_one_by_one_mirrors() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const SLOTS: usize = 64;
+        let make = || {
+            // SAFETY: a plain allocation of ours, freed at the end.
+            let memory = unsafe {
+                VirtualAlloc(std::ptr::null(), crate::watch::PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            };
+            assert!(!memory.is_null());
+            let desc = HeapDesc {
+                kind: SAMPLERS,
+                count: SLOTS as u32,
+                flags: SHADER_VISIBLE,
+                nodes: 1,
+            };
+            let placement = Placement {
+                address: memory as u64,
+                size: (SLOTS * 16) as u64,
+            };
+            let mut h: This = std::ptr::null();
+            assert_eq!(create(desc, placement, &mut h), S_OK);
+            (memory, h)
+        };
+        let ((one_memory, one), (two_memory, two)) = (make(), make());
+        let (Some(one_host), Some(two_host)) = (heap(one).host(), heap(two).host()) else {
+            eprintln!("descriptor tests: skipped, no host device");
+            return;
+        };
+        // Records made elsewhere and copied in as bytes, into both heaps.
+        let mut elsewhere = [[0u64; 2]; 3];
+        for (k, filter) in [(0usize, 21u32), (1, 5), (2, 0)] {
+            let sampler = [filter, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, elsewhere[k].as_mut_ptr() as u64);
+        }
+        let put = |memory: *mut std::ffi::c_void, slot: usize, k: usize| {
+            // SAFETY: a slot of the heap's 16-byte records, a record of ours.
+            unsafe { std::ptr::copy_nonoverlapping(elsewhere[k].as_ptr().cast::<u8>(), memory.cast::<u8>().add(slot * 16), 16) };
+        };
+        for memory in [one_memory, two_memory] {
+            put(memory, 3, 0);
+            put(memory, 4, 1);
+            put(memory, 9, 0);
+            put(memory, 10, 2);
+        }
+        // Each heap's page as `sync_heaps` reads it, and its slots.
+        let page = |memory: *mut std::ffi::c_void| -> Vec<u8> {
+            // SAFETY: the heap's records, ours.
+            unsafe { std::slice::from_raw_parts(memory.cast::<u8>(), SLOTS * 16) }.to_vec()
+        };
+        let one_by_one = |bytes: &[u8]| -> u64 {
+            (0..SLOTS)
+                .filter(|&i| one_host.mirror_copied(i as u32, one_memory as u64 + 16 * i as u64, &bytes[16 * i..16 * i + 16]))
+                .count() as u64
+        };
+        let together = |bytes: &[u8]| -> u64 {
+            let slots: Vec<(u32, u64, std::ops::Range<usize>)> =
+                (0..SLOTS).map(|i| (i as u32, two_memory as u64 + 16 * i as u64, 16 * i..16 * i + 16)).collect();
+            two_host.mirror_copied_page(&slots, bytes)
+        };
+        let same = |what: &str, a: u64, b: u64| {
+            assert_eq!(a, b, "{what}: as many mirrored");
+            for i in 0..SLOTS as u32 {
+                assert_eq!(one_host.made(i), two_host.made(i), "{what}: slot {i}");
+            }
+        };
+        let (a, b) = (one_by_one(&page(one_memory)), together(&page(two_memory)));
+        same("first look", a, b);
+        assert_eq!(a, 4, "the four records copied in");
+        let (a, b) = (one_by_one(&page(one_memory)), together(&page(two_memory)));
+        same("nothing changed", a, b);
+        assert_eq!(a, 0);
+        for memory in [one_memory, two_memory] {
+            put(memory, 4, 0);
+        }
+        let (a, b) = (one_by_one(&page(one_memory)), together(&page(two_memory)));
+        same("one record changed", a, b);
+        assert_eq!(a, 1);
+        for (h, memory) in [(one, one_memory), (two, two_memory)] {
+            slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+            // SAFETY: this allocation belongs to the test.
+            unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+        }
     }
 
     #[test]

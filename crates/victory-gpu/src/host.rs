@@ -2367,7 +2367,90 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// When it was sent, the frame it was sent in and its place among that
+    /// frame's flights: for [`flights_on_card`].
+    sent: std::time::Instant,
+    frame: u64,
+    place: u32,
 }
+
+/// The frame a flight sent now belongs to and its place among that
+/// frame's flights.
+fn flight_place() -> (u64, u32) {
+    static PLACE: Mutex<(u64, u32)> = Mutex::new((0, 0));
+    let frame = crate::queue::frames_presented();
+    let mut place = PLACE.lock().unwrap_or_else(|e| e.into_inner());
+    if place.0 != frame {
+        *place = (frame, 0);
+    }
+    place.1 += 1;
+    (frame, place.1 - 1)
+}
+
+/// With [`relay`], for the relay's frame line (prefix "flights on the card
+/// per frame:"): the card's time per flight, from its send (or the landing
+/// of the flight before it, if later) to the moment the relay found it run.
+/// For the frame being counted: its sum, its flights, its longest flight
+/// and that one's place; then, over the frames done since the last line:
+/// frames, sums, flights, longest flights summed, their places summed.
+struct OnCard {
+    frame: u64,
+    last: Option<std::time::Instant>,
+    sum_us: u64,
+    flights: u64,
+    longest_us: u64,
+    longest_at: u64,
+    done: [u64; 5],
+}
+
+static ON_CARD: Mutex<OnCard> = Mutex::new(OnCard {
+    frame: 0,
+    last: None,
+    sum_us: 0,
+    flights: 0,
+    longest_us: 0,
+    longest_at: 0,
+    done: [0; 5],
+});
+
+/// The relay found the flights among `items` run by the card.
+fn flights_on_card(items: &[Late]) {
+    let now = std::time::Instant::now();
+    let mut c = ON_CARD.lock().unwrap_or_else(|e| e.into_inner());
+    for item in items {
+        let Late::Run(flight) = item else {
+            continue;
+        };
+        if flight.frame != c.frame {
+            if c.flights > 0 {
+                let (sum, flights, longest, at) = (c.sum_us, c.flights, c.longest_us, c.longest_at);
+                for (d, n) in c.done.iter_mut().zip([1, sum, flights, longest, at]) {
+                    *d += n;
+                }
+            }
+            (c.frame, c.sum_us, c.flights, c.longest_us, c.longest_at) = (flight.frame, 0, 0, 0, 0);
+        }
+        let from = match c.last {
+            Some(last) if last > flight.sent => last,
+            _ => flight.sent,
+        };
+        let us = now.saturating_duration_since(from).as_micros() as u64;
+        c.last = Some(now);
+        c.sum_us += us;
+        c.flights += 1;
+        if us > c.longest_us {
+            c.longest_us = us;
+            c.longest_at = u64::from(flight.place);
+        }
+    }
+}
+
+/// With [`relay`]: the waits of [`relay_wait`], since the last frame line,
+/// by what was not done when each began (prefix "relay waits per frame:"):
+/// microseconds and waits while the card had not run the last flight sent
+/// (the line's target); microseconds and waits while it had, and the relay
+/// was landing.
+static RELAY_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One thing in the line of what waits for the card, in order.
 enum Late {
@@ -3150,6 +3233,10 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
+    // For the frame line: whether the card is what this waits for, or the
+    // relay's landing of what the card has run.
+    // SAFETY: a plain query.
+    let card_busy = host().is_some_and(|h| unsafe { h.fence.GetCompletedValue() } < line.target);
     let was_working = working(false);
     let waiting = std::time::Instant::now();
     while !done(&line) {
@@ -3159,6 +3246,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
+    let split = if card_busy { 0 } else { 2 };
+    RELAY_WAITS[split].fetch_add(us, Ordering::Relaxed);
+    RELAY_WAITS[split + 1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
@@ -3228,7 +3318,10 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                flights_on_card(&items);
+                host.relay_land(items, &mut fetch);
+            }
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the host's fence and this thread's event.
@@ -3359,6 +3452,29 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        let w: Vec<f64> = RELAY_WAITS.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "relay waits per frame: {:.1} ms in {:.1} waits begun while the card had not run the last flight sent, \
+             {:.1} ms in {:.1} begun when it had (the relay landing)",
+            w[0] / 1000.0,
+            w[1],
+            w[2] / 1000.0,
+            w[3],
+        );
+        let done = std::mem::take(&mut ON_CARD.lock().unwrap_or_else(|e| e.into_inner()).done);
+        if done[0] > 0 {
+            let n = done[0] as f64;
+            tracing::info!(
+                "flights on the card per frame: {:.1} ms summed over {:.1} flights (each from its send, or the flight \
+                 before it found run, to its being found run); the longest {:.1} ms, at place {:.1} of the frame's \
+                 flights on average ({} frames)",
+                done[1] as f64 / 1000.0 / n,
+                done[2] as f64 / n,
+                done[3] as f64 / 1000.0 / n,
+                done[4] as f64 / n,
+                done[0],
+            );
+        }
         if inflight_fetch() {
             let i: Vec<f64> = INFLIGHT_STATS.iter().map(|i| i.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -3551,6 +3667,11 @@ fn read_backs(list: &HostList) {
                     );
                 }
                 buffer.Unmap(0, None);
+                // The rows are there: with `VICTORY_ASK_BURST=1` the
+                // journal is told.
+                if *rows > 0 {
+                    crate::watch::ours(*at, (*rows - 1) * *pitch + *row);
+                }
             }
         }
     }
@@ -5021,6 +5142,9 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            // The title's: its refreshes may use the burst's askings
+            // (`crate::watch::burst`).
+            let _title = crate::watch::title_submission();
             self.submit(&runs, true)
         };
         let Some((mut submitted, sent)) = sent else {
@@ -5035,6 +5159,7 @@ impl Host {
             join_ranges(written, sent.back.iter().flat_map(|(_, ranges)| ranges.iter().copied()));
             *flying += order.len();
             *target = *submitted;
+            let (frame, place) = flight_place();
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -5042,6 +5167,9 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                sent: std::time::Instant::now(),
+                frame,
+                place,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -5079,6 +5207,7 @@ impl Host {
             join_ranges(written, sent.back.iter().flat_map(|(_, ranges)| ranges.iter().copied()));
             *flying += 1;
             *target = *submitted;
+            let (frame, place) = flight_place();
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,
@@ -5086,6 +5215,9 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
+                sent: std::time::Instant::now(),
+                frame,
+                place,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -5318,6 +5450,10 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        // A title submission with `VICTORY_ASK_BURST=1`: the epoch is read
+        // here, after what let the submission in, and before any asking its
+        // refreshes rely on (`crate::watch::burst`); until `burst_end`.
+        crate::watch::burst_begin();
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
@@ -5361,6 +5497,7 @@ impl Host {
         }
         batch.flush();
         crate::watch::ask_once_end();
+        crate::watch::burst_end();
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -6699,7 +6836,12 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         for step in &self.deferred().copies {
-            let started = std::time::Instant::now();
+            // Timed only where the time is counted: a refresh is timed by
+            // its batch, and asking the clock for each of some 34,000 steps
+            // a frame cost about 2 ms.
+            let timed = !matches!(step, Step::Refresh(..) | Step::GpuWrite(..) | Step::Texture(_));
+            let started = timed.then(std::time::Instant::now);
+            let elapsed_us = || started.map_or(0, |s| s.elapsed().as_micros() as u64);
             let copied = match step {
                 &Step::Copy(dst, src, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -6713,6 +6855,8 @@ impl HostList {
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
+                    // And the burst's (`VICTORY_ASK_BURST`), at every view.
+                    crate::watch::ours(dst, len);
                     len
                 }
                 &Step::Fill(dst, src, len) => {
@@ -6745,11 +6889,13 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        // Nor does any asking of the burst's.
+                        crate::watch::unknown_written();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
-                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                        add(C::RunUs, elapsed_us());
                     }
                     continue;
                 }
@@ -6777,7 +6923,7 @@ impl HostList {
                     continue;
                 }
             };
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            PREPARING[0].fetch_add(elapsed_us(), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
     }
@@ -7117,16 +7263,20 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         // destination.
         unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
     };
-    if len == 0 || write(dst as usize, len) {
+    if len == 0 {
         return;
     }
-    for_pieces(dst as usize, len, 64 << 10, |at, n| {
-        if !write(at, n) {
-            for_pieces(at, n, 4 << 10, |at, n| {
-                write(at, n);
-            });
-        }
-    });
+    if !write(dst as usize, len) {
+        for_pieces(dst as usize, len, 64 << 10, |at, n| {
+            if !write(at, n) {
+                for_pieces(at, n, 4 << 10, |at, n| {
+                    write(at, n);
+                });
+            }
+        });
+    }
+    // The bytes are there: with `VICTORY_ASK_BURST=1` the journal is told.
+    crate::watch::ours(dst as usize, len);
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
@@ -7349,6 +7499,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        crate::watch::sync_line(frames);
         card_clock_line(frames, ms);
         crate::queue2::line(frames);
         crate::shadow::back_line(frames);
@@ -8446,6 +8597,136 @@ void main() {
         drop(lists);
     }
 
+    /// `VICTORY_ASK_BURST=1` (with `VICTORY_ASYNC_SUBMIT=1`): title
+    /// submissions in one epoch, sent ahead. 0 takes in a copy B of a
+    /// megabyte of title memory; 1 refreshes a copy A of all of it (asked
+    /// once for the epoch, B's range among it) and its shader writes a dword
+    /// in B's range, landed; 2 refreshes B, answered from the epoch's
+    /// asking, and its shader reads that dword through B. It must find what
+    /// 1's shader wrote: the landing is ours and told to the journal
+    /// (`watch::ours`), nothing asks the kernel again. Without the switch,
+    /// the same as before (every submission asks).
+    #[test]
+    fn warp_a_burst_sees_what_its_flights_landed_through_another_copy() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let Some(host) = host() else {
+            return;
+        };
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!("queue2_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)");
+            return;
+        }
+        const PIECE: usize = 64 << 10;
+        const LEN: usize = 4 << 20;
+        const MIB: usize = 1 << 20;
+        // SAFETY: a plain allocation of our own.
+        let title = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as *mut u8;
+        assert!(!title.is_null());
+        let dword = |at: usize| unsafe { title.add(at).cast::<u32>() };
+        for i in 0..LEN / 4 {
+            // SAFETY: inside the allocation.
+            unsafe { dword(i * 4).write_volatile(0x5A00_0000 | i as u32) };
+        }
+        crate::shadow::register(0x54_5454, title as u64, LEN as u64);
+        crate::shadow::register(0x55_5555, (title as usize + MIB) as u64, MIB as u64);
+        let a = crate::shadow::find(title as u64, LEN as u64).expect("copy A");
+        let b = crate::shadow::find((title as usize + MIB) as u64, MIB as u64).expect("copy B");
+        assert!(!std::sync::Arc::ptr_eq(&a, &b), "two copies");
+        let code = compile(ADD, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the test's shader");
+        // SAFETY: the shader's own root signature; plain creation.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("a root signature");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            (root, pso)
+        };
+        // A title submission of the epoch: refreshes `copy` whole and, if
+        // `shade`, stores `copy[from] + add` at `copy[to]` (offsets in the
+        // copy), `to`'s piece declared shader-written.
+        let submit = |copy: &std::sync::Arc<crate::shadow::Shadow>, start: usize, len: usize, shade: Option<(usize, usize, u32)>| {
+            let list = host.new_list().expect("a host list");
+            copy.refresh(&list, (title as usize + start) as u64, len as u64);
+            if let Some((from, to, add)) = shade {
+                copy.gpu_writes(&list, (title as usize + start + to / PIECE * PIECE) as u64, PIECE as u64);
+                // SAFETY: an open list; the copy's buffer, with unordered
+                // access; the shader's own root signature.
+                unsafe {
+                    list.list.SetComputeRootSignature(&root);
+                    list.list.SetPipelineState(&pso);
+                    let constants = [to as u32, from as u32, add, 1_000];
+                    list.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    list.list.SetComputeRootUnorderedAccessView(1, copy.buffer.GetGPUVirtualAddress());
+                    list.list.Dispatch(1, 1, 1);
+                }
+            }
+            list.close();
+            let _title = crate::watch::title_submission();
+            if late() {
+                host.execute_own(&list);
+            } else {
+                host.execute(&[&list]);
+            }
+            list
+        };
+        // SAFETY (all reads and writes below): inside the allocation.
+        let read = |at: usize| unsafe { dword(at).read_volatile() };
+        // The title's dword, in B's first page, before the epoch begins.
+        let x_at = MIB + 64;
+        unsafe { dword(x_at).write_volatile(0x0777_0000) };
+        crate::watch::epoch_moves(crate::watch::MOVED_BY_SUBMIT);
+        let mut lists = Vec::new();
+        // 0: B taken in.
+        lists.push(submit(&b, MIB, MIB, None));
+        // 1: A refreshed, its shader writes B's first page beside the dword.
+        let y_at = MIB + 4096;
+        lists.push(submit(&a, 0, LEN, Some((x_at, y_at, 1))));
+        // Landed (nothing orders a refresh of another copy behind a
+        // flight's shader writes): title memory holds 1's result, written
+        // by us, and the epoch has not moved.
+        settle_now(WHY_SYNC);
+        // 2: B refreshed in the same epoch, its shader reads 1's result.
+        let z_at = MIB + PIECE + 8;
+        lists.push(submit(&b, MIB, MIB, Some((y_at - MIB, z_at - MIB, 2))));
+        settle_now(WHY_SYNC);
+        assert_eq!(read(y_at), 0x0777_0001, "1: A's shader write came back");
+        assert_eq!(
+            read(z_at),
+            0x0777_0003,
+            "2: B's shader read {:#x} where 1's landing had put 0x07770001 (VICTORY_ASK_BURST={})",
+            read(z_at).wrapping_sub(2),
+            crate::watch::burst() as u8
+        );
+        for i in 0..LEN / 4 {
+            let at = i * 4;
+            let wanted = match at {
+                _ if at == x_at => 0x0777_0000,
+                _ if at == y_at => 0x0777_0001,
+                _ if at == z_at => 0x0777_0003,
+                _ => 0x5A00_0000 | i as u32,
+            };
+            assert_eq!(read(at), wanted, "dword {i} of title memory");
+        }
+        eprintln!("queue2_tests: burst {}, late {}, relay {}", crate::watch::burst(), late(), relay());
+        drop(lists);
+    }
+
     /// What a refresh sends up to a copy in the card's memory after a
     /// landing and after title writes. With `VICTORY_REFRESH_COMPARE=1`:
     /// nothing after a landing alone (the round trip: the card holds the
@@ -8583,15 +8864,43 @@ void main() {
         settle_now(WHY_SYNC);
         assert_eq!(read(b_to), b_value + 2, "B: the card had the title's changed byte");
         assert_eq!(read(c_to), 0x0123_0001 + 3, "C: the card still held what A's shader wrote");
+        // D: a 4 KiB page of piece 8 goes away, and the title writes
+        // another page of it: the compared refresh's read of that MiB
+        // fails, and the range is copied the old way, around the hole.
+        let gone = 8 * PIECE + 5 * SMALL;
+        let d_from = 8 * PIECE + 9 * SMALL + 20;
+        // (Taken: what follows counts from here.)
+        let _ = crate::shadow::refresh_compared();
+        {
+            use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+            // SAFETY: one page of our own allocation, not read again below.
+            assert_ne!(unsafe { VirtualFree(title.add(gone).cast(), SMALL, MEM_DECOMMIT) }, 0);
+        }
+        unsafe { dword(d_from).write_volatile(0x0BAD_F00D) };
+        let d_to = 33 * PIECE + 24;
+        lists.push(submit(d_from, d_to, 5));
+        settle_now(WHY_SYNC);
+        assert_eq!(read(d_to), 0x0BAD_F00D + 5, "D: the card had the title's dword beside the page not there");
+        if compare && crate::fastcopy::on() {
+            assert!(
+                crate::shadow::refresh_compared()[2] >= 1,
+                "D: the compared read failed and the range went the old way"
+            );
+        }
         // Nothing else moved.
         for i in 0..LEN / 4 {
             let at = i * 4;
+            if (gone..gone + SMALL).contains(&at) {
+                continue;
+            }
             let wanted = match at {
                 _ if at == a_from => 0x0123_0000,
                 _ if at == a_to => 0x0123_0001,
                 _ if at == b_from => b_value,
                 _ if at == b_to => b_value + 2,
                 _ if at == c_to => 0x0123_0004,
+                _ if at == d_from => 0x0BAD_F00D,
+                _ if at == d_to => 0x0BAD_F00D + 5,
                 _ => 0x5A00_0000 | i as u32,
             };
             assert_eq!(read(at), wanted, "dword {i} of title memory");
