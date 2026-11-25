@@ -7049,6 +7049,17 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+/// [`read_into`], by the CPU with `VICTORY_COPY_FAST=1` (`crate::fastcopy`):
+/// the same answer, but what `dst` holds when it is false is not the
+/// kernel's partial copy. Only for callers that do not look at `dst` then.
+pub(crate) fn read_into_unless_failed(src: *const u8, dst: &mut [u8]) -> bool {
+    if crate::fastcopy::on() {
+        crate::fastcopy::copy(src, dst.as_mut_ptr(), dst.len())
+    } else {
+        read_into(src, dst)
+    }
+}
+
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
