@@ -278,7 +278,23 @@ pub(crate) enum Ind {
     WouldStore,
     WouldSource,
     WouldList,
-    /// Counted with the switch on.
+    /// With the switch on: batches opened, executions clamped by a batch
+    /// (jobs), and draws or mesh dispatches clamped alone although the
+    /// switch is on (more than 64 records, a layout a job cannot hold, no
+    /// batch buffer or shader); batches closed, by why ([`Boundary`]: a
+    /// dispatch, a storing draw, another host list, a bigger batch
+    /// buffer); batches that filled up, and that gave way to a batch of
+    /// other copies with all places taken.
+    BatchOpened,
+    BatchJobs,
+    BatchAlone,
+    ClosedDispatch,
+    ClosedStore,
+    ClosedList,
+    ClosedGrown,
+    BatchFull,
+    BatchEvicted,
+    /// How many counters there are.
     Count,
 }
 
@@ -318,6 +334,21 @@ pub(crate) fn log_indirect(frames: f64) {
         at(Ind::WouldSource),
         at(Ind::WouldList),
     );
+    if batching() != 0 {
+        tracing::info!(
+            "indirect batches per frame (VICTORY_INDIRECT_BATCH={}): {:.0} opened, {:.0} executions batched, {:.0}              clamped alone; closed for {:.0} dispatches, {:.0} storing draws, {:.0} new lists, {:.0} bigger buffers;              {:.0} filled up, {:.0} gave way to other copies",
+            batching(),
+            at(Ind::BatchOpened),
+            at(Ind::BatchJobs),
+            at(Ind::BatchAlone),
+            at(Ind::ClosedDispatch),
+            at(Ind::ClosedStore),
+            at(Ind::ClosedList),
+            at(Ind::ClosedGrown),
+            at(Ind::BatchFull),
+            at(Ind::BatchEvicted),
+        );
+    }
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -666,7 +697,15 @@ impl State {
     /// probe is left to [`State::batch_boundary`] and
     /// [`State::count_indirect`].
     fn close_batches(&mut self, why: Boundary) {
-        let _ = why;
+        if self.batches.is_empty() {
+            return;
+        }
+        ind(match why {
+            Boundary::Dispatch => Ind::ClosedDispatch,
+            Boundary::Store => Ind::ClosedStore,
+            Boundary::List => Ind::ClosedList,
+            Boundary::Grown => Ind::ClosedGrown,
+        });
         self.batches.clear();
     }
 
@@ -3175,11 +3214,11 @@ impl State {
         // Batched validation (`batching`): the record is clamped by the
         // dispatch of a batch opened earlier in the list, or of one opened
         // now. Anything a batch cannot take is clamped alone below.
-        if batching() == 1
-            && kind != DISPATCH
-            && let Some(ran) = self.execute_batched(list, &signature, (kind, stride, max), arguments, &args, counter.as_ref())
-        {
-            return ran;
+        if batching() == 1 && kind != DISPATCH {
+            match self.execute_batched(list, &signature, (kind, stride, max), arguments, &args, counter.as_ref()) {
+                Some(ran) => return ran,
+                None => ind(Ind::BatchAlone),
+            }
         }
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
@@ -3363,10 +3402,14 @@ impl State {
                 // A full batch of the same copies gives way to a bigger one;
                 // otherwise, with every place taken, the one used longest ago.
                 let step = match found {
-                    Some(i) => (self.batches.remove(i).step + 1).min(BATCH_CAPS.len() - 1),
+                    Some(i) => {
+                        ind(Ind::BatchFull);
+                        (self.batches.remove(i).step + 1).min(BATCH_CAPS.len() - 1)
+                    }
                     None => 0,
                 };
                 if self.batches.len() >= BATCHES_OPEN {
+                    ind(Ind::BatchEvicted);
                     self.batches.remove(0);
                 }
                 let cap = BATCH_CAPS[step];
@@ -3385,6 +3428,7 @@ impl State {
                     return None;
                 }
                 list.indirect_batch_readable(&buffer);
+                ind(Ind::BatchOpened);
                 // The batch's dispatch replaced the compute root signature
                 // and pipeline.
                 self.host_pipeline = 0;
@@ -3405,6 +3449,7 @@ impl State {
         // the batch above).
         unsafe { crate::indirect::write_job(batch.table as *mut u8, batch.jobs, &job) };
         batch.jobs += 1;
+        ind(Ind::BatchJobs);
         // Last: the one used most recently.
         self.batches.push(batch);
         // The copies brought up to date at submission, before the list
