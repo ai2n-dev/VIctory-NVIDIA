@@ -203,7 +203,7 @@ enum Boundary {
 
 /// Batched validation of indirect records (`VICTORY_INDIRECT_BATCH`; off by
 /// default): 0 off (unset or `0`: the per-execution clamp, and windows if
-/// `VICTORY_INDIRECT_WINDOW=1`), 1 batched.
+/// `VICTORY_INDIRECT_WINDOW=1`), 1 batched, 2 (`check`) checked only.
 ///
 /// With 1, an indirect draw or mesh dispatch of 64 records or fewer is
 /// clamped by a batch ([`crate::indirect::open_batch`]): the first such
@@ -223,6 +223,15 @@ enum Boundary {
 /// more than 64 records and layouts a job cannot hold are clamped alone as
 /// before. Takes precedence over `VICTORY_INDIRECT_WINDOW`.
 ///
+/// With `check` the batches are opened and take their jobs as with 1, but
+/// their dispatch stores each job's records as the source held them, and
+/// every execution is still clamped alone and drawn from that; just before
+/// it a compare of ours counts the executions whose records changed since
+/// their batch's dispatch ([`crate::indirect::batch_check`], logged with
+/// the batch line): each is a record 1 would have drawn from old bytes, a
+/// writer the boundaries miss. It costs more than either path; for telling
+/// whether 1 can be trusted in a scene. Count buffers are not compared.
+///
 /// What it changes besides the cost: a record over a bound runs empty
 /// instead of being cut to the bound (a window's rules), records past a
 /// count buffer's count are stored empty and the host execution reads all
@@ -233,8 +242,20 @@ fn batching() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("1") => 1,
+        Ok("check") => 2,
         _ => 0,
     })
+}
+
+/// What [`State::execute_batched`] did with an execution.
+enum Batched {
+    /// A batch clamped it and it ran (or its draw could not be prepared).
+    Ran(bool),
+    /// No batch can take it: it is clamped alone.
+    Alone,
+    /// `check`: a batch took it and its records are compared; it is
+    /// clamped alone and drawn as without the switch.
+    Checked,
 }
 
 /// The most batches open at once in one title list ([`batching`]).
@@ -347,6 +368,12 @@ pub(crate) fn log_indirect(frames: f64) {
             at(Ind::ClosedGrown),
             at(Ind::BatchFull),
             at(Ind::BatchEvicted),
+        );
+    }
+    if batching() == 2 {
+        let (checked, differed) = crate::indirect::batch_checked();
+        tracing::info!(
+            "indirect batch check since the start: {checked} executions compared, {differed} whose records              changed between their batch's clamp and the execution"
         );
     }
 }
@@ -3214,10 +3241,11 @@ impl State {
         // Batched validation (`batching`): the record is clamped by the
         // dispatch of a batch opened earlier in the list, or of one opened
         // now. Anything a batch cannot take is clamped alone below.
-        if batching() == 1 && kind != DISPATCH {
+        if batching() != 0 && kind != DISPATCH {
             match self.execute_batched(list, &signature, (kind, stride, max), arguments, &args, counter.as_ref()) {
-                Some(ran) => return ran,
-                None => ind(Ind::BatchAlone),
+                Batched::Ran(ran) => return ran,
+                Batched::Alone => ind(Ind::BatchAlone),
+                Batched::Checked => {}
             }
         }
         // A window of records clamped in one pass (`windows`): for single
@@ -3227,7 +3255,7 @@ impl State {
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
-            && batching() != 1
+            && batching() == 0
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -3362,8 +3390,7 @@ impl State {
     }
 
     /// [`State::execute_indirect`] through a batch ([`batching`]) for a
-    /// draw or mesh dispatch: `Some` with whether it ran, `None` if no batch
-    /// can take it (nothing recorded; it is clamped alone).
+    /// draw or mesh dispatch ([`Batched`]; with `Alone` nothing is recorded).
     fn execute_batched(
         &mut self,
         list: &HostList,
@@ -3372,7 +3399,23 @@ impl State {
         arguments: u64,
         args: &std::sync::Arc<crate::shadow::Shadow>,
         counter: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64)>,
-    ) -> Option<bool> {
+    ) -> Batched {
+        match self.batched(list, signature, (kind, stride, max), arguments, args, counter) {
+            Some(done) => done,
+            None => Batched::Alone,
+        }
+    }
+
+    /// [`State::execute_batched`]; `None` for [`Batched::Alone`].
+    fn batched(
+        &mut self,
+        list: &HostList,
+        signature: &ID3D12CommandSignature,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        counter: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+    ) -> Option<Batched> {
         use crate::indirect::{BATCH_CAPS, BATCH_HEAD, BATCH_JOB};
         const INDEXED: u32 = 1;
         const MESH: u32 = 10;
@@ -3416,7 +3459,7 @@ impl State {
                 let (table_gpu, table) = list.scratch(BATCH_HEAD + BATCH_JOB * u64::from(cap))?;
                 // SAFETY: the list's upload memory, 256-byte aligned, of the
                 // table's size; nothing reads it before the list runs.
-                unsafe { crate::indirect::start_table(table, crate::indirect::batch_flags()) };
+                unsafe { crate::indirect::start_table(table, crate::indirect::batch_flags(batching() == 2)) };
                 if !crate::indirect::open_batch(
                     list,
                     (&buffer, state),
@@ -3458,6 +3501,15 @@ impl State {
         if let Some((s, at)) = counter {
             s.refresh(list, *at, 4);
         }
+        if batching() == 2 {
+            // The records as the batch's dispatch found them against what
+            // they are now; then clamped alone and drawn (by the caller).
+            if crate::indirect::batch_check(list, (&buffer, at), (&args.buffer, offset), (bytes / 4) as u32) {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
+            return Some(Batched::Checked);
+        }
         // A draw whose shaders store to buffers closes the batches here:
         // its own record was clamped before it.
         let ran = match kind {
@@ -3467,7 +3519,7 @@ impl State {
         if !ran {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why(format!("indirect kind {kind}: prepare failed"));
-            return Some(false);
+            return Some(Batched::Ran(false));
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x} (batched)"), false));
@@ -3484,7 +3536,7 @@ impl State {
             self.mesh_scissor(list, false);
         }
         DRAWN.fetch_add(1, Ordering::Relaxed);
-        Some(true)
+        Some(Batched::Ran(true))
     }
 }
 

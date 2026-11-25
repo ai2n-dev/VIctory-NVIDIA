@@ -785,6 +785,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint2 head = table.Load2(0);
     bool stats = (head.y & 1u) != 0;
     bool charge = (head.y & 2u) != 0;
+    // Bit 2 (VICTORY_INDIRECT_BATCH=check): the records are stored as the
+    // source holds them, to be compared with it at their executions.
+    bool raw = (head.y & 4u) != 0;
     bool active = id.x < head.x;
     uint4 job = uint4(0, 0, 0, 0);
     uint2 more = uint2(0, 0);
@@ -873,6 +876,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     for (uint q = 0; q < records; q++) {
         uint dst_at = more.y + q * stride;
         uint src_at = job.w + q * stride;
+        if (raw) {
+            for (uint w = 0; w < stride; w += 4) {
+                dst_args.Store(dst_at + w, src_args.Load(src_at + w));
+            }
+            continue;
+        }
         if (q >= live) {
             // Past the count: a record that draws nothing.
             for (uint z = 0; z < stride; z += 4) {
@@ -969,8 +978,14 @@ pub(crate) fn batch_budget() -> bool {
 
 /// The flags of a new batch's table: the mesh diagnostics with the
 /// diagnostics feature (as the per-execution clamp notes them), the budget
-/// as [`batch_budget`] says.
-pub(crate) fn batch_flags() -> u32 {
+/// as [`batch_budget`] says. For `check` (`VICTORY_INDIRECT_BATCH=check`)
+/// only bit 2: the records go to the batch buffer as the source holds
+/// them, charge nothing and note nothing (the executions are clamped
+/// alone, and charged there).
+pub(crate) fn batch_flags(check: bool) -> u32 {
+    if check {
+        return 4;
+    }
     u32::from(cfg!(feature = "diagnostics")) | (u32::from(batch_budget()) << 1)
 }
 
@@ -1115,6 +1130,110 @@ fn record_batch_open(
         l.ResourceBarrier(&second[skip..]);
     }
     true
+}
+
+/// Executions checked by `VICTORY_INDIRECT_BATCH=check` so far, and those
+/// whose source records had changed since their batch's dispatch.
+static BATCH_CHECKED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Since the start: executions `VICTORY_INDIRECT_BATCH=check` compared, and
+/// those whose records had changed between their batch's dispatch and
+/// their own execution (each one a record batching would have clamped from
+/// old bytes: a writer the boundaries miss).
+pub(crate) fn batch_checked() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (BATCH_CHECKED[0].load(Relaxed), BATCH_CHECKED[1].load(Relaxed))
+}
+
+/// `VICTORY_INDIRECT_BATCH=check`, at an execution whose job a batch took:
+/// the `words` dwords its batch stored at `snapshot` of the batch buffer
+/// (the source records as they were when the batch's dispatch ran) are
+/// compared, at this point of the list, with the source records at `src`
+/// now, by the window check's compare ([`CHECK_SOURCE`]) into the list's
+/// check results ([`WindowCheck`]), which the list's next recording reads
+/// at its submission. Runs compute work of ours, so the caller binds its
+/// pipeline again after it. False if nothing was recorded.
+pub(crate) fn batch_check(
+    list: &HostList,
+    snapshot: (&ID3D12Resource, u64),
+    src: (&ID3D12Resource, u64),
+    words: u32,
+) -> bool {
+    const BATCH_CHECK_USE: usize = usize::MAX - 0x7b;
+    let (Some(cmp), Some(check)) = (compare(), list.window_check()) else {
+        return false;
+    };
+    if list.first_use(BATCH_CHECK_USE) {
+        // At this recording's submission: what the list's last run found.
+        let words = WindowCheck {
+            args: check.args.clone(),
+            budget: check.budget.clone(),
+            results: check.results.clone(),
+            data: check.data,
+        };
+        list.defer_host(move || {
+            let (checked, differed, before, now) = words.take();
+            if checked == 0 {
+                return;
+            }
+            use std::sync::atomic::Ordering::Relaxed;
+            BATCH_CHECKED[0].fetch_add(u64::from(checked), Relaxed);
+            BATCH_CHECKED[1].fetch_add(u64::from(differed), Relaxed);
+            if differed > 0 {
+                tracing::warn!(
+                    differed,
+                    checked,
+                    ?before,
+                    ?now,
+                    "batch check: an execution's records changed between its batch's clamp and the                      execution (a writer the batch boundaries miss)"
+                );
+            }
+        });
+    }
+    // SAFETY: live buffers.
+    let (snapshot_gpu, src_gpu, results, dummy) = unsafe {
+        (
+            snapshot.0.GetGPUVirtualAddress() + snapshot.1,
+            src.0.GetGPUVirtualAddress() + src.1,
+            check.results.GetGPUVirtualAddress(),
+            check.budget.GetGPUVirtualAddress(),
+        )
+    };
+    record_batch_check(cmp, &list.list, snapshot.0, (snapshot_gpu, src_gpu), (results, dummy), words);
+    true
+}
+
+/// [`batch_check`] on a bare command list: the batch buffer `batch` (in
+/// indirect arguments, as batches leave it) is made readable by shaders
+/// too for the compare of `words` dwords at `snapshot` with `src`, which
+/// counts into `results` (the compare also zeroes three words at `dummy`),
+/// then left as it was.
+fn record_batch_check(
+    cmp: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    batch: &ID3D12Resource,
+    (snapshot, src): (u64, u64),
+    (results, dummy): (u64, u64),
+    words: u32,
+) {
+    let args = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    let both = D3D12_RESOURCE_STATES(args.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+    // SAFETY: an open list; the compare's own root signature and pipeline;
+    // live buffers. The wait for every earlier shader write first: the
+    // compare must see what a writer the boundaries missed wrote.
+    unsafe {
+        l.ResourceBarrier(&[uav_barrier(), transition(batch, args, both)]);
+        l.SetComputeRootSignature(&cmp.root);
+        l.SetPipelineState(&cmp.pso);
+        l.SetComputeRoot32BitConstants(0, 1, (&raw const words).cast(), 0);
+        l.SetComputeRootShaderResourceView(1, snapshot);
+        l.SetComputeRootShaderResourceView(2, src);
+        l.SetComputeRootUnorderedAccessView(3, results);
+        l.SetComputeRootUnorderedAccessView(4, dummy);
+        l.Dispatch(1, 1, 1);
+        l.ResourceBarrier(&[transition(batch, both, args)]);
+    }
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -1854,6 +1973,74 @@ void main() {
         let (hits, spent) = (get(hits_ptr, 0, 1)[0], get(budget_ptr, 0, 1)[0]);
         assert_eq!(hits, 1 + 2 + 3 + 10 + 20, "every execution runs its own record");
         assert_eq!(spent, hits * 64, "and each record is charged once");
+    }
+
+    /// `VICTORY_INDIRECT_BATCH=check`: a batch told to store its records as
+    /// they are (flag 4) keeps them as its dispatch found them; a shader
+    /// that writes one of them afterwards, before that record's execution,
+    /// is found by the compare there, and the record left alone is not.
+    #[test]
+    fn warp_batch_check_finds_a_record_written_after_its_batch() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let compare = compile_cs(&warp.device, CHECK_SOURCE).expect("the compare must compile on WARP");
+        let (_src, src_ptr, src_gpu) = warp.shared_buffer(256);
+        put(src_ptr, 0, &[5, 1, 1, 0xD0]);
+        put(src_ptr, 64, &[9, 1, 1, 0xD1]);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_results, results_ptr, results_gpu) = warp.shared_buffer(256);
+        let (_dummy, _, dummy_gpu) = warp.shared_buffer(256);
+        // SAFETY: mapped buffers of these sizes.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(results_ptr, 0, 256);
+        }
+        let (_table, table_ptr, table_gpu) = batch_table(&warp, 64, 4);
+        let dst = warp.default_uav(256);
+        // SAFETY: a live buffer.
+        let dst_gpu = unsafe { dst.GetGPUVirtualAddress() };
+        assert!(record_batch_open(
+            &warp.batch,
+            &warp.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            table_gpu,
+            src_gpu,
+            None,
+            64,
+        ));
+        let job = |src_offset: u32, dst_offset: u32| Job {
+            kind: 10,
+            stride: 16,
+            records: 1,
+            src_offset,
+            count_offset: None,
+            dst_offset,
+        };
+        // SAFETY (each write): the table holds 64 jobs; nothing submitted.
+        unsafe {
+            write_job(table_ptr, 0, &job(0, 0));
+            write_job(table_ptr, 1, &job(64, 128));
+        }
+        record_batch_check(&compare, &warp.list, &dst, (dst_gpu, src_gpu), (results_gpu, dummy_gpu), 4);
+        // A writer the boundaries would have missed: the second record's
+        // first word goes up by one.
+        // SAFETY: an open list; the worker's root signature and pipeline.
+        unsafe {
+            warp.list.SetComputeRootSignature(&warp.worker.root);
+            warp.list.SetPipelineState(&warp.worker.pso);
+            warp.list.SetComputeRootUnorderedAccessView(0, src_gpu + 64);
+            warp.list.Dispatch(1, 1, 1);
+        }
+        record_batch_check(&compare, &warp.list, &dst, (dst_gpu + 128, src_gpu + 64), (results_gpu, dummy_gpu), 4);
+        warp.submit_and_wait();
+        let results = get(results_ptr, 0, 18);
+        assert_eq!(results[1], 2, "both executions compared");
+        assert_eq!(results[0], 1, "one record changed after its batch's dispatch");
+        assert_eq!(results[2..6], [9, 1, 1, 0xD1], "as the batch found it");
+        assert_eq!(results[10..14], [10, 1, 1, 0xD1], "as it is at its execution");
+        assert_eq!(get(budget_ptr, 0, 3), [0, 0, 0], "a check batch charges nothing");
     }
 
     /// The batched clamp gives what the per-execution clamp gives a window
