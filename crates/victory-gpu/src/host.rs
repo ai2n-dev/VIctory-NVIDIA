@@ -6935,6 +6935,15 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         2 => return,
         _ => {}
     }
+    copy_mapped_as(dst, src, len, title_dst, crate::fastcopy::on());
+}
+
+/// [`copy_mapped`]; `fast`: a copy into host memory is made by the CPU
+/// (`crate::fastcopy`, `VICTORY_COPY_FAST=1`), not by the kernel. A fault
+/// there is taken as the kernel's read failing, and the fallback below,
+/// through the kernel, rewrites the whole destination. A title destination
+/// is always written by the kernel (it must not fault into the guards).
+pub(crate) fn copy_mapped_as(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, fast: bool) {
     if len == 0 {
         return;
     }
@@ -6957,7 +6966,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
-    let whole = read(src, dst, len);
+    let whole = if fast && !title_dst { crate::fastcopy::copy(src, dst, len) } else { read(src, dst, len) };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
@@ -7038,6 +7047,17 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
+}
+
+/// [`read_into`], by the CPU with `VICTORY_COPY_FAST=1` (`crate::fastcopy`):
+/// the same answer, but what `dst` holds when it is false is not the
+/// kernel's partial copy. Only for callers that do not look at `dst` then.
+pub(crate) fn read_into_unless_failed(src: *const u8, dst: &mut [u8]) -> bool {
+    if crate::fastcopy::on() {
+        crate::fastcopy::copy(src, dst.as_mut_ptr(), dst.len())
+    } else {
+        read_into(src, dst)
+    }
 }
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not

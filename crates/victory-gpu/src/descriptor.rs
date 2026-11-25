@@ -198,9 +198,11 @@ pub(crate) fn sync_heaps() {
                 let to = (page + crate::watch::PAGE).min(range_end);
                 // The page's records are read through the kernel, into a
                 // copy: a page the title unmaps meanwhile fails the read
-                // where 2,048 reads in place would fault.
+                // where 2,048 reads in place would fault. (A page that
+                // fails is left alone: `VICTORY_COPY_FAST=1` reads it by
+                // the CPU, `crate::fastcopy`.)
                 page_bytes.resize(to - from, 0);
-                if crate::host::read_into(from as *const u8, &mut page_bytes) {
+                if crate::host::read_into_unless_failed(from as *const u8, &mut page_bytes) {
                     pages += 1;
                     let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                     for index in slots {
