@@ -6823,7 +6823,12 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         for step in &self.deferred().copies {
-            let started = std::time::Instant::now();
+            // Timed only where the time is counted: a refresh is timed by
+            // its batch, and asking the clock for each of some 34,000 steps
+            // a frame cost about 2 ms.
+            let timed = !matches!(step, Step::Refresh(..) | Step::GpuWrite(..) | Step::Texture(_));
+            let started = timed.then(std::time::Instant::now);
+            let elapsed_us = || started.map_or(0, |s| s.elapsed().as_micros() as u64);
             let copied = match step {
                 &Step::Copy(dst, src, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -6873,7 +6878,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
-                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                        add(C::RunUs, elapsed_us());
                     }
                     continue;
                 }
@@ -6901,7 +6906,7 @@ impl HostList {
                     continue;
                 }
             };
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            PREPARING[0].fetch_add(elapsed_us(), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
     }
@@ -8708,15 +8713,43 @@ void main() {
         settle_now(WHY_SYNC);
         assert_eq!(read(b_to), b_value + 2, "B: the card had the title's changed byte");
         assert_eq!(read(c_to), 0x0123_0001 + 3, "C: the card still held what A's shader wrote");
+        // D: a 4 KiB page of piece 8 goes away, and the title writes
+        // another page of it: the compared refresh's read of that MiB
+        // fails, and the range is copied the old way, around the hole.
+        let gone = 8 * PIECE + 5 * SMALL;
+        let d_from = 8 * PIECE + 9 * SMALL + 20;
+        // (Taken: what follows counts from here.)
+        let _ = crate::shadow::refresh_compared();
+        {
+            use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+            // SAFETY: one page of our own allocation, not read again below.
+            assert_ne!(unsafe { VirtualFree(title.add(gone).cast(), SMALL, MEM_DECOMMIT) }, 0);
+        }
+        unsafe { dword(d_from).write_volatile(0x0BAD_F00D) };
+        let d_to = 33 * PIECE + 24;
+        lists.push(submit(d_from, d_to, 5));
+        settle_now(WHY_SYNC);
+        assert_eq!(read(d_to), 0x0BAD_F00D + 5, "D: the card had the title's dword beside the page not there");
+        if compare && crate::fastcopy::on() {
+            assert!(
+                crate::shadow::refresh_compared()[2] >= 1,
+                "D: the compared read failed and the range went the old way"
+            );
+        }
         // Nothing else moved.
         for i in 0..LEN / 4 {
             let at = i * 4;
+            if (gone..gone + SMALL).contains(&at) {
+                continue;
+            }
             let wanted = match at {
                 _ if at == a_from => 0x0123_0000,
                 _ if at == a_to => 0x0123_0001,
                 _ if at == b_from => b_value,
                 _ if at == b_to => b_value + 2,
                 _ if at == c_to => 0x0123_0004,
+                _ if at == d_from => 0x0BAD_F00D,
+                _ if at == d_to => 0x0BAD_F00D + 5,
                 _ => 0x5A00_0000 | i as u32,
             };
             assert_eq!(read(at), wanted, "dword {i} of title memory");

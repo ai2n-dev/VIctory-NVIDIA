@@ -3299,10 +3299,29 @@ impl Shadow {
             static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         SCRATCH.with(|scratch| {
-            let mut title = scratch.borrow_mut();
-            title.clear();
-            title.resize(to - from, 0);
-            if !crate::host::read_into(from as *const u8, &mut title) {
+            let mut scratch = scratch.borrow_mut();
+            // With `VICTORY_COPY_FAST=1` the window is read by the CPU
+            // (`crate::host::read_into_unless_failed`), into scratch memory
+            // kept at its size and not cleared: a read that fails is not
+            // looked at (the range goes the old way below), one that does
+            // not fills all of it. Zeroing up to a MiB and reading it again
+            // through the kernel was most of the refreshes' compare.
+            let fast = crate::fastcopy::on();
+            if fast {
+                if scratch.len() < to - from {
+                    scratch.resize(to - from, 0);
+                }
+            } else {
+                scratch.clear();
+                scratch.resize(to - from, 0);
+            }
+            let title = &mut scratch[..to - from];
+            let read = if fast {
+                crate::host::read_into_unless_failed(from as *const u8, title)
+            } else {
+                crate::host::read_into(from as *const u8, title)
+            };
+            if !read {
                 REFRESH_COMPARED[2].fetch_add(1, Ordering::Relaxed);
                 self.copy(from, to);
                 return;
