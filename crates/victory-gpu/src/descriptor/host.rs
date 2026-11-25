@@ -26,6 +26,22 @@ pub(crate) struct HostHeap {
     sampler: bool,
     /// The record (view index and generation) each slot was last made from.
     made: Mutex<Vec<u64>>,
+    /// `VICTORY_RECORD_FAST=1` (`None` without it): per slot, the record
+    /// its host slot is made from, for [`HostHeap::mirror`] to answer a
+    /// slot made from the record the title has there now without taking
+    /// `made`'s lock (the recording threads' waits on it were 27 to 32 ms a
+    /// frame, summed: every draw mirrors every slot its tables name, and
+    /// most of them are made already). 0: ask under the lock.
+    ///
+    /// Invariant, while `made`'s lock is free: `published[i]` is 0 or
+    /// `made[i]`, and a non-zero one was stored only after host slot `i`
+    /// was made from that record and kept what it views. Every change of
+    /// `made[i]`, and every remaking of host slot `i` in place, first
+    /// stores 0 here under the lock ([`HostHeap::unpublish`]); only the
+    /// end of `mirror`'s making stores the record again. A reader that
+    /// sees the record is then ordered before any such change, as one
+    /// that took the lock before it.
+    published: Option<Box<[std::sync::atomic::AtomicU64]>>,
     /// A fingerprint of the record each slot held when the pass over
     /// records copied in as bytes last looked at it
     /// ([`HostHeap::mirror_copied`]; 0: never looked at). Made on first use.
@@ -858,6 +874,12 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
+        Self::new_with(sampler, count, crate::descriptor::record_fast())
+    }
+
+    /// [`HostHeap::new`], with the made records published for readers
+    /// that skip `made`'s lock ([`HostHeap::published`]) if `fast`.
+    pub(crate) fn new_with(sampler: bool, count: u32, fast: bool) -> Option<Self> {
         let host = host()?;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
@@ -951,6 +973,7 @@ impl HostHeap {
             dynamic: extra,
             sampler,
             made: Mutex::new(vec![0; count as usize]),
+            published: fast.then(|| (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()),
             copied: Mutex::new(Vec::new()),
             kept: Mutex::new(vec![None; (count + extra) as usize]),
             next: Mutex::new((0, vec![false; DYNAMIC as usize])),
@@ -1396,6 +1419,9 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
+            // Made again in place: readers wait for it, as they waited
+            // for the lock (the next `mirror` under it publishes again).
+            self.unpublish(slot);
             if let Some(kept) = make(&view, self.cpu(slot)) {
                 self.keep(slot, kept);
                 remade += 1;
@@ -1427,6 +1453,7 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        self.unpublish(index);
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => null_for(&view, self.cpu(index)),
             None => null_view(self.cpu(index)),
@@ -1660,13 +1687,23 @@ impl HostHeap {
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = kept.get_mut(index as usize) {
-            // A running submission may still read the old resource through
-            // this slot.
-            if let Some(old) = std::mem::replace(slot, resource) {
-                crate::host::retire(old);
-            }
+        let Some(slot) = kept.get_mut(index as usize) else {
+            return;
+        };
+        // A running submission may still read the old resource through
+        // this slot.
+        let Some(old) = std::mem::replace(slot, resource) else {
+            return;
+        };
+        // `VICTORY_RECORD_FAST`: retired after the lock (which every made
+        // slot takes; a retirement may release the resource there and
+        // then, or take the list of retired objects): retired a little
+        // later, so held for the submissions running then, which are as
+        // many or more.
+        if crate::descriptor::record_fast() {
+            drop(kept);
         }
+        crate::host::retire(old);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -1926,12 +1963,29 @@ impl HostHeap {
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        // `VICTORY_RECORD_FAST`: a slot made from this very record, whose
+        // view still stands, is what the lock would find with nothing to
+        // do (`published`).
+        if tag == VIEW_TAG
+            && let Some(published) = &self.published
+            && published[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
+            && let Some(view) = view_at(i, generation)
+        {
+            #[cfg(feature = "diagnostics")]
+            MIRRORED_FAST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(view);
+        }
+        #[cfg(feature = "diagnostics")]
+        if self.published.is_some() {
+            MIRRORED_FAST[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if made[index as usize] != 0 {
+                self.unpublish(index);
                 made[index as usize] = 0;
                 self.make_null(index);
                 let _ = self.note_buffer(index, None, false);
@@ -1974,6 +2028,7 @@ impl HostHeap {
                 KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Some(view);
             }
+            self.unpublish(index);
             made[index as usize] = if later { 0 } else { key };
             let kept = if later {
                 None
@@ -1984,8 +2039,47 @@ impl HostHeap {
                 null_for(&view, self.cpu(index));
             }
             self.keep(index, kept.flatten());
+            if !later {
+                self.publish(index, key);
+            }
+        } else {
+            // Made from it before, under this lock: done.
+            self.publish(index, key);
         }
         Some(view)
+    }
+
+    /// `VICTORY_RECORD_FAST`: host slot `index` is made from record `key`
+    /// and keeps what it views (called under `made`'s lock, with
+    /// `made[index] == key`).
+    fn publish(&self, index: u32, key: u64) {
+        if let Some(published) = &self.published {
+            published[index as usize].store(key, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// `VICTORY_RECORD_FAST`: host slot `index` is about to change, or to
+    /// be made from another record: readers take `made`'s lock from now on
+    /// (called under it, before the change).
+    fn unpublish(&self, index: u32) {
+        if let Some(slot) = self.published.as_ref().and_then(|p| p.get(index as usize)) {
+            slot.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Whether what slot `index` publishes agrees with `made` (tests): 0,
+    /// or the record it is made from.
+    #[cfg(test)]
+    pub(crate) fn published_agrees(&self, index: u32) -> Option<bool> {
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let published = self.published.as_ref()?[index as usize].load(std::sync::atomic::Ordering::Acquire);
+        Some(published == 0 || published == made[index as usize])
+    }
+
+    /// The record slot `index` publishes (tests).
+    #[cfg(test)]
+    pub(crate) fn published(&self, index: u32) -> Option<u64> {
+        Some(self.published.as_ref()?[index as usize].load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// Whether slot `index` is backed by a made host descriptor (tests).
@@ -2889,6 +2983,11 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
 /// Writes of a slot with another view of the placed texture it showed,
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_RECORD_FAST`: slots [`HostHeap::mirror`] answered from what
+/// they publish, and slots it took `made`'s lock for.
+#[cfg(feature = "diagnostics")]
+pub(crate) static MIRRORED_FAST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a slot written with another view of the placed texture it
 /// shows keeps showing the old one until the new is made;

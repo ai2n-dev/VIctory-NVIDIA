@@ -143,6 +143,17 @@ fn heap_sync_batch() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_BATCH").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_RECORD_FAST=1` (off by default): the recording threads' ways
+/// around locks that change what waits for what, for an A/B of their cost:
+/// host slots made from the record the title has there now are answered
+/// without the heap's lock (`host::HostHeap::mirror`, its `published`),
+/// and the list of shader-visible heaps is shared by its readers
+/// ([`heaps_read`]).
+pub(crate) fn record_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORD_FAST").is_some_and(|v| v == "1"))
+}
+
 /// The list of heaps, alone (as the mutex it was).
 #[cfg(windows)]
 fn heaps_alone() -> std::sync::RwLockWriteGuard<'static, Vec<(u64, u64, usize)>> {
@@ -168,9 +179,19 @@ impl std::ops::Deref for HeapsRead {
     }
 }
 
+///
+/// `VICTORY_RECORD_FAST` shares it too: the pass over copied pages then no
+/// longer holds back the title's `Create*View` calls into shader-visible
+/// heaps ([`shader_slot`], 48 to 57 ms a frame of the recording threads'
+/// waits, summed) nor lists giving back dynamic slots. Nothing taken under
+/// the list needs it alone: a view the title makes during the pass is
+/// mirrored from the record the slot holds then (`HostHeap::mirror` reads
+/// the slot, not the pass's copy of the page), under the heap's own locks,
+/// as the draws' mirroring already runs beside the pass; heaps are still
+/// added and removed alone.
 #[cfg(windows)]
 fn heaps_read() -> HeapsRead {
-    if heap_sync_batch() {
+    if heap_sync_batch() || record_fast() {
         HeapsRead::Shared(SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()))
     } else {
         HeapsRead::Alone(heaps_alone())
@@ -341,7 +362,8 @@ fn changed_slots(
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = heaps_alone();
+    // (Only read: alone without `heaps_read`'s sharing, as it was.)
+    let heaps = heaps_read();
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
@@ -1267,6 +1289,93 @@ mod tests {
         assert_eq!(create(bad, none, &mut h), E_INVALIDARG);
     }
 
+    /// Views the title makes into a placed shader-visible heap, and records
+    /// it copies in as bytes, while the pass over copied pages runs on
+    /// another thread (with `VICTORY_RECORD_FAST` both hold the list of
+    /// heaps at once): nothing waits for ever, and after one more pass
+    /// every slot written is made, from the record it holds.
+    #[cfg(windows)]
+    #[test]
+    fn warp_views_made_while_the_pass_runs_are_mirrored() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const SLOTS: usize = 64;
+        // SAFETY: a plain allocation of ours, freed at the end.
+        let memory = unsafe {
+            VirtualAlloc(std::ptr::null(), crate::watch::PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: SAMPLERS,
+            count: SLOTS as u32,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: (SLOTS * 16) as u64,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        let Some(host) = heap(h).host() else {
+            eprintln!("descriptor tests: skipped, no host device");
+            return;
+        };
+        let base = memory as u64;
+        let mut elsewhere = [[0u64; 2]; 3];
+        for (k, filter) in [(0usize, 21u32), (1, 5), (2, 0)] {
+            let sampler = [filter, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, elsewhere[k].as_mut_ptr() as u64);
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    sync_heaps();
+                }
+            });
+            let began = std::time::Instant::now();
+            let mut n = 3usize;
+            while began.elapsed() < std::time::Duration::from_millis(300) {
+                n = n.wrapping_mul(1103515245).wrapping_add(12345);
+                let i = (n >> 8) % SLOTS;
+                let filter = [21u32, 5, 0][(n >> 4) % 3];
+                if i % 2 == 0 {
+                    // Through the device method (mirrored at once).
+                    let sampler = [filter, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+                    create_sampler(std::ptr::null(), &sampler, base + 16 * i as u64);
+                } else {
+                    // Copied in as bytes (left to the pass).
+                    // SAFETY: slot `i` of the heap's memory, a record of ours.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            elsewhere[(n >> 4) % 3].as_ptr().cast::<u8>(),
+                            (base + 16 * i as u64) as *mut u8,
+                            16,
+                        )
+                    };
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        sync_heaps();
+        for i in 0..SLOTS {
+            let handle = base + 16 * i as u64;
+            if view(handle).is_none() {
+                continue;
+            }
+            assert!(host.made(i as u32), "slot {i} holds a view and is not made");
+            assert_ne!(host.published_agrees(i as u32), Some(false), "slot {i}");
+            // Made from the record it holds: mirroring it again makes nothing.
+            assert!(host.mirror(i as u32, handle, false).is_some());
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
     /// A descriptor copied into a placed heap as bytes is mirrored before
     /// the next submission, even though no descriptor method saw the copy.
     #[cfg(windows)]
@@ -1410,6 +1519,156 @@ mod tests {
             slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
             // SAFETY: this allocation belongs to the test.
             unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// `VICTORY_RECORD_FAST`: a host heap that publishes its made records
+    /// mirrors as one that does not, step by step: the same views
+    /// answered, the same slots made; a slot rewritten between two draws
+    /// is made again (and publishes its new record), a slot holding no
+    /// view any more is made null and publishes nothing until it holds one.
+    #[cfg(windows)]
+    #[test]
+    fn warp_published_slots_mirror_as_the_lock_does() {
+        const SLOTS: usize = 8;
+        let (Some(fast), Some(plain)) = (
+            host::HostHeap::new_with(true, SLOTS as u32, true),
+            host::HostHeap::new_with(true, SLOTS as u32, false),
+        ) else {
+            eprintln!("descriptor tests: skipped, no host device");
+            return;
+        };
+        // The title's slots (16-byte sampler records), shared by both.
+        let mut title = vec![[0u64; 2]; SLOTS];
+        let at = |title: &mut Vec<[u64; 2]>, i: usize| title[i].as_mut_ptr() as u64;
+        let write = |title: &mut Vec<[u64; 2]>, i: usize, filter: u32| {
+            let sampler = [filter, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, at(title, i));
+        };
+        let key = |title: &mut Vec<[u64; 2]>, i: usize| {
+            // SAFETY: a record of ours.
+            let [_, v, g] = unsafe { (at(title, i) as *const [u32; 3]).read_unaligned() };
+            u64::from(g) << 32 | u64::from(v)
+        };
+        let both = |title: &mut Vec<[u64; 2]>, what: &str| {
+            for i in 0..SLOTS {
+                let handle = at(title, i);
+                let (a, b) = (fast.mirror(i as u32, handle, true), plain.mirror(i as u32, handle, true));
+                assert_eq!(a, b, "{what}: slot {i} answered otherwise");
+                assert_eq!(fast.made(i as u32), plain.made(i as u32), "{what}: slot {i}");
+                assert_eq!(fast.published_agrees(i as u32), Some(true), "{what}: slot {i}");
+            }
+        };
+        write(&mut title, 1, 21);
+        write(&mut title, 2, 5);
+        both(&mut title, "first draw");
+        assert_eq!(fast.published(1), Some(key(&mut title, 1)));
+        assert_eq!(fast.published(3), Some(0), "a slot never written");
+        both(&mut title, "the same slots again");
+        // Rewritten between two draws of the same list.
+        write(&mut title, 1, 0);
+        assert_ne!(fast.published(1), Some(key(&mut title, 1)));
+        both(&mut title, "slot 1 rewritten");
+        assert_eq!(fast.published(1), Some(key(&mut title, 1)), "the new record");
+        // No view of ours any more: made null.
+        let kept = title[1];
+        title[1] = [0; 2];
+        both(&mut title, "slot 1 holds nothing");
+        assert_eq!(fast.published(1), Some(0));
+        // And the same record as before written back: made again.
+        title[1] = kept;
+        both(&mut title, "slot 1 written back");
+        assert_eq!(fast.published(1), Some(key(&mut title, 1)));
+    }
+
+    /// `VICTORY_RECORD_FAST`: threads that mirror the same slots (two
+    /// lists recording at once) while another rewrites them and makes some
+    /// null: what a slot publishes always agrees with what it is made from
+    /// (checked under the lock meanwhile), and once the writes stop, one
+    /// more pass leaves every slot made from the record it holds, as a
+    /// heap that publishes nothing has it.
+    #[cfg(windows)]
+    #[test]
+    fn warp_published_slots_stay_right_under_threads() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        const SLOTS: usize = 16;
+        let (Some(fast), Some(plain)) = (
+            host::HostHeap::new_with(true, SLOTS as u32, true),
+            host::HostHeap::new_with(true, SLOTS as u32, false),
+        ) else {
+            eprintln!("descriptor tests: skipped, no host device");
+            return;
+        };
+        // Records made elsewhere, copied in whole by the writer, 16 bytes
+        // in one aligned store. (A reader may still see a record torn, as
+        // the title's own writes can be: its words then name no view, and
+        // the slot is made null, under the lock, as before.)
+        #[repr(C, align(16))]
+        struct Slot(std::cell::UnsafeCell<u128>);
+        // SAFETY: written and read by volatile accesses only (a test of
+        // title memory, which other threads write as they like).
+        unsafe impl Sync for Slot {}
+        let mut records = [[0u64; 2]; 3];
+        for (k, filter) in [(0usize, 21u32), (1, 5), (2, 0)] {
+            let sampler = [filter, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, records[k].as_mut_ptr() as u64);
+        }
+        let records: Vec<u128> = records.iter().map(|r| u128::from(r[0]) | u128::from(r[1]) << 64).collect();
+        let title: Vec<Slot> = (0..SLOTS).map(|_| Slot(std::cell::UnsafeCell::new(0))).collect();
+        // SAFETY: slot `i` of `title`, 16 bytes, aligned.
+        let put = |i: usize, record: u128| unsafe { title[i].0.get().write_volatile(record) };
+        for i in 0..SLOTS {
+            put(i, records[i % 3]);
+        }
+        let handle = |i: usize| title[i].0.get() as u64;
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (fast, stop) = (&fast, &stop);
+                s.spawn(move || {
+                    let mut n: usize = t;
+                    while !stop.load(Relaxed) {
+                        n = n.wrapping_mul(1103515245).wrapping_add(12345);
+                        let i = (n >> 8) % SLOTS;
+                        let _ = fast.mirror(i as u32, handle(i), true);
+                    }
+                });
+            }
+            {
+                let (fast, stop) = (&fast, &stop);
+                s.spawn(move || {
+                    while !stop.load(Relaxed) {
+                        for i in 0..SLOTS as u32 {
+                            assert_eq!(fast.published_agrees(i), Some(true), "slot {i} publishes a record it is not made from");
+                        }
+                    }
+                });
+            }
+            let mut n = 7usize;
+            let began = std::time::Instant::now();
+            let mut round = 0u64;
+            while began.elapsed() < std::time::Duration::from_millis(400) {
+                round += 1;
+                if round % 64 == 0 {
+                    std::thread::yield_now();
+                }
+                n = n.wrapping_mul(1103515245).wrapping_add(12345);
+                let i = (n >> 8) % SLOTS;
+                // Now and then a record that names no view (made null).
+                put(i, if round % 7 == 0 { 0 } else { records[(n >> 4) % 3] });
+            }
+            for i in 0..SLOTS {
+                put(i, records[i % 3]);
+            }
+            stop.store(true, Relaxed);
+        });
+        for i in 0..SLOTS {
+            let (a, b) = (fast.mirror(i as u32, handle(i), true), plain.mirror(i as u32, handle(i), true));
+            assert_eq!(a, b, "slot {i}");
+            assert!(fast.made(i as u32) && plain.made(i as u32), "slot {i}");
+            // SAFETY: slot `i` of `title`.
+            let [_, v, g] = unsafe { (handle(i) as *const [u32; 3]).read_unaligned() };
+            assert_eq!(fast.published(i as u32), Some(u64::from(g) << 32 | u64::from(v)), "slot {i}");
         }
     }
 
