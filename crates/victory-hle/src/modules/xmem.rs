@@ -162,6 +162,17 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
+    if victory_gpu::guard_cache() {
+        // What the GPU side's guards keep of a placeholder's holes is
+        // exact only while every change there is told
+        // (`victory_gpu::guard_cache`).
+        if !base.is_null() {
+            victory_gpu::title_memory_changed(base as usize, size);
+        }
+        if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+            victory_gpu::title_placeholder_reserved(at as usize, size);
+        }
+    }
     at
 }
 
@@ -319,6 +330,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
             VirtualFree(address, 0, MEM_RELEASE);
+            if victory_gpu::guard_cache() {
+                victory_gpu::title_memory_released(address as usize, None);
+            }
             return;
         }
         let user = address.cast::<u8>();

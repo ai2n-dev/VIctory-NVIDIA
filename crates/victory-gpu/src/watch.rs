@@ -269,7 +269,7 @@ pub(crate) fn slow_asks() -> [u64; 3] {
 /// otherwise (title memory remapped, written behind the guards, written by a
 /// step of ours that does not say where); writes of ours noted; and the
 /// epoch's moves by cause ([`MOVED_BY_SUBMIT`]..).
-pub(crate) static SYNC: [std::sync::atomic::AtomicU64; 17] = [const { std::sync::atomic::AtomicU64::new(0) }; 17];
+pub(crate) static SYNC: [std::sync::atomic::AtomicU64; 33] = [const { std::sync::atomic::AtomicU64::new(0) }; 33];
 pub(crate) const SYNC_EXECUTES: usize = 0;
 const SYNC_GUARDS: usize = 1;
 const SYNC_QUERIES: usize = 2;
@@ -295,6 +295,41 @@ pub(crate) const SYNC_EDGE_LEFT: usize = 15;
 /// With [`small`]: bytes of pages a refresh found written since its copy
 /// took them that lay in 4 KiB pages not written since, and were left.
 pub(crate) const SYNC_SMALL_LEFT: usize = 16;
+/// The guards' work in detail (the line "guard detail per frame:"):
+/// `VirtualQuery` calls [`guard`] made for blocks noted absent; the same
+/// answered from [`guard_cache`]'s ranges instead; answers kept there;
+/// ranges let go by a change of title memory the runtime was told of;
+/// `VirtualQuery` calls of [`is_view`]; those of [`protect_here`] for blocks
+/// it could not make read-only.
+const G_ABSENT_ASKS: usize = 17;
+const G_CACHE_ANSWERS: usize = 18;
+const G_CACHE_KEPT: usize = 19;
+const G_CACHE_DROPPED: usize = 20;
+const G_VIEW_ASKS: usize = 21;
+const G_PROTECT_ASKS: usize = 22;
+/// Blocks given write access back (one `VirtualProtect` each, their other
+/// views' included) because: the title wrote one (a fault); we were about to
+/// write title memory (`writing`: what shaders wrote put back, our copies
+/// into title memory); the title's kernel was about to read into it
+/// (`kernel_will_write`); a write through a view of the runtime's own landed
+/// there (`title_memory_written`); another view of its pages was mapped.
+const G_OPEN_FAULT: usize = 23;
+const G_OPEN_OURS: usize = 24;
+const G_OPEN_KERNEL: usize = 25;
+const G_OPEN_PAGES: usize = 26;
+const G_OPEN_MAPPED: usize = 27;
+/// `VirtualProtect` calls making blocks read-only again ([`protect_here`],
+/// each try of a run or a block) and for other views ([`protect_alias`]);
+/// with diagnostics, blocks made read-only again whose last opening was
+/// `G_OPEN_OURS`.
+const G_PROTECT_CALLS: usize = 28;
+const G_PROTECT_ALIAS: usize = 29;
+const G_REPROTECT_OURS: usize = 30;
+/// With [`alias_back`]: our writes into view memory made through a view of
+/// our own, and the guarded blocks under them left read-only (each would
+/// have been opened, and made read-only again at its next copy).
+const G_ALIAS_BACK: usize = 31;
+const G_ALIAS_KEPT: usize = 32;
 
 /// Adds `n` to [`SYNC`]'s place `at`.
 pub(crate) fn count(at: usize, n: u64) {
@@ -319,6 +354,39 @@ pub(crate) fn sync_line(frames: f64) {
         s[SYNC_EDGE_BYTES] / 1e6,
         s[SYNC_EDGE_LEFT] / 1e6,
         s[SYNC_SMALL_LEFT] / 1e6,
+    );
+    // Blocks asked about as absent since the last line, each once.
+    let distinct = {
+        let mut g = guards();
+        let n = g.asked.len();
+        g.asked.clear();
+        n as f64 / frames
+    };
+    tracing::info!(
+        "guard detail per frame: VirtualQuery for absent blocks {:.0} ({:.0} distinct blocks), {:.0} answered from the \
+         cache instead, {:.0} answers kept, {:.0} kept ranges let go (VICTORY_GUARD_CACHE=1); VirtualQuery by the view \
+         test {:.0}, by failed protects {:.0}; blocks opened by title writes {:.0}, by our writes {:.0}, by the title's \
+         kernel reads {:.0}, by writes through the runtime's views {:.0}, by another view mapped {:.0}; VirtualProtect \
+         back to read-only {:.0} and for other views {:.0}; blocks made read-only again last opened by our writes {:.0} \
+         (diagnostics); our writes through a view of our own {:.0}, guarded blocks under them left read-only {:.0} \
+         (VICTORY_ALIAS_BACK=1)",
+        s[G_ABSENT_ASKS],
+        distinct,
+        s[G_CACHE_ANSWERS],
+        s[G_CACHE_KEPT],
+        s[G_CACHE_DROPPED],
+        s[G_VIEW_ASKS],
+        s[G_PROTECT_ASKS],
+        s[G_OPEN_FAULT],
+        s[G_OPEN_OURS],
+        s[G_OPEN_KERNEL],
+        s[G_OPEN_PAGES],
+        s[G_OPEN_MAPPED],
+        s[G_PROTECT_CALLS],
+        s[G_PROTECT_ALIAS],
+        s[G_REPROTECT_OURS],
+        s[G_ALIAS_BACK],
+        s[G_ALIAS_KEPT],
     );
     if burst() {
         tracing::info!(
@@ -966,6 +1034,21 @@ struct Guards {
     /// (those views' blocks are in it too): a write to one opens them all.
     /// A write range can be huge (`fread`), so only these are looked up.
     aliased: BTreeSet<usize>,
+    /// With [`guard_cache`]: block ranges `[start, end)` (by start, apart)
+    /// that a query found wholly reserved, not committed and not a view,
+    /// inside one of `placeholders`. What only commits there can change is
+    /// told by the runtime ([`title_memory_changed`], [`title_memory_released`],
+    /// [`title_memory_remapped`]), which lets the ranges it touches go.
+    still: BTreeMap<usize, usize>,
+    /// With [`guard_cache`]: the title's placeholder reservations
+    /// ([`title_placeholder_reserved`]), by start address: their end.
+    placeholders: BTreeMap<usize, usize>,
+    /// Diagnostics: blocks asked about as absent since the frame line.
+    asked: BTreeSet<usize>,
+    /// Diagnostics: blocks opened last by our own writes (`G_OPEN_OURS`)
+    /// and not read-only again since.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    ours: BTreeSet<usize>,
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -973,7 +1056,146 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     clean: BTreeSet::new(),
     absent: BTreeSet::new(),
     aliased: BTreeSet::new(),
+    still: BTreeMap::new(),
+    placeholders: BTreeMap::new(),
+    asked: BTreeSet::new(),
+    ours: BTreeSet::new(),
 });
+
+/// Whether what [`guard`] learns of blocks noted absent is kept
+/// (`VICTORY_GUARD_CACHE=1`; off by default).
+///
+/// View memory lies in the title's placeholders, mapped piece by piece, and
+/// a host copy of it spans the holes between views: every guard of such a
+/// copy asked Windows again whether each hole was still uncommitted (run
+/// exp-h: 11,665 `VirtualQuery` calls a frame, some 13 ms of the submitting
+/// thread). With the switch an answer "reserved, not committed" is kept for
+/// the blocks it covers when they lie inside a placeholder the title
+/// reserved through `XMemVirtualAlloc`.
+///
+/// Why that is exact: a placeholder's pages become committed only by a call
+/// naming their address that replaces the placeholder (`VirtualAlloc2`,
+/// `MapViewOfFile3` and their kin, the runtime's own mappings) or that
+/// frees it (after which anyone may take the address). The runtime's
+/// mappings tell [`title_memory_remapped`]; with the switch the title's
+/// calls of the host's memory functions go through wrappers that tell
+/// [`title_memory_changed`] or [`title_memory_released`] once they return
+/// (`victory-hle` `modules::memory`), and `XMemVirtualAlloc` at an address
+/// tells too. Each takes the guards' lock, which a guard holds from its
+/// query to keeping the answer: an answer kept before a change is let go
+/// by its notice, one asked after it sees it. Nothing of ours commits at a
+/// title address (our allocations take addresses of the system's choice).
+/// Free memory and views reserved but not committed are not kept: the
+/// first can be taken by any allocator in the process, the second is
+/// committed by a commit through any view of its section.
+pub fn guard_cache() -> bool {
+    #[cfg(test)]
+    if CACHE_HERE.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_CACHE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`guard_cache`] for this test thread.
+    static CACHE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// With [`guard_cache`]: the title reserved `[at, at + len)` as a
+/// placeholder (`XMemVirtualAlloc`), which only calls naming its addresses
+/// can change.
+pub fn title_placeholder_reserved(at: usize, len: usize) {
+    if !guard_cache() || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut g = guards();
+    // A record overlapping it is stale (its release went unseen): gone.
+    forget_placeholders(&mut g, at, end);
+    g.placeholders.insert(at, end);
+}
+
+/// Title memory `[at, at + len)` may show something else now: a host
+/// memory call of the title's that commits, maps or reshapes it returned
+/// (`len` `usize::MAX` for "from `at` to wherever it ends"). What the guards
+/// kept of the blocks there ([`guard_cache`]) is let go.
+pub fn title_memory_changed(at: usize, len: usize) {
+    let mut g = guards();
+    if g.still.is_empty() {
+        return;
+    }
+    let end = at.saturating_add(len);
+    // A call whose length is not known lets go of the whole placeholder.
+    let (from, to) = if len == usize::MAX {
+        g.placeholders
+            .range(..=at)
+            .next_back()
+            .filter(|&(_, &e)| e > at)
+            .map_or((at, end), |(&s, &e)| (s, e))
+    } else {
+        (at, end)
+    };
+    let_go_still(&mut g, from / BLOCK, to.div_ceil(BLOCK));
+}
+
+/// Title memory `[at, at + len)` was freed or unmapped (`len` `None`: not
+/// known, the whole placeholder holding `at`): anyone may take the
+/// addresses now, so they are no placeholder of the title's any more, and
+/// nothing kept of them stands.
+pub fn title_memory_released(at: usize, len: Option<usize>) {
+    let mut g = guards();
+    if g.placeholders.is_empty() && g.still.is_empty() {
+        return;
+    }
+    let (from, to) = match len {
+        Some(len) if len > 0 => (at, at.saturating_add(len)),
+        _ => g
+            .placeholders
+            .range(..=at)
+            .next_back()
+            .filter(|&(_, &e)| e > at)
+            .map_or((at, at.saturating_add(1)), |(&s, &e)| (s, e)),
+    };
+    let (from, to) = forget_placeholders(&mut g, from, to);
+    let_go_still(&mut g, from / BLOCK, to.div_ceil(BLOCK));
+}
+
+/// Takes every placeholder record that overlaps `[from, to)` out; the
+/// span of what was taken and the range, together.
+fn forget_placeholders(g: &mut Guards, from: usize, to: usize) -> (usize, usize) {
+    let mut gone: Vec<usize> = g.placeholders.range(from..to).map(|(&s, _)| s).collect();
+    if let Some((&s, &e)) = g.placeholders.range(..from).next_back()
+        && e > from
+    {
+        gone.push(s);
+    }
+    let (mut lo, mut hi) = (from, to);
+    for s in gone {
+        if let Some(e) = g.placeholders.remove(&s) {
+            (lo, hi) = (lo.min(s), hi.max(e));
+        }
+    }
+    (lo, hi)
+}
+
+/// Lets go of the kept ranges that touch blocks `[first, last)`.
+fn let_go_still(g: &mut Guards, first: usize, last: usize) {
+    if g.still.is_empty() || first >= last {
+        return;
+    }
+    let mut gone: Vec<usize> = g.still.range(first..last).map(|(&s, _)| s).collect();
+    if let Some((&s, &e)) = g.still.range(..first).next_back()
+        && e > first
+    {
+        gone.push(s);
+    }
+    for s in gone {
+        g.still.remove(&s);
+        count(G_CACHE_DROPPED, 1);
+    }
+}
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
     GUARDS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1027,7 +1249,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // Ordinary commits need no runtime mapping notification. Reuse
             // this asking's query for the following blocks in the same region.
             if block >= uncommitted_until {
-                uncommitted_until = uncommitted_end(block);
+                uncommitted_until = absent_end(&mut g, block);
             }
             open = block >= uncommitted_until;
             if open {
@@ -1081,6 +1303,7 @@ fn is_view(start: usize, end: usize) -> bool {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         count(SYNC_QUERIES, 1);
+        count(G_VIEW_ASKS, 1);
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
         if n == 0 {
@@ -1169,9 +1392,14 @@ fn protect_alias(g: &mut Guards, block: usize) {
     }
     let mut old = 0;
     count(SYNC_PROTECTS, 1);
+    count(G_PROTECT_ALIAS, 1);
     // SAFETY: title view memory; only its protection changes.
     if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0 {
         g.protected.insert(block);
+        #[cfg(feature = "diagnostics")]
+        if g.ours.remove(&block) {
+            count(G_REPROTECT_OURS, 1);
+        }
     }
 }
 
@@ -1180,6 +1408,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
         count(SYNC_PROTECTS, 1);
+        count(G_PROTECT_CALLS, 1);
         let mut old = 0;
         // SAFETY: title view memory; only its protection changes.
         unsafe {
@@ -1194,6 +1423,14 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.extend(from..to);
         g.clean.extend(from..to);
+        #[cfg(feature = "diagnostics")]
+        if !g.ours.is_empty() {
+            let ours: Vec<usize> = g.ours.range(from..to).copied().collect();
+            for block in ours {
+                g.ours.remove(&block);
+                count(G_REPROTECT_OURS, 1);
+            }
+        }
     };
     if set(from, to) {
         note(g, from, to);
@@ -1202,16 +1439,65 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     for block in from..to {
         if set(block, block + 1) {
             note(g, block, block + 1);
-        } else if block < uncommitted_end(block) {
-            g.absent.insert(block);
+        } else {
+            count(G_PROTECT_ASKS, 1);
+            if block < uncommitted_end_in(g, block) {
+                g.absent.insert(block);
+            }
         }
     }
 }
 
-/// The end (exclusive) of the whole uncommitted blocks starting at `block`.
-fn uncommitted_end(block: usize) -> usize {
+/// [`uncommitted_end_in`] for a block noted absent, counted as such.
+fn absent_end(g: &mut Guards, block: usize) -> usize {
+    count(G_ABSENT_ASKS, 1);
+    #[cfg(feature = "diagnostics")]
+    g.asked.insert(block);
+    uncommitted_end_in(g, block)
+}
+
+/// The end (exclusive) of the whole uncommitted blocks starting at `block`:
+/// from the ranges kept with [`guard_cache`] if one holds `block`, else
+/// asked (and kept, with the switch, if it may be). Under the guards' lock,
+/// which every notice of a change takes ([`title_memory_changed`]).
+fn uncommitted_end_in(g: &mut Guards, block: usize) -> usize {
+    if let Some((_, &end)) = g.still.range(..=block).next_back()
+        && end > block
+    {
+        count(G_CACHE_ANSWERS, 1);
+        return end;
+    }
+    let (end, keep) = uncommitted_end(block);
+    if keep && end > block && guard_cache() {
+        let (from, to) = (block * BLOCK, end * BLOCK);
+        let inside = g
+            .placeholders
+            .range(..=from)
+            .next_back()
+            .is_some_and(|(_, &e)| e >= to);
+        if inside {
+            // Kept apart: joined with the kept ranges it touches (all of
+            // them uncommitted, so their union is).
+            let mut last = end;
+            let touching: Vec<usize> = g.still.range(block..=end).map(|(&s, _)| s).collect();
+            for s in touching {
+                if let Some(e) = g.still.remove(&s) {
+                    last = last.max(e);
+                }
+            }
+            g.still.insert(block, last);
+            count(G_CACHE_KEPT, 1);
+        }
+    }
+    end
+}
+
+/// The end (exclusive) of the whole uncommitted blocks starting at `block`,
+/// and whether the answer may be kept ([`guard_cache`]): reserved memory
+/// that is not a view (a placeholder), not free memory.
+fn uncommitted_end(block: usize) -> (usize, bool) {
     use windows_sys::Win32::System::Memory::{
-        MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        MEM_FREE, MEM_MAPPED, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1219,9 +1505,12 @@ fn uncommitted_end(block: usize) -> usize {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
-        (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK
+        (
+            (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK,
+            info.State == MEM_RESERVE && info.Type != MEM_MAPPED,
+        )
     } else {
-        block
+        (block, false)
     }
 }
 
@@ -1230,8 +1519,8 @@ fn uncommitted_end(block: usize) -> usize {
 /// every other view of them are opened too: the write that faulted (or is
 /// ours, `crate::host::copy_mapped`) goes through one view, and every
 /// guard over the pages must copy them again.
-fn open(g: &mut Guards, start: usize, end: usize) -> bool {
-    let any = open_here(g, start, end);
+fn open(g: &mut Guards, start: usize, end: usize, why: usize) -> bool {
+    let any = open_here(g, start, end, why);
     if start >= end || g.aliased.is_empty() {
         return any;
     }
@@ -1239,7 +1528,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
     for block in aliased {
         g.aliased.remove(&block);
         for alias in crate::inplace::pages_of(block * BLOCK) {
-            if alias / BLOCK != block && open_here(g, alias, alias.saturating_add(BLOCK)) {
+            if alias / BLOCK != block && open_here(g, alias, alias.saturating_add(BLOCK), why) {
                 #[cfg(feature = "diagnostics")]
                 ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1249,8 +1538,9 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
     any
 }
 
-/// [`open`] for one range, without the other views of its pages.
-fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
+/// [`open`] for one range, without the other views of its pages; `why`
+/// the counter of the cause (`G_OPEN_`..).
+fn open_here(g: &mut Guards, start: usize, end: usize, why: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     let blocks: Vec<usize> = g
         .protected
@@ -1260,8 +1550,15 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
     for &block in &blocks {
         g.protected.remove(&block);
         g.clean.remove(&block);
+        #[cfg(feature = "diagnostics")]
+        if why == G_OPEN_OURS {
+            g.ours.insert(block);
+        } else {
+            g.ours.remove(&block);
+        }
         let mut old = 0;
         count(SYNC_PROTECTS, 1);
+        count(why, 1);
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
     }
@@ -1273,8 +1570,12 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub(crate) fn writing(at: usize, len: usize) {
+    writing_as(at, len, G_OPEN_OURS);
+}
+
+fn writing_as(at: usize, len: usize, why: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
-    open(&mut guards(), at, at.saturating_add(len));
+    open(&mut guards(), at, at.saturating_add(len), why);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
 }
@@ -1286,7 +1587,7 @@ pub(crate) fn writing(at: usize, len: usize) {
 /// at no moment the epoch knows, and say so with [`title_memory_written`].
 pub fn kernel_will_write(at: usize, len: usize) {
     burst_drop(at, len);
-    writing(at, len);
+    writing_as(at, len, G_OPEN_KERNEL);
 }
 
 /// What `VICTORY_PAGE_WRITES` asks to be done with a write the guards do
@@ -1367,7 +1668,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }
         if mode & 1 != 0 && guarded != 0 {
-            open(&mut g, at, end);
+            open(&mut g, at, end, G_OPEN_PAGES);
         }
     }
     if pages {
@@ -1392,7 +1693,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     }
     let mut g = guards();
     for &(at, n) in &ranges {
-        if open_here(&mut g, at, at.saturating_add(n)) {
+        if open_here(&mut g, at, at.saturating_add(n), G_OPEN_MAPPED) {
             #[cfg(feature = "diagnostics")]
             ALIASES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1481,6 +1782,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     for block in aliased {
         g.aliased.remove(&block);
     }
+    // What was kept of its holes ([`guard_cache`]) stands no longer.
+    let_go_still(&mut g, at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     drop(g);
     // What the range shows changed with no write: nothing asked of it
     // stands ([`burst`]). After the guards forgot it: an asking between
@@ -1511,7 +1814,7 @@ fn install() {
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).
         let mut g = guards();
-        if open(&mut g, at, at + 1) {
+        if open(&mut g, at, at + 1, G_OPEN_FAULT) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -2284,5 +2587,152 @@ mod small_tests {
         assert_eq!(small_bit(PAGE * 3 + 5 * KERNEL_PAGE + 7), 1 << 5);
         SMALL_HERE.with(|s| s.set(false));
         assert_eq!(small_written(page, 13), ALL_SMALL, "without the switch: all of it");
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MEM_COMMIT, MEM_MAPPED, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+        MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+        MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile2, VirtualAlloc2, VirtualFree, VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    fn query(at: usize) -> MEMORY_BASIC_INFORMATION {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer.
+        unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        info
+    }
+
+    /// The kept ranges of blocks `[first, last)`.
+    fn kept(first: usize, last: usize) -> Vec<(usize, usize)> {
+        let g = guards();
+        g.still.iter().filter(|&(&s, &e)| s < last && e > first).map(|(&s, &e)| (s, e)).collect()
+    }
+
+    /// Holes of a placeholder are kept once asked, answered from what is
+    /// kept, and let go when a commit, a mapping or a free is told; a block
+    /// committed through the told path is seen.
+    #[test]
+    fn kept_holes_follow_every_told_change() {
+        CACHE_HERE.with(|c| c.set(true));
+        // SAFETY: a fresh placeholder of four blocks and a section of four.
+        let (p, section) = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                4 * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (4 * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            (p, section)
+        };
+        title_placeholder_reserved(p, 4 * BLOCK);
+        let b = p / BLOCK;
+        let pages = |block: usize| (p + block * BLOCK) / PAGE..(p + (block + 1) * BLOCK) / PAGE;
+        // SAFETY: splits the placeholder and maps block 1 of the section there.
+        let middle = unsafe {
+            VirtualFree((p + BLOCK) as *mut _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                (p + BLOCK) as *const _,
+                BLOCK as u64,
+                BLOCK,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(middle.Value as usize, p + BLOCK);
+        title_memory_remapped(p + BLOCK, BLOCK);
+        assert_eq!(guard(p, p + 4 * BLOCK), Some((0..4).flat_map(pages).collect()));
+        // The holes before and after the view are kept.
+        assert_eq!(kept(b, b + 4), [(b, b + 1), (b + 2, b + 4)]);
+        assert_eq!(guard(p, p + 4 * BLOCK), Some(Vec::new()), "nothing written since");
+        // Block 3 committed by a call the runtime tells of (the title's
+        // `VirtualAlloc2` through `victory-hle`'s wrapper).
+        // SAFETY: splits off block 3 and replaces it with committed memory.
+        unsafe {
+            VirtualFree((p + 3 * BLOCK) as *mut _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            let at = VirtualAlloc2(
+                GetCurrentProcess(),
+                (p + 3 * BLOCK) as *const _,
+                BLOCK,
+                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_eq!(at, p + 3 * BLOCK);
+        }
+        title_memory_changed(p + 3 * BLOCK, BLOCK);
+        assert!(kept(b + 3, b + 4).is_empty(), "let go");
+        assert_eq!(guard(p, p + 4 * BLOCK), Some(pages(3).collect()), "the commit is seen");
+        assert_eq!(kept(b, b + 4), [(b, b + 1), (b + 2, b + 3)]);
+        // The view unmapped by the runtime: its block is a hole again, and
+        // the holes around it stay kept.
+        // SAFETY: our view, back to a placeholder.
+        unsafe { UnmapViewOfFile2(GetCurrentProcess(), middle, MEM_PRESERVE_PLACEHOLDER) };
+        title_memory_remapped(p + BLOCK, BLOCK);
+        let gone_view = query(p + BLOCK);
+        eprintln!("a placeholder left by a view: type {:#x} (MEM_MAPPED {MEM_MAPPED:#x})", gone_view.Type);
+        assert_eq!(guard(p, p + 4 * BLOCK), Some(pages(1).collect()));
+        assert!(kept(b + 1, b + 2).iter().any(|&(s, e)| s <= b + 1 && e >= b + 2), "the new hole is kept");
+        assert_eq!(guard(p, p + 4 * BLOCK), Some(Vec::new()));
+        // Freed: anyone may take the addresses now; nothing kept there.
+        // SAFETY: the placeholder pieces and the committed block.
+        unsafe {
+            for block in 0..4 {
+                VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
+            }
+        }
+        title_memory_released(p, None);
+        assert!(kept(b, b + 4).is_empty());
+        assert!(guards().placeholders.range(p..p + 4 * BLOCK).next().is_none());
+        // Free memory is never kept.
+        let _ = guard(p, p + 4 * BLOCK);
+        assert!(kept(b, b + 4).is_empty());
+        title_memory_remapped(p, 4 * BLOCK);
+        // SAFETY: our section handle.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(section) };
+        CACHE_HERE.with(|c| c.set(false));
+    }
+
+    /// Reservations that are no placeholder of the title's are never kept.
+    #[test]
+    fn holes_outside_the_titles_placeholders_are_asked_every_time() {
+        CACHE_HERE.with(|c| c.set(true));
+        // SAFETY: a fresh placeholder, not told.
+        let p = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize
+        };
+        assert_ne!(p, 0);
+        let _ = guard(p, p + 2 * BLOCK);
+        let _ = guard(p, p + 2 * BLOCK);
+        assert!(kept(p / BLOCK, p / BLOCK + 2).is_empty());
+        // SAFETY: our placeholder.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        title_memory_remapped(p, 2 * BLOCK);
+        CACHE_HERE.with(|c| c.set(false));
     }
 }

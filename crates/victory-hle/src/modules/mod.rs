@@ -25,6 +25,8 @@ pub mod lifecycle;
 #[cfg(windows)]
 pub mod media;
 #[cfg(windows)]
+pub mod memory;
+#[cfg(windows)]
 pub mod net;
 pub mod speech;
 pub mod storage;
@@ -70,5 +72,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // The host's memory calls, told to the GPU side's guards: only with
+    // `VICTORY_GUARD_CACHE=1` (otherwise they stay the host's own).
+    #[cfg(windows)]
+    if victory_gpu::guard_cache() {
+        all.extend(memory::modules());
+    }
     all
 }
