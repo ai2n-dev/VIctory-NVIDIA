@@ -157,6 +157,41 @@ pub(crate) fn slow_asks() -> [u64; 3] {
     [0, 1, 2].map(|i| SLOW[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Since the last frame line, for [`sync_line`] (counted in every build;
+/// nothing reads them but the line): the title's submit calls
+/// (`crate::queue` `execute`); [`guard`] calls; `VirtualQuery` calls made
+/// here; `VirtualProtect` calls made here; bytes refreshed of pages only
+/// partly in their range (`crate::shadow` `copy_stale` does not note such
+/// a page copied, so every refresh reads it again).
+pub(crate) static SYNC: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+pub(crate) const SYNC_EXECUTES: usize = 0;
+const SYNC_GUARDS: usize = 1;
+const SYNC_QUERIES: usize = 2;
+const SYNC_PROTECTS: usize = 3;
+pub(crate) const SYNC_EDGE_BYTES: usize = 4;
+
+/// Adds `n` to [`SYNC`]'s place `at`.
+pub(crate) fn count(at: usize, n: u64) {
+    SYNC[at].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The frame line's look at the memory sync (prefix "memory sync per
+/// frame:"), [`SYNC`] taken.
+pub(crate) fn sync_line(frames: f64) {
+    let s = SYNC
+        .each_ref()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "memory sync per frame: {:.1} title submit calls; {:.0} guard calls, {:.0} VirtualQuery and {:.0} VirtualProtect \
+         calls by the guards; {:.2} MB refreshed of pages only partly in their range (never noted copied)",
+        s[SYNC_EXECUTES],
+        s[SYNC_GUARDS],
+        s[SYNC_QUERIES],
+        s[SYNC_PROTECTS],
+        s[SYNC_EDGE_BYTES] / 1e6,
+    );
+}
+
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -502,6 +537,7 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    count(SYNC_GUARDS, 1);
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -598,6 +634,7 @@ fn is_view(start: usize, end: usize) -> bool {
     loop {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        count(SYNC_QUERIES, 1);
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
         if n == 0 {
@@ -685,6 +722,7 @@ fn protect_alias(g: &mut Guards, block: usize) {
         return;
     }
     let mut old = 0;
+    count(SYNC_PROTECTS, 1);
     // SAFETY: title view memory; only its protection changes.
     if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0 {
         g.protected.insert(block);
@@ -695,6 +733,7 @@ fn protect_alias(g: &mut Guards, block: usize) {
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
+        count(SYNC_PROTECTS, 1);
         let mut old = 0;
         // SAFETY: title view memory; only its protection changes.
         unsafe {
@@ -730,6 +769,7 @@ fn uncommitted_end(block: usize) -> usize {
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    count(SYNC_QUERIES, 1);
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
@@ -775,6 +815,7 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
         g.protected.remove(&block);
         g.clean.remove(&block);
         let mut old = 0;
+        count(SYNC_PROTECTS, 1);
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
     }

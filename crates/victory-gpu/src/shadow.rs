@@ -3215,6 +3215,9 @@ impl Shadow {
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     *at = now;
+                } else {
+                    let bytes = ((page + 1) * PAGE).min(to).saturating_sub((page * PAGE).max(from));
+                    crate::watch::count(crate::watch::SYNC_EDGE_BYTES, bytes as u64);
                 }
                 match run {
                     Some((_, c)) if c == compared => {}

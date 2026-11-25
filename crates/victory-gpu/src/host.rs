@@ -2367,7 +2367,90 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// When it was sent, the frame it was sent in and its place among that
+    /// frame's flights: for [`flights_on_card`].
+    sent: std::time::Instant,
+    frame: u64,
+    place: u32,
 }
+
+/// The frame a flight sent now belongs to and its place among that
+/// frame's flights.
+fn flight_place() -> (u64, u32) {
+    static PLACE: Mutex<(u64, u32)> = Mutex::new((0, 0));
+    let frame = crate::queue::frames_presented();
+    let mut place = PLACE.lock().unwrap_or_else(|e| e.into_inner());
+    if place.0 != frame {
+        *place = (frame, 0);
+    }
+    place.1 += 1;
+    (frame, place.1 - 1)
+}
+
+/// With [`relay`], for the relay's frame line (prefix "flights on the card
+/// per frame:"): the card's time per flight, from its send (or the landing
+/// of the flight before it, if later) to the moment the relay found it run.
+/// For the frame being counted: its sum, its flights, its longest flight
+/// and that one's place; then, over the frames done since the last line:
+/// frames, sums, flights, longest flights summed, their places summed.
+struct OnCard {
+    frame: u64,
+    last: Option<std::time::Instant>,
+    sum_us: u64,
+    flights: u64,
+    longest_us: u64,
+    longest_at: u64,
+    done: [u64; 5],
+}
+
+static ON_CARD: Mutex<OnCard> = Mutex::new(OnCard {
+    frame: 0,
+    last: None,
+    sum_us: 0,
+    flights: 0,
+    longest_us: 0,
+    longest_at: 0,
+    done: [0; 5],
+});
+
+/// The relay found the flights among `items` run by the card.
+fn flights_on_card(items: &[Late]) {
+    let now = std::time::Instant::now();
+    let mut c = ON_CARD.lock().unwrap_or_else(|e| e.into_inner());
+    for item in items {
+        let Late::Run(flight) = item else {
+            continue;
+        };
+        if flight.frame != c.frame {
+            if c.flights > 0 {
+                let (sum, flights, longest, at) = (c.sum_us, c.flights, c.longest_us, c.longest_at);
+                for (d, n) in c.done.iter_mut().zip([1, sum, flights, longest, at]) {
+                    *d += n;
+                }
+            }
+            (c.frame, c.sum_us, c.flights, c.longest_us, c.longest_at) = (flight.frame, 0, 0, 0, 0);
+        }
+        let from = match c.last {
+            Some(last) if last > flight.sent => last,
+            _ => flight.sent,
+        };
+        let us = now.saturating_duration_since(from).as_micros() as u64;
+        c.last = Some(now);
+        c.sum_us += us;
+        c.flights += 1;
+        if us > c.longest_us {
+            c.longest_us = us;
+            c.longest_at = u64::from(flight.place);
+        }
+    }
+}
+
+/// With [`relay`]: the waits of [`relay_wait`], since the last frame line,
+/// by what was not done when each began (prefix "relay waits per frame:"):
+/// microseconds and waits while the card had not run the last flight sent
+/// (the line's target); microseconds and waits while it had, and the relay
+/// was landing.
+static RELAY_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One thing in the line of what waits for the card, in order.
 enum Late {
@@ -3150,6 +3233,10 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
+    // For the frame line: whether the card is what this waits for, or the
+    // relay's landing of what the card has run.
+    // SAFETY: a plain query.
+    let card_busy = host().is_some_and(|h| unsafe { h.fence.GetCompletedValue() } < line.target);
     let was_working = working(false);
     let waiting = std::time::Instant::now();
     while !done(&line) {
@@ -3159,6 +3246,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
+    let split = if card_busy { 0 } else { 2 };
+    RELAY_WAITS[split].fetch_add(us, Ordering::Relaxed);
+    RELAY_WAITS[split + 1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
@@ -3228,7 +3318,10 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                flights_on_card(&items);
+                host.relay_land(items, &mut fetch);
+            }
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the host's fence and this thread's event.
@@ -3359,6 +3452,29 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        let w: Vec<f64> = RELAY_WAITS.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "relay waits per frame: {:.1} ms in {:.1} waits begun while the card had not run the last flight sent, \
+             {:.1} ms in {:.1} begun when it had (the relay landing)",
+            w[0] / 1000.0,
+            w[1],
+            w[2] / 1000.0,
+            w[3],
+        );
+        let done = std::mem::take(&mut ON_CARD.lock().unwrap_or_else(|e| e.into_inner()).done);
+        if done[0] > 0 {
+            let n = done[0] as f64;
+            tracing::info!(
+                "flights on the card per frame: {:.1} ms summed over {:.1} flights (each from its send, or the flight \
+                 before it found run, to its being found run); the longest {:.1} ms, at place {:.1} of the frame's \
+                 flights on average ({} frames)",
+                done[1] as f64 / 1000.0 / n,
+                done[2] as f64 / n,
+                done[3] as f64 / 1000.0 / n,
+                done[4] as f64 / n,
+                done[0],
+            );
+        }
         if inflight_fetch() {
             let i: Vec<f64> = INFLIGHT_STATS.iter().map(|i| i.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -5035,6 +5151,7 @@ impl Host {
             join_ranges(written, sent.back.iter().flat_map(|(_, ranges)| ranges.iter().copied()));
             *flying += order.len();
             *target = *submitted;
+            let (frame, place) = flight_place();
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -5042,6 +5159,9 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                sent: std::time::Instant::now(),
+                frame,
+                place,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -5079,6 +5199,7 @@ impl Host {
             join_ranges(written, sent.back.iter().flat_map(|(_, ranges)| ranges.iter().copied()));
             *flying += 1;
             *target = *submitted;
+            let (frame, place) = flight_place();
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,
@@ -5086,6 +5207,9 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
+                sent: std::time::Instant::now(),
+                frame,
+                place,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -7349,6 +7473,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        crate::watch::sync_line(frames);
         card_clock_line(frames, ms);
         crate::queue2::line(frames);
         crate::shadow::back_line(frames);

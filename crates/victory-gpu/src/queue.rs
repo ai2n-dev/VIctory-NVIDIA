@@ -635,6 +635,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     #[cfg(windows)]
+    crate::watch::count(crate::watch::SYNC_EXECUTES, 1);
+    #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -861,6 +863,13 @@ fn system_timestamp() -> u64 {
 
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Frames presented so far, in every build (the flights' places in their
+/// frame, `crate::host`).
+#[cfg(windows)]
+pub(crate) fn frames_presented() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
