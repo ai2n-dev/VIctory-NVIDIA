@@ -1240,6 +1240,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         return Some(written);
     }
     let mut next_clean = 0;
+    // With [`guard_walk`], the range's absent blocks read off the same way
+    // (what the loop takes out of the set is the block it stands at, what
+    // it adds lies before it).
+    let walk = guard_walk();
+    let absent: Vec<usize> = if walk { g.absent.range(first..last).copied().collect() } else { Vec::new() };
+    let mut next_absent = 0;
     let mut uncommitted_until = first;
     for block in first..=last {
         while next_clean < clean.len() && clean[next_clean] < block {
@@ -1247,7 +1253,16 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         let is_clean = next_clean < clean.len() && clean[next_clean] == block;
         let mut open = block < last && !is_clean;
-        if open && g.absent.contains(&block) {
+        let is_absent = open
+            && if walk {
+                while next_absent < absent.len() && absent[next_absent] < block {
+                    next_absent += 1;
+                }
+                next_absent < absent.len() && absent[next_absent] == block
+            } else {
+                g.absent.contains(&block)
+            };
+        if is_absent {
             // Ordinary commits need no runtime mapping notification. Reuse
             // this asking's query for the following blocks in the same region.
             if block >= uncommitted_until {
@@ -1273,6 +1288,21 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     Some(written)
+}
+
+/// Whether [`guard`] reads a range's absent blocks off the set in one pass
+/// with its clean ones, not looked up one block at a time
+/// (`VICTORY_GUARD_WALK=1`; off by default). A copy over view memory with
+/// holes is never all clean (an absent block never is), so every guard of
+/// one walked all its blocks, each hole block a lookup in the set: the
+/// same answers, read in order.
+fn guard_walk() -> bool {
+    #[cfg(test)]
+    if CACHE_HERE.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_WALK").is_some_and(|v| v == "1"))
 }
 
 /// For tests elsewhere in the crate: guards `[start, end)` as a copy would;
