@@ -799,6 +799,12 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Device-local buffer for the records batches clamp
+    /// (`VICTORY_INDIRECT_BATCH`, `crate::indirect::open_batch`), each
+    /// execution's records at a place of their own handed out by
+    /// [`HostList::indirect_batch_slot`]. Kept across resets; what was
+    /// handed out starts again at each.
+    indirect_batch: Mutex<Option<BatchBuffer>>,
     /// The buffers of `crate::indirect::window_check`, made at its first use.
     window_check: OnceLock<Option<crate::indirect::WindowCheck>>,
     /// Counts the list in [`ALIVE`] while it lives.
@@ -811,6 +817,14 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+}
+
+/// A list's batch buffer ([`HostList::indirect_batch_slot`]): the buffer,
+/// its size, and the bytes handed out in this recording.
+struct BatchBuffer {
+    buffer: ID3D12Resource,
+    cap: u64,
+    used: u64,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -1855,6 +1869,9 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Likewise the list's batch buffer (`HostList::indirect_batch`), left
+    /// readable as indirect arguments by a batch opened in this recording.
+    batch_readable: usize,
 }
 
 impl Deferred {
@@ -3725,6 +3742,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                indirect_batch: Mutex::default(),
                 window_check: OnceLock::new(),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -5785,6 +5803,10 @@ impl HostList {
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
         }
+        let batch = self.indirect_batch.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.buffer.clone());
+        if let Some(batch) = batch {
+            self.batch_common(&batch);
+        }
         self.card_budget_out();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -5823,6 +5845,12 @@ impl HostList {
             if scratch_pool() {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
+        }
+        // Nothing reads the batch buffer's records any more either. The
+        // buffer stays; this recording starts it common, as the last one
+        // left it ([`HostList::batch_common`]).
+        if let Some(batch) = &mut *self.indirect_batch.lock().unwrap_or_else(|e| e.into_inner()) {
+            batch.used = 0;
         }
         // SAFETY: the list is not executing.
         let reset = unsafe {
@@ -6539,6 +6567,80 @@ impl HostList {
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+    }
+
+    /// `bytes` of the list's batch buffer for one batched execution's
+    /// clamped records (4-byte aligned, handed out one after another until
+    /// the reset): the buffer, the offset, and the state the buffer is in
+    /// at this point of the recording (common, or indirect arguments after
+    /// a batch opened in it). When the buffer is full a new one twice as
+    /// big replaces it; the old one ends the recording's use of it common
+    /// and lives until the reset, and a caller that finds another buffer
+    /// than its open batches clamp into must open new ones (theirs bind the
+    /// old one). `None` if no buffer can be made.
+    pub(crate) fn indirect_batch_slot(&self, bytes: u64) -> Option<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)> {
+        const FIRST: u64 = 256 << 10;
+        let bytes = bytes.max(4).next_multiple_of(4);
+        let mut slot = self.indirect_batch.lock().unwrap_or_else(|e| e.into_inner());
+        let fits = slot.as_ref().is_some_and(|b| b.used + bytes <= b.cap);
+        if !fits {
+            let cap = slot
+                .as_ref()
+                .map_or(FIRST, |b| b.cap.saturating_mul(2))
+                .max(bytes)
+                .next_multiple_of(64 << 10);
+            let buffer = host()?.uav_buffer(cap)?;
+            name(&buffer, || format!("indirect batches {cap:#x}"));
+            let old = slot.replace(BatchBuffer { buffer, cap, used: 0 });
+            drop(slot);
+            if let Some(old) = old {
+                // It ends the list common, as every batch buffer does.
+                self.batch_common(&old.buffer);
+                self.keep(&old.buffer);
+            }
+            slot = self.indirect_batch.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        let batch = slot.as_mut()?;
+        let at = batch.used;
+        batch.used += bytes;
+        let buffer = batch.buffer.clone();
+        drop(slot);
+        let state = if self.deferred().batch_readable == buffer.as_raw() as usize {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        Some((buffer, at, state))
+    }
+
+    /// A batch opened in this recording left `batch` (the list's batch
+    /// buffer) readable as indirect arguments; it stays so for every
+    /// execution that reads it, until the next batch moves it back to
+    /// unordered access.
+    pub(crate) fn indirect_batch_readable(&self, batch: &ID3D12Resource) {
+        self.deferred().batch_readable = batch.as_raw() as usize;
+    }
+
+    /// Moves the batch buffer `batch` back to common if this recording
+    /// left it readable as arguments: before the list closes and before a
+    /// bigger buffer replaces it, so every recording starts it common (as
+    /// [`HostList::indirect_common`] does the scratch buffer).
+    fn batch_common(&self, batch: &ID3D12Resource) {
+        {
+            let mut deferred = self.deferred();
+            if deferred.batch_readable != batch.as_raw() as usize {
+                return;
+            }
+            deferred.batch_readable = 0;
+        }
+        let barrier = transition(
+            batch,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        // SAFETY: an open list and a live buffer this recording left in
+        // `INDIRECT_ARGUMENT`.
+        unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
 
     /// The list's buffers for `crate::indirect::window_check`.
