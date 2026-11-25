@@ -3058,6 +3058,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn buffer_data_reaches_the_host_texture() {
+        // (Queued presents go into every queue's line.)
+        let _one = crate::queue::tests::test_lock();
         use windows::Win32::Graphics::Direct3D12::*;
         let Some(host) = crate::host::host() else {
             return; // no host GPU here

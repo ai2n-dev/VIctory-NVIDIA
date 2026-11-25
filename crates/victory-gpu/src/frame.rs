@@ -80,8 +80,74 @@ pub(crate) extern "system" fn schedule(
 }
 
 /// Frames begun so far (frame waits that ended).
+///
+/// With `VICTORY_PRESENT_QUEUED=1` (`crate::queue::present_queued`) the
+/// thread that prepares submissions may still be preparing frame N while
+/// the title has begun frame N+1. While it does (it is inside the queues'
+/// release, and a present is queued and not yet run), it sees the frame
+/// the title was in when it called that present: what it saw before,
+/// when the present waited for every submission of its frame. Everyone
+/// else sees the frame begun last.
 pub(crate) fn current() -> u64 {
+    #[cfg(windows)]
+    if PREPARING.get() {
+        let held = HELD.load(Ordering::Acquire);
+        if held != 0 {
+            return held;
+        }
+    }
     FRAME.load(Ordering::Relaxed)
+}
+
+/// The frame of the present queued and not yet run (0: none).
+#[cfg(windows)]
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+thread_local! {
+    /// This thread prepares the queues' submissions (`crate::queue`).
+    static PREPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A present is queued in frame `frame` (`crate::queue`): until
+/// [`present_ran`], [`current`] says `frame` to the preparing threads.
+#[cfg(windows)]
+pub(crate) fn present_queued_in(frame: u64) {
+    HELD.store(frame.max(1), Ordering::Release);
+}
+
+/// The queued present has run: preparing threads see the frame begun last.
+#[cfg(windows)]
+pub(crate) fn present_ran() {
+    HELD.store(0, Ordering::Release);
+}
+
+/// The frame begun last, whoever asks.
+#[cfg(windows)]
+pub(crate) fn begun() -> u64 {
+    FRAME.load(Ordering::Relaxed)
+}
+
+/// Marks this thread as preparing the queues' submissions (or not):
+/// what it was before.
+#[cfg(windows)]
+pub(crate) fn preparing(on: bool) -> bool {
+    PREPARING.replace(on)
+}
+
+/// Waits of the title for frame events other than the origin wait first
+/// for this (`crate::queue::present_queued`): a flip on the console comes
+/// after the card has run the frame before it, so a title may take it as
+/// a sign that the memory that frame read is free again.
+/// It waits at most the wait's time-out (ms) and says whether the present
+/// before has run.
+#[cfg(windows)]
+static BEFORE_EVENT: std::sync::OnceLock<fn(u32) -> bool> = std::sync::OnceLock::new();
+
+/// Sets what a wait for a frame event other than the origin does first.
+#[cfg(windows)]
+pub(crate) fn before_events(what: fn(u32) -> bool) {
+    let _ = BEFORE_EVENT.set(what);
 }
 
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
@@ -126,6 +192,14 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    // (An event that cannot have happened within the time-out: time-out.)
+    #[cfg(windows)]
+    if !origin
+        && let Some(before) = BEFORE_EVENT.get()
+        && !before(timeout_ms)
+    {
+        return TIMEOUT;
+    }
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait

@@ -99,6 +99,14 @@ What did it, on top of the list below:
     (brought back, with the fix for a piece fetched beside a later
     flight); the copy-back thread's wait fell from about 125 to 7 ms a
     frame.
+  - `VICTORY_PRESENT_QUEUED=1` (off; with `VICTORY_ASYNC_SUBMIT=1` only,
+    not measured on the game yet): the title's present no longer waits
+    for our thread to send the frame; it is queued behind the frame's
+    submissions in every queue's line and run by that thread, and the
+    title builds the next frame meanwhile, never more than one frame
+    ahead. What a present guaranteed and where it went is in the comment
+    at `queue::present_queued`; the line `present queue per frame:` says
+    how long the title waited for it and how long our thread stood idle.
   - `VICTORY_INDIRECT_WINDOW=1`: see above.
   - `VICTORY_TEXTURE_NO_WAIT=1`: a texture refresh no longer waits while
     the title remaps memory; the loading phase had 5 readings over a

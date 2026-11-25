@@ -94,6 +94,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         #[cfg(windows)]
         if crate::host::late() {
             drop(waiters);
+            // A present queued (`VICTORY_PRESENT_QUEUED=1`): its frame is
+            // sent first, as when the present waited for it.
+            crate::queue::wait_for_queued_present();
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
