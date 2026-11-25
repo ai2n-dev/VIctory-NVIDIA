@@ -1755,9 +1755,15 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
 /// ranges a frame: 514 such passes. The same pieces are hashed either way;
 /// a piece hashed when it need not be, or not hashed when it should, costs
 /// a fetch that finds nothing and loses no shader write.
+///
+/// On with `VICTORY_REFRESH_COMPARE=1` as well: that sends up 4 KiB pieces,
+/// several to a 64 KiB piece, and a pass per range would hash such a piece
+/// once for each.
 fn rehash_runs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1") || crate::shadow::refresh_compare()
+    })
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
@@ -3368,9 +3374,16 @@ fn late_line(frames: f64) {
     }
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
+        // Why the settles counted above as "title memory changed under
+        // shader writes" were due, where the put-in gave up (a settle can
+        // also come from `stale_under_writes` without the put-in: then
+        // none of these counts it).
+        let [unwatched, unknown, over, snapshot] = crate::shadow::merge_gave_up().map(|n| n as f64 / frames);
         tracing::info!(
             "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
-             {runs:.0} changed runs, {:.2} MB",
+             {runs:.0} changed runs, {:.2} MB; gave up (flights settled) for: memory not watched {unwatched:.1}, \
+             journal and guards could not say {unknown:.1}, more changed runs than left (VICTORY_MERGE_RUNS) {over:.1}, \
+             no snapshot {snapshot:.1}",
             bytes / (1 << 20) as f64
         );
     }
@@ -6707,6 +6720,8 @@ impl HostList {
                     {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
+                        add(C::FillCopies, 1);
+                        add(C::FillBytes, len as u64);
                         fill_check::runs(src, len);
                     }
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
@@ -6841,7 +6856,7 @@ impl Batch {
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
-        crate::copystat::range(from, to - from, us, 0);
+        crate::copystat::range(from, to - from, copied, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }
@@ -7438,6 +7453,15 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                if crate::shadow::refresh_compare() {
+                    let [compared, differed, failed] = crate::shadow::refresh_compared().map(|n| n as f64 / frames);
+                    tracing::info!(
+                        "refreshes of host copies in the card's memory compared first (VICTORY_REFRESH_COMPARE=1), per frame: \
+                         {compared:.0} 4 KiB pieces compared, {differed:.0} of them differed and went up ({:.1} MB), \
+                         {failed:.1} reads failed (copied the old way)",
+                        differed * 4096.0 / 1e6
+                    );
+                }
             }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
@@ -8398,6 +8422,159 @@ void main() {
             assert_eq!(up, second.held[0].load(Ordering::Relaxed), "the direct queue waits for every send");
         } else {
             eprintln!("queue2_tests: the direct queue alone (late {}, relay {})", late(), relay());
+        }
+        drop(lists);
+    }
+
+    /// What a refresh sends up to a copy in the card's memory after a
+    /// landing and after title writes. With `VICTORY_REFRESH_COMPARE=1`:
+    /// nothing after a landing alone (the round trip: the card holds the
+    /// shaders' bytes the landing wrote into title memory) nor after the
+    /// title wrote bytes it held already, one 4 KiB piece for one byte
+    /// changed; and the card still holds the right bytes, the landed ones
+    /// among them, for shaders that read them next. Without it: whole
+    /// 64 KiB pages, as before.
+    ///
+    /// `VICTORY_D3D12_WARP=1 VICTORY_CARD_BUFFERS_MIN_MB=1 VICTORY_RELAY=2
+    ///  [VICTORY_REFRESH_COMPARE=1] cargo test -p victory-gpu --features
+    ///  diagnostics warp_a_refresh -- --nocapture`
+    #[test]
+    fn warp_a_refresh_sends_up_only_the_pieces_the_title_changed() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let Some(host) = host() else {
+            return;
+        };
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!("queue2_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)");
+            return;
+        }
+        const PIECE: usize = 64 << 10;
+        const SMALL: usize = 4 << 10;
+        const LEN: usize = 4 << 20;
+        // SAFETY: a plain allocation of our own.
+        let title = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as *mut u8;
+        assert!(!title.is_null());
+        let dword = |at: usize| unsafe { title.add(at).cast::<u32>() };
+        for i in 0..LEN / 4 {
+            // SAFETY: inside the allocation.
+            unsafe { dword(i * 4).write_volatile(0x5A00_0000 | i as u32) };
+        }
+        crate::shadow::register(0x53_5353, title as u64, LEN as u64);
+        let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
+        if !shadow.carded() {
+            eprintln!("queue2_tests: skipped, the copy is not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)");
+            return;
+        }
+        let compare = crate::shadow::refresh_compare();
+        let code = compile(ADD, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the test's shader");
+        // SAFETY: the shader's own root signature; plain creation.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("a root signature");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            (root, pso)
+        };
+        // A submission whose shader stores `memory[from] + add` at `to`,
+        // the piece of `to` declared as shader-written.
+        let submit = |from: usize, to: usize, add: u32| {
+            let list = host.new_list().expect("a host list");
+            shadow.refresh(&list, title as u64, LEN as u64);
+            shadow.gpu_writes(&list, (title as usize + to / PIECE * PIECE) as u64, PIECE as u64);
+            // SAFETY: an open list; the copy's buffer, with unordered
+            // access; the shader's own root signature.
+            unsafe {
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                let constants = [to as u32, from as u32, add, 1_000];
+                list.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                list.list.SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.close();
+            if late() {
+                host.execute_own(&list);
+            } else {
+                host.execute(&[&list]);
+            }
+            list
+        };
+        // SAFETY (all reads and writes below): inside the allocation.
+        let read = |at: usize| unsafe { dword(at).read_volatile() };
+        let mut lists = Vec::new();
+        // A: the title writes piece 1, the shader writes piece 30; landed.
+        let (a_from, a_to) = (PIECE + 64, 30 * PIECE + 128);
+        unsafe { dword(a_from).write_volatile(0x0123_0000) };
+        lists.push(submit(a_from, a_to, 1));
+        settle_now(WHY_SYNC);
+        assert_eq!(read(a_to), 0x0123_0001, "A: the shader's write came back");
+        // A refresh now: what it leaves to go up.
+        let refreshed = |what: &str| {
+            shadow.update(title as usize, LEN);
+            let up = shadow.card_dirty_peek();
+            eprintln!("queue2_tests: VICTORY_REFRESH_COMPARE={} after {what}: to go up {up:x?}", compare as u8);
+            up
+        };
+        let covers = |up: &[(usize, usize)], from: usize, to: usize| up.iter().any(|&(a, b)| a <= from && to <= b);
+        let up = refreshed("a landing alone");
+        if compare {
+            assert!(up.is_empty(), "the card holds what the landing wrote into title memory: {up:x?}");
+        }
+        // The title writes piece 5 with the bytes it holds.
+        let same_at = 5 * PIECE + 12;
+        unsafe { dword(same_at).write_volatile(read(same_at)) };
+        let up = refreshed("a title write of the same bytes");
+        if compare {
+            assert!(up.is_empty(), "nothing differs: {up:x?}");
+        } else {
+            assert!(covers(&up, 5 * PIECE, 6 * PIECE), "the written page goes up whole: {up:x?}");
+        }
+        // One byte of piece 6 changes: B's shader reads the dword it is in.
+        let b_from = 6 * PIECE + 3 * SMALL + 4;
+        unsafe { title.add(b_from + 1).write_volatile(0x77) };
+        let b_value = read(b_from);
+        let up = refreshed("one byte changed");
+        if compare {
+            assert_eq!(up, [(6 * PIECE + 3 * SMALL, 6 * PIECE + 4 * SMALL)], "one 4 KiB piece goes up");
+        } else {
+            assert!(covers(&up, 6 * PIECE, 7 * PIECE), "the written page goes up whole: {up:x?}");
+        }
+        // B reads that byte's dword; C reads what A's shader wrote, which
+        // the card holds and was not sent up again.
+        let (b_to, c_to) = (31 * PIECE + 8, 32 * PIECE + 16);
+        lists.push(submit(b_from, b_to, 2));
+        lists.push(submit(a_to, c_to, 3));
+        settle_now(WHY_SYNC);
+        assert_eq!(read(b_to), b_value + 2, "B: the card had the title's changed byte");
+        assert_eq!(read(c_to), 0x0123_0001 + 3, "C: the card still held what A's shader wrote");
+        // Nothing else moved.
+        for i in 0..LEN / 4 {
+            let at = i * 4;
+            let wanted = match at {
+                _ if at == a_from => 0x0123_0000,
+                _ if at == a_to => 0x0123_0001,
+                _ if at == b_from => b_value,
+                _ if at == b_to => b_value + 2,
+                _ if at == c_to => 0x0123_0004,
+                _ => 0x5A00_0000 | i as u32,
+            };
+            assert_eq!(read(at), wanted, "dword {i} of title memory");
         }
         drop(lists);
     }

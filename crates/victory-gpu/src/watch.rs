@@ -302,6 +302,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         add(C::Watches, 1);
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
+        crate::copystat::kernel_answer(&j.found[..count]);
     }
     let now = j.ahead_asked;
     for k in 0..count {
@@ -396,6 +397,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         add(C::Watches, 1);
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
+        // (`count` is 0 where the guards answered.)
+        crate::copystat::kernel_answer(&j.found[..count]);
     }
     j.asked += 1;
     let now = j.asked;

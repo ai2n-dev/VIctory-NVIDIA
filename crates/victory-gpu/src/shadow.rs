@@ -1747,6 +1747,30 @@ pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
+/// Since the last frame-rate line, the times [`Shadow::merge_under_writes`]
+/// gave up and left the flights to be settled, by why: the copy's memory is
+/// not watched, the journal and the guards could not say what was written,
+/// a copy in the card's memory had more changed runs than were left
+/// (`VICTORY_MERGE_RUNS`), a copy in the PC's memory had no snapshot.
+/// Counted only: what is done is as before. The submission stops looking
+/// at the first copy that gives up, so each counts one settle at most.
+static GAVE_UP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const GAVE_UP_UNWATCHED: usize = 0;
+const GAVE_UP_UNKNOWN: usize = 1;
+const GAVE_UP_RUNS: usize = 2;
+const GAVE_UP_SNAPSHOT: usize = 3;
+
+/// [`GAVE_UP`], taken.
+pub(crate) fn merge_gave_up() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| GAVE_UP[i].swap(0, Ordering::Relaxed))
+}
+
+/// [`Shadow::merge_under_writes`] gives up for `why` ([`GAVE_UP`]).
+fn gave_up(why: usize) -> bool {
+    GAVE_UP[why].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// `runs` (in order) with those a gap of `gap` bytes or fewer apart made
 /// one run, the gap's bytes included.
 fn joined_over(runs: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
@@ -1814,9 +1838,123 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Whether refreshes of copies in the card's memory compare title memory
+/// with the CPU side and send up only the 4 KiB pieces that differ
+/// (`VICTORY_REFRESH_COMPARE=1`; off by default: whole 64 KiB pages the
+/// title wrote are copied and sent up, as before). See
+/// [`Shadow::copy_compared`].
+///
+/// Run of 2026-11-25: refreshes copied some 147 MB a frame in whole pages
+/// and sent 97 MB of it to the card, among them the pages a landing had
+/// just written (the shaders' own bytes, which the card held). The cost:
+/// a read into scratch memory and a compare where the old way read
+/// straight into the copy.
+pub(crate) fn refresh_compare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_COMPARE").is_some_and(|v| v == "1"))
+}
+
+/// The unit [`differing_chunks`] compares in: the kernel's page.
+const CHUNK: usize = 4096;
+
+/// Pieces that differ closer than this go up as one range
+/// ([`Shadow::copy_compared`]): fewer copies on the card for a few equal
+/// bytes sent along.
+const COMPARE_JOIN: usize = 4 * CHUNK;
+
+/// Since the last frame line, of [`Shadow::copy_compared`]: 4 KiB pieces
+/// compared, those that differed (put in and sent up), and reads that
+/// failed (the range copied the old way).
+static REFRESH_COMPARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`REFRESH_COMPARED`], taken.
+pub(crate) fn refresh_compared() -> [u64; 3] {
+    [0, 1, 2].map(|i| REFRESH_COMPARED[i].swap(0, Ordering::Relaxed))
+}
+
+/// The 4 KiB pieces of title memory (cut at multiples of 4 KiB of its
+/// addresses) that `n` bytes at `address` touch.
+fn chunks_in(address: usize, n: usize) -> u64 {
+    if n == 0 { 0 } else { ((address + n - 1) / CHUNK - address / CHUNK + 1) as u64 }
+}
+
+/// The pieces of `now` (title memory at `address`) that differ from `held`
+/// (of one length), cut at multiples of [`CHUNK`] of title memory, as
+/// (offset, bytes) in order, those that touch as one: every differing byte
+/// is in one, every byte in one is in a piece that holds a differing byte.
+fn differing_chunks(address: usize, now: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    let n = now.len().min(held.len());
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while at < n {
+        let end = ((address + at) / CHUNK * CHUNK + CHUNK - address).min(n);
+        if now[at..end] != held[at..end] {
+            match out.last_mut() {
+                Some(last) if last.0 + last.1 == at => last.1 = end - last.0,
+                _ => out.push((at, end - at)),
+            }
+        }
+        at = end;
+    }
+    out
+}
+
 #[cfg(test)]
 mod merge_tests {
-    use super::{PIECE, back_piece, changed_runs};
+    use super::{CHUNK, PIECE, back_piece, changed_runs, chunks_in, differing_chunks};
+
+    /// The differing pieces cover every differing byte, hold only pieces
+    /// with one, are cut on title memory's 4 KiB boundaries (not the
+    /// copy's) and are joined where they touch.
+    #[test]
+    fn differing_chunks_cover_the_changes_in_whole_pieces_and_no_more() {
+        let len = 5 * CHUNK + 300;
+        let was: Vec<u8> = (0..len).map(|i| (i * 31 + i / 97) as u8).collect();
+        // Title memory 0x10_0F00 on: a piece boundary 0x100 bytes in.
+        let address = 0x10_0F00;
+        for changes in [
+            vec![],
+            vec![0],
+            vec![0xFF],
+            vec![0x100],
+            vec![len - 1],
+            vec![0x100, 0x100 + CHUNK - 1],
+            vec![0x100 + CHUNK - 1, 0x100 + CHUNK],
+            vec![5, 0x100 + 3 * CHUNK + 17],
+        ] {
+            let mut now = was.clone();
+            for &at in &changes {
+                now[at] ^= 0x5A;
+            }
+            let runs = differing_chunks(address, &now, &was);
+            let mut put = was.clone();
+            for &(at, n) in &runs {
+                assert!(n > 0, "{changes:?}");
+                // Cut on title memory's pieces, or on the range's ends.
+                assert!(at == 0 || (address + at) % CHUNK == 0, "{changes:?}: {runs:?}");
+                assert!(at + n == len || (address + at + n) % CHUNK == 0, "{changes:?}: {runs:?}");
+                // Each piece in the run holds a change.
+                let mut piece = at;
+                while piece < at + n {
+                    let end = ((address + piece) / CHUNK * CHUNK + CHUNK - address).min(at + n);
+                    assert!(changes.iter().any(|&c| (piece..end).contains(&c)), "{changes:?}: {runs:?}");
+                    piece = end;
+                }
+                put[at..at + n].copy_from_slice(&now[at..at + n]);
+            }
+            assert_eq!(put, now, "{changes:?}");
+            assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "{changes:?}: runs touch");
+        }
+        // Two changes in pieces that touch are one run of two pieces.
+        let mut now = was.clone();
+        now[0x100 + CHUNK - 1] ^= 1;
+        now[0x100 + CHUNK] ^= 1;
+        assert_eq!(differing_chunks(address, &now, &was), [(0x100, 2 * CHUNK)]);
+        assert_eq!(chunks_in(address + 0x100, 2 * CHUNK), 2);
+        assert_eq!(chunks_in(address, 0x101), 2);
+        assert_eq!(chunks_in(address, 0), 0);
+        assert!(differing_chunks(address, &[], &[]).is_empty());
+    }
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -2833,7 +2971,7 @@ impl Shadow {
             return false;
         }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
-            return true;
+            return gave_up(GAVE_UP_UNWATCHED);
         }
         let base = start / PAGE;
         let mut title = vec![0u8; PAGE];
@@ -2845,7 +2983,7 @@ impl Shadow {
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
             let Some((now, written)) = crate::watch::writes(a, e, true) else {
-                return true;
+                return gave_up(GAVE_UP_UNKNOWN);
             };
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -2880,7 +3018,7 @@ impl Shadow {
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                     let runs = joined_over(changed_runs(title, held), merge_gap());
                     if runs.len() > *runs_left {
-                        return true;
+                        return gave_up(GAVE_UP_RUNS);
                     }
                     *runs_left -= runs.len();
                     for (r, m) in runs {
@@ -2891,7 +3029,7 @@ impl Shadow {
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
-                        return true;
+                        return gave_up(GAVE_UP_SNAPSHOT);
                     };
                     // SAFETY: the snapshot's allocation holds the copy's
                     // bytes at the copy's offsets (`writing`), and these
@@ -3055,7 +3193,11 @@ impl Shadow {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
+        // The run of pages to copy, and whether it is compared first
+        // ([`Shadow::copy_compared`]): only pages the copy took whole
+        // before, whose card side holds what the CPU side does.
+        let (mut bytes, mut run): (usize, Option<(usize, bool)>) = (0, None);
+        let compare = self.card.is_some() && refresh_compare();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -3067,22 +3209,121 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             if *at == 0 || write > *at {
+                let compared = compare && *at != 0;
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     *at = now;
                 }
-                run.get_or_insert(page);
-            } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                match run {
+                    Some((_, c)) if c == compared => {}
+                    Some((first, c)) => {
+                        bytes += self.copy_run((first * PAGE).max(from), (page * PAGE).min(to), c);
+                        run = Some((page, compared));
+                    }
+                    None => run = Some((page, compared)),
+                }
+            } else if let Some((first, c)) = run.take() {
+                bytes += self.copy_run((first * PAGE).max(from), (page * PAGE).min(to), c);
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.
-        if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        if let Some((first, c)) = run {
+            bytes += self.copy_run((first * PAGE).max(from), ((last + 1) * PAGE).min(to), c);
         }
         bytes
+    }
+
+    /// [`Shadow::copy`], or [`Shadow::copy_compared`] if `compared`.
+    fn copy_run(&self, from: usize, to: usize, compared: bool) -> usize {
+        if compared { self.copy_compared(from, to) } else { self.copy(from, to) }
+    }
+
+    /// `VICTORY_REFRESH_COMPARE=1`, a copy in the card's memory: title
+    /// memory `[from, to)` (cut to the buffer; pages the copy took whole
+    /// before) is read into scratch memory and compared with the CPU side
+    /// in 4 KiB pieces, and only the pieces that differ are put in and go
+    /// up to the card. Returns the bytes refreshed, as [`Shadow::copy`]
+    /// (what went up is counted with the card's sends).
+    ///
+    /// Why a piece that compares equal need not go up: outside the ranges
+    /// flights may be writing (`update` refreshes around them) and outside
+    /// what is still to go up (`dirty`, which goes up whatever happens
+    /// here), the card side holds what the CPU side does. Each byte of the
+    /// CPU side got there by a refresh or a put-in under flights, which
+    /// marked it to go up, or by a landing ([`Shadow::card_merge`],
+    /// [`Shadow::card_merge_relay`]), which took it from the card side; a
+    /// page the copy never took whole goes the old way (the card side's
+    /// first bytes are not known here). The round trip is the case this is
+    /// for: a landing writes the shaders' bytes into title memory, the
+    /// write shows as the title's, and the old way copied those pages once
+    /// more and sent them up and rehashed them, bytes the card already
+    /// held. Pieces that differ close together go up as one range (the
+    /// equal bytes between them are what the card holds: sending them
+    /// changes nothing there).
+    ///
+    /// The bytes put in are the ones read, once, as the old way's copy
+    /// reads them; a title write landing during the read is found by the
+    /// next asking either way. If the read fails (a page not there), the
+    /// range is copied the old way, which reads around such pages.
+    fn copy_compared(&self, from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::copystat::mode() != 0 {
+            return self.copy(from, to);
+        }
+        // A MiB at a time (cut at multiples of a MiB of title memory, so
+        // also at 4 KiB pieces): the scratch memory stays that small.
+        const WINDOW: usize = 1 << 20;
+        let mut at = from;
+        while at < to {
+            let end = ((at / WINDOW + 1) * WINDOW).min(to);
+            self.copy_compared_window(at, end);
+            at = end;
+        }
+        to - from
+    }
+
+    /// [`Shadow::copy_compared`] of `[from, to)`, inside the buffer.
+    fn copy_compared_window(&self, from: usize, to: usize) {
+        let start = self.start as usize;
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        SCRATCH.with(|scratch| {
+            let mut title = scratch.borrow_mut();
+            title.clear();
+            title.resize(to - from, 0);
+            if !crate::host::read_into(from as *const u8, &mut title) {
+                REFRESH_COMPARED[2].fetch_add(1, Ordering::Relaxed);
+                self.copy(from, to);
+                return;
+            }
+            // SAFETY: inside the mapping (`from` and `to` are within the
+            // buffer); only the refreshing thread writes these offsets
+            // (no shader writes them, and a landing writes only declared
+            // ranges, which `update` leaves alone).
+            let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), to - from) };
+            #[cfg(feature = "diagnostics")]
+            if crate::copystat::refresh_same() {
+                crate::copystat::same(from, held, &title, true);
+            }
+            let chunks = differing_chunks(from, &title, held);
+            REFRESH_COMPARED[0].fetch_add(chunks_in(from, to - from), Ordering::Relaxed);
+            REFRESH_COMPARED[1].fetch_add(chunks.iter().map(|&(r, n)| chunks_in(from + r, n)).sum(), Ordering::Relaxed);
+            for (r, n) in joined_over(chunks, COMPARE_JOIN) {
+                held[r..r + n].copy_from_slice(&title[r..r + n]);
+                self.card_changed(from - start + r, from - start + r + n);
+            }
+            // After the bytes are in, as `copy`: a snapshot taken meanwhile
+            // is not current.
+            self.changed(from - start, to - start);
+        })
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
@@ -3091,7 +3332,20 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // `VICTORY_REFRESH_SAME=1`: what the copy held, to count after the
+        // copy (made as without it) how much of it was there already.
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: inside the mapping; only the refreshing thread writes
+        // these offsets (no shader writes them: `update` refreshes around
+        // the ranges shaders write).
+        let held = crate::copystat::refresh_same().then(|| unsafe { std::slice::from_raw_parts(at.cast_const(), to - from) }.to_vec());
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        #[cfg(feature = "diagnostics")]
+        if let Some(held) = held {
+            // SAFETY: as above.
+            let now = unsafe { std::slice::from_raw_parts(at.cast_const(), to - from) };
+            crate::copystat::same(from, &held, now, self.card.is_some());
+        }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
@@ -3118,6 +3372,13 @@ impl Shadow {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
             _ => dirty.push((from, to)),
         }
+    }
+
+    /// Tests: the offsets of the CPU side still to go up to the card's
+    /// side, left where they are.
+    #[cfg(test)]
+    pub(crate) fn card_dirty_peek(&self) -> Vec<(usize, usize)> {
+        self.card.as_ref().map(|c| c.dirty.lock().unwrap().clone()).unwrap_or_default()
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
