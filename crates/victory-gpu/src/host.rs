@@ -7564,6 +7564,15 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            #[cfg(feature = "diagnostics")]
+            if crate::descriptor::record_fast() {
+                let [fast, locked] =
+                    [0, 1].map(|i| crate::descriptor::host::MIRRORED_FAST[i].swap(0, Ordering::Relaxed));
+                tracing::info!(
+                    "VICTORY_RECORD_FAST: since the last line, {fast} slots mirrored without the lock (made from the record \
+                     already), {locked} under it"
+                );
+            }
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest] =
