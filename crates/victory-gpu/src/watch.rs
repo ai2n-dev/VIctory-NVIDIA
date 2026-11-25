@@ -32,6 +32,93 @@ use std::sync::Mutex;
 pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
+/// Kernel pages in a tracked page.
+pub(crate) const SMALL: usize = PAGE / KERNEL_PAGE;
+/// A mask of all of a page's kernel pages ([`small_written`]).
+pub(crate) const ALL_SMALL: u16 = u16::MAX;
+
+/// Whether refreshes of write-watched memory copy only the 4 KiB pages the
+/// kernel found written since the copy took them (`VICTORY_WATCH_4K=1`; off
+/// by default), not the whole 64 KiB page.
+///
+/// The kernel answers per 4 KiB page; the journal kept only the 64 KiB page
+/// (`ask_kernel` folded the answer), so a page with one 4 KiB page written
+/// was copied whole by every copy of it (run exp-h: 5,447 4 KiB pages
+/// written a frame in 574 64 KiB pages, 22 MB against 38 MB). With the
+/// switch the journal also keeps, per page, the asking that last found each
+/// of its 4 KiB pages written ([`Journal::small`]): every reader still sees
+/// the page's stamp as before (`written` is noted as it was), and a refresh
+/// (`crate::shadow`) that knows when its copy took the page asks
+/// [`small_written`] which of its 4 KiB pages were written since, copies
+/// those, and notes the page taken as before. Why that is exact: a 4 KiB
+/// page left out was found written by no asking after the copy took the
+/// page, so it holds what it held then (as a 64 KiB page no asking found
+/// written does without the switch); other copies of the same memory read
+/// the same stamps against their own. Everything that notes a page written
+/// other than the kernel's answer (the guards of view memory and so a
+/// remap's opening of them, our own writes told with `ours`, `wrote`) notes
+/// all sixteen; and a page whose 4 KiB stamps are not in step with its
+/// stamp (a note out of order) is read as written whole.
+pub(crate) fn small() -> bool {
+    #[cfg(test)]
+    if SMALL_HERE.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_4K").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`small`] for this test thread.
+    pub(crate) static SMALL_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes `page` written at asking `now`: in `written`, as always, and with
+/// [`small`] in `small`, the 4 KiB pages of `mask` at `now`. A page not yet
+/// in `small` starts with all its 4 KiB pages at the stamp it had (all of
+/// it counted written then). A note of part of a page at a lower stamp than
+/// it had (out of order) leaves the higher stamps of the rest: the page is
+/// no longer in step and reads as written whole.
+fn note(j: &mut Journal, page: usize, now: u64, mask: u16) {
+    let before = j.written.insert(page, now).unwrap_or(0);
+    if !small() {
+        return;
+    }
+    let stamps = j.small.entry(page).or_insert([before; SMALL]);
+    for (k, stamp) in stamps.iter_mut().enumerate() {
+        if mask & (1 << k) != 0 {
+            *stamp = now;
+        }
+    }
+}
+
+/// The bit of the 4 KiB page holding `at` in its page's mask.
+fn small_bit(at: usize) -> u16 {
+    1 << (at % PAGE / KERNEL_PAGE)
+}
+
+/// With [`small`]: of `page`, the 4 KiB pages (bit `k` for the `k`-th) the
+/// journal found written after asking `since`. All of them if the journal
+/// keeps no 4 KiB stamps for the page or they are not in step with its
+/// stamp, or without the switch: the safe answer, the whole page.
+pub(crate) fn small_written(page: usize, since: u64) -> u16 {
+    if !small() || since == 0 {
+        return ALL_SMALL;
+    }
+    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(&stamp), Some(stamps)) = (j.written.get(&page), j.small.get(&page)) else {
+        return ALL_SMALL;
+    };
+    if stamps.iter().copied().max() != Some(stamp) {
+        return ALL_SMALL;
+    }
+    stamps
+        .iter()
+        .enumerate()
+        .filter(|&(_, &s)| s > since)
+        .fold(0, |m, (k, _)| m | 1 << k)
+}
 
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
@@ -75,9 +162,16 @@ struct Journal {
     /// title's submissions answer for a range inside one from the journal.
     burst: Vec<(usize, usize)>,
     burst_epoch: u64,
+    /// With [`small`]: per page of `written`, the asking that last found
+    /// each of its sixteen 4 KiB pages written (what the kernel answers;
+    /// every other source notes all sixteen). Kept only beside `written`
+    /// ([`note`]); a page whose stamps here do not end at its stamp there
+    /// is read as written whole ([`small_written`]).
+    small: BTreeMap<usize, [u64; SMALL]>,
 }
 
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
+    small: BTreeMap::new(),
     asked: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
@@ -175,7 +269,7 @@ pub(crate) fn slow_asks() -> [u64; 3] {
 /// otherwise (title memory remapped, written behind the guards, written by a
 /// step of ours that does not say where); writes of ours noted; and the
 /// epoch's moves by cause ([`MOVED_BY_SUBMIT`]..).
-pub(crate) static SYNC: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+pub(crate) static SYNC: [std::sync::atomic::AtomicU64; 17] = [const { std::sync::atomic::AtomicU64::new(0) }; 17];
 pub(crate) const SYNC_EXECUTES: usize = 0;
 const SYNC_GUARDS: usize = 1;
 const SYNC_QUERIES: usize = 2;
@@ -198,6 +292,9 @@ pub(crate) const MOVED_BY_FORCE: usize = 14;
 /// With `VICTORY_REFRESH_EDGES=1`: bytes of pages only partly in their
 /// range that the copy's notes of such parts found current, and left.
 pub(crate) const SYNC_EDGE_LEFT: usize = 15;
+/// With [`small`]: bytes of pages a refresh found written since its copy
+/// took them that lay in 4 KiB pages not written since, and were left.
+pub(crate) const SYNC_SMALL_LEFT: usize = 16;
 
 /// Adds `n` to [`SYNC`]'s place `at`.
 pub(crate) fn count(at: usize, n: u64) {
@@ -213,13 +310,15 @@ pub(crate) fn sync_line(frames: f64) {
     tracing::info!(
         "memory sync per frame: {:.1} title submit calls; {:.0} guard calls, {:.0} VirtualQuery and {:.0} VirtualProtect \
          calls by the guards; {:.2} MB refreshed of pages only partly in their range (never noted copied); \
-         {:.2} MB of such parts found current by the copy's notes of them and left (VICTORY_REFRESH_EDGES=1)",
+         {:.2} MB of such parts found current by the copy's notes of them and left (VICTORY_REFRESH_EDGES=1); \
+         {:.2} MB of written pages left in 4 KiB pages not written since their copy took them (VICTORY_WATCH_4K=1)",
         s[SYNC_EXECUTES],
         s[SYNC_GUARDS],
         s[SYNC_QUERIES],
         s[SYNC_PROTECTS],
         s[SYNC_EDGE_BYTES] / 1e6,
         s[SYNC_EDGE_LEFT] / 1e6,
+        s[SYNC_SMALL_LEFT] / 1e6,
     );
     if burst() {
         tracing::info!(
@@ -372,7 +471,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // (fxceless/victory-fork#410).
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        note(&mut j, page, now, ALL_SMALL);
     }
 }
 
@@ -593,7 +692,7 @@ pub(crate) fn ours(at: usize, len: usize) {
     // The asking that stands moves with it, as in `wrote`.
     j.ahead_asked = now;
     for page in (first..last).chain(aliases) {
-        j.written.insert(page, now);
+        note(&mut j, page, now, ALL_SMALL);
     }
     count(BURST_OURS, 1);
 }
@@ -651,8 +750,8 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     }
     let now = j.ahead_asked;
     for k in 0..count {
-        let page = j.found[k] / PAGE;
-        j.written.insert(page, now);
+        let at = j.found[k];
+        note(j, at / PAGE, now, small_bit(at));
     }
     true
 }
@@ -770,9 +869,13 @@ fn writes_as(start: usize, end: usize, guarded: bool, refresh: bool) -> Option<(
     }
     j.asked += 1;
     let now = j.asked;
-    let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
-    for page in pages.collect::<Vec<_>>() {
-        j.written.insert(page, now);
+    // The kernel's answer by 4 KiB page; the guards' by whole page.
+    let pages = j.found[..count]
+        .iter()
+        .map(|&at| (at / PAGE, small_bit(at)))
+        .chain(guarded.into_iter().map(|page| (page, ALL_SMALL)));
+    for (page, mask) in pages.collect::<Vec<_>>() {
+        note(j, page, now, mask);
     }
     if burst() {
         // The asking that stands moves with it (as in `wrote`): the
@@ -2144,5 +2247,42 @@ mod burst_tests {
         let j = JOURNAL.lock().unwrap();
         assert!(!covered(&j.burst, p1, p1 + 1) && !covered(&j.burst, p2, p2 + 1), "unmapped views are let go");
         let _ = section;
+    }
+}
+
+#[cfg(test)]
+mod small_tests {
+    use super::*;
+
+    /// `VICTORY_WATCH_4K`: the journal's 4 KiB stamps follow the kernel's
+    /// answers; a note of a whole page (the guards, our own writes) makes
+    /// all of it written; a note out of order, or no stamps at all, reads
+    /// as the whole page.
+    #[test]
+    fn small_stamps_follow_the_kernel_and_fall_back_whole() {
+        SMALL_HERE.with(|s| s.set(true));
+        // Pages no test maps.
+        let (page, other) = (usize::MAX / PAGE - 10, usize::MAX / PAGE - 11);
+        let with = |f: &dyn Fn(&mut Journal)| f(&mut JOURNAL.lock().unwrap());
+        with(&|j| note(j, page, 10, 1 << 3));
+        assert_eq!(small_written(page, 5), 1 << 3);
+        assert_eq!(small_written(page, 10), 0);
+        with(&|j| note(j, page, 12, 1 << 7));
+        assert_eq!(small_written(page, 10), 1 << 7);
+        assert_eq!(small_written(page, 5), 1 << 3 | 1 << 7);
+        assert_eq!(small_written(page, 0), ALL_SMALL, "never taken: all of it");
+        with(&|j| note(j, page, 14, ALL_SMALL));
+        assert_eq!(small_written(page, 13), ALL_SMALL);
+        // Out of order: a part noted lower than the page's stamp.
+        with(&|j| note(j, page, 11, 1 << 1));
+        assert_eq!(small_written(page, 12), ALL_SMALL);
+        // No 4 KiB stamps for a page: all of it.
+        with(&|j| {
+            j.written.insert(other, 20);
+        });
+        assert_eq!(small_written(other, 15), ALL_SMALL);
+        assert_eq!(small_bit(PAGE * 3 + 5 * KERNEL_PAGE + 7), 1 << 5);
+        SMALL_HERE.with(|s| s.set(false));
+        assert_eq!(small_written(page, 13), ALL_SMALL, "without the switch: all of it");
     }
 }

@@ -8843,6 +8843,12 @@ void main() {
         let up = refreshed("a title write of the same bytes");
         if compare {
             assert!(up.is_empty(), "nothing differs: {up:x?}");
+        } else if crate::watch::small() {
+            // `VICTORY_WATCH_4K=1`: the written 4 KiB page alone.
+            assert!(
+                covers(&up, 5 * PIECE, 5 * PIECE + SMALL) && !covers(&up, 5 * PIECE, 6 * PIECE),
+                "the written 4 KiB page goes up, not its whole page: {up:x?}"
+            );
         } else {
             assert!(covers(&up, 5 * PIECE, 6 * PIECE), "the written page goes up whole: {up:x?}");
         }
@@ -8853,6 +8859,11 @@ void main() {
         let up = refreshed("one byte changed");
         if compare {
             assert_eq!(up, [(6 * PIECE + 3 * SMALL, 6 * PIECE + 4 * SMALL)], "one 4 KiB piece goes up");
+        } else if crate::watch::small() {
+            assert!(
+                covers(&up, 6 * PIECE + 3 * SMALL, 6 * PIECE + 4 * SMALL) && !covers(&up, 6 * PIECE, 7 * PIECE),
+                "the written 4 KiB page goes up, not its whole page: {up:x?}"
+            );
         } else {
             assert!(covers(&up, 6 * PIECE, 7 * PIECE), "the written page goes up whole: {up:x?}");
         }

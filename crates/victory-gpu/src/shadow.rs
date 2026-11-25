@@ -3238,7 +3238,7 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::refresh_writes(from, to, true) {
                 self.watched.store(1, Ordering::Relaxed);
-                let copied = if refresh_edges() {
+                let copied = if refresh_edges() || crate::watch::small() {
                     self.copy_stale_fine(from, to, now, &written)
                 } else {
                     self.copy_stale(from, to, now, &written)
@@ -3413,8 +3413,13 @@ impl Shadow {
             if at != 0 && write <= at {
                 continue;
             }
-            // The 4 KiB pieces of the page written after asking `since`.
-            let stale = |since: u64| stale_pieces(since, write);
+            // The 4 KiB pieces of the page written after asking `since`
+            // (with `VICTORY_WATCH_4K=1` the kernel's own pieces).
+            let stale = |since: u64| match stale_pieces(since, write) {
+                0 => 0,
+                _ if since != 0 => crate::watch::small_written(page, since),
+                all => all,
+            };
             let (lo, hi) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
             let (whole_lo, whole_hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
             let take = if whole_lo >= from && whole_hi <= to {
@@ -3425,7 +3430,18 @@ impl Shadow {
                         edges.remove(&page);
                     }
                 }
-                pieces_in(stale(at), page * PAGE, lo, hi)
+                let take = pieces_in(stale(at), page * PAGE, lo, hi);
+                let n: usize = take.iter().map(|&(a, b)| b - a).sum();
+                crate::watch::count(crate::watch::SYNC_SMALL_LEFT, (hi - lo - n) as u64);
+                take
+            } else if !refresh_edges() {
+                // As `copy_stale`, but only the 4 KiB pieces written since
+                // the page was taken whole.
+                let take = pieces_in(stale(at), page * PAGE, lo, hi);
+                let n: usize = take.iter().map(|&(a, b)| b - a).sum();
+                crate::watch::count(crate::watch::SYNC_EDGE_BYTES, n as u64);
+                crate::watch::count(crate::watch::SYNC_SMALL_LEFT, (hi - lo - n) as u64);
+                take
             } else {
                 let notes = edges.entry(page).or_default();
                 let (take, whole) = edge_plan(page * PAGE, (lo, hi), (whole_lo, whole_hi), at, now, notes, stale);
@@ -4569,7 +4585,8 @@ mod fine_tests {
         assert_eq!(without(vec![(0, 10)], 3, 5), [(0, 3), (5, 10)]);
     }
 
-    /// Write-watched title-like memory of `pages` 64 KiB pages.
+    /// Write-watched title-like memory of `pages` 64 KiB pages, kept for
+    /// the rest of the run.
     pub(super) struct Watched(pub(super) *mut u8, usize);
     impl Watched {
         pub(super) fn new(pages: usize) -> Watched {
@@ -4587,13 +4604,8 @@ mod fine_tests {
             unsafe { std::slice::from_raw_parts_mut(self.0, self.1) }
         }
     }
-    impl Drop for Watched {
-        fn drop(&mut self) {
-            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-            // SAFETY: our own reservation.
-            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
-        }
-    }
+    // Never given back: the journal keeps the pages' last writes, and a
+    // test given the same addresses would find them written.
 
     /// A real copy over write-watched memory, refreshed by two ranges that
     /// share a page: with the notes the shared page's parts are not copied
@@ -4643,6 +4655,81 @@ mod fine_tests {
         assert!(same(a, b, &side));
         drop(shadow);
         EDGES_HERE.with(|e| e.set(false));
+    }
+
+    /// `VICTORY_WATCH_4K`: two copies of the same write-watched memory. A
+    /// title write into one 4 KiB page of a 64 KiB page brings that 4 KiB
+    /// page into each (a byte changed in a copy alone elsewhere in the
+    /// page stays, which shows the rest was not copied); our own write
+    /// (as a landing makes it) reaches both; a 4 KiB page decommitted and
+    /// committed again (it reads zeros) reaches both; and the edges' notes
+    /// work with it.
+    #[test]
+    fn warp_a_4k_write_is_copied_alone_and_every_copy_sees_it() {
+        let Some(buffer) = card_merge_tests_buffer() else {
+            return;
+        };
+        const K: usize = 4096;
+        crate::watch::SMALL_HERE.with(|s| s.set(true));
+        let title = Watched::new(2);
+        for (i, b) in title.bytes().iter_mut().enumerate() {
+            *b = (i * 7 + 5) as u8;
+        }
+        let base = title.0 as usize;
+        let (mut one, mut two) = (vec![0u8; 2 * P], vec![0u8; 2 * P]);
+        let a = Shadow::new(buffer.clone(), one.as_mut_ptr(), 0, base as u64, (2 * P) as u64);
+        let b = Shadow::new(buffer, two.as_mut_ptr(), 0, base as u64, (2 * P) as u64);
+        a.update(base, 2 * P);
+        b.update(base, 2 * P);
+        assert!(one == title.bytes() && two == title.bytes());
+        // A mark in each copy alone, in 4 KiB page 5; the title writes
+        // 4 KiB page 2 of the same 64 KiB page.
+        let mark = 5 * K + 17;
+        one[mark] ^= 0xff;
+        two[mark] ^= 0xff;
+        title.bytes()[2 * K + 9] ^= 0x5a;
+        a.update(base, 2 * P);
+        assert_eq!(one[2 * K + 9], title.bytes()[2 * K + 9], "the written 4 KiB page was not copied");
+        assert_ne!(one[mark], title.bytes()[mark], "a 4 KiB page not written was copied");
+        // The other copy asks after the first: the journal tells it.
+        b.update(base, 2 * P);
+        assert_eq!(two[2 * K + 9], title.bytes()[2 * K + 9], "the second copy missed the write");
+        assert_ne!(two[mark], title.bytes()[mark]);
+        one[mark] ^= 0xff;
+        two[mark] ^= 0xff;
+        // Our own write into title memory, as a landing writes it.
+        let ours = [0xa5u8; 40];
+        crate::host::write_mapped((base + P + 9 * K + 100) as *mut u8, ours.as_ptr(), ours.len());
+        a.update(base, 2 * P);
+        b.update(base, 2 * P);
+        assert!(one == title.bytes() && two == title.bytes(), "our own write was missed");
+        // A 4 KiB page given back and taken again reads zeros.
+        {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+            let at = (base + 11 * K) as *mut std::ffi::c_void;
+            // SAFETY: a page of our own reservation.
+            unsafe {
+                assert_ne!(VirtualFree(at, K, MEM_DECOMMIT), 0);
+                assert!(!VirtualAlloc(at, K, MEM_COMMIT, PAGE_READWRITE).is_null());
+            }
+        }
+        assert_eq!(title.bytes()[11 * K], 0);
+        a.update(base, 2 * P);
+        b.update(base, 2 * P);
+        assert!(one == title.bytes() && two == title.bytes(), "a page committed again was missed");
+        // With the edges' notes: a range ending inside 4 KiB page 3.
+        EDGES_HERE.with(|e| e.set(true));
+        let end = base + 3 * K + 50;
+        title.bytes()[3 * K + 10] ^= 0x11;
+        title.bytes()[3 * K + 60] ^= 0x22;
+        a.update(base, end - base);
+        assert_eq!(one[3 * K + 10], title.bytes()[3 * K + 10]);
+        assert_ne!(one[3 * K + 60], title.bytes()[3 * K + 60], "copied past the range");
+        a.update(base, 2 * P);
+        assert!(one == title.bytes());
+        EDGES_HERE.with(|e| e.set(false));
+        drop((a, b));
+        crate::watch::SMALL_HERE.with(|s| s.set(false));
     }
 
     pub(super) fn card_merge_tests_buffer() -> Option<ID3D12Resource> {
