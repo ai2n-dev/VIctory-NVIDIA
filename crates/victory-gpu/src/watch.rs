@@ -569,6 +569,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(written)
 }
 
+/// For tests elsewhere in the crate: guards `[start, end)` as a copy would;
+/// whether it is view memory.
+#[cfg(test)]
+pub(crate) fn guard_for_tests(start: usize, end: usize) -> bool {
+    guard(start, end).is_some()
+}
+
 /// Whether `[start, end)` is view memory. The title's views lie in
 /// placeholders, mapped and unmapped block by block as it streams, so a
 /// range can begin in a block that is not mapped right now: the first

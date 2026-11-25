@@ -6935,6 +6935,15 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         2 => return,
         _ => {}
     }
+    copy_mapped_as(dst, src, len, title_dst, crate::fastcopy::on());
+}
+
+/// [`copy_mapped`]; `fast`: a copy into host memory is made by the CPU
+/// (`crate::fastcopy`, `VICTORY_COPY_FAST=1`), not by the kernel. A fault
+/// there is taken as the kernel's read failing, and the fallback below,
+/// through the kernel, rewrites the whole destination. A title destination
+/// is always written by the kernel (it must not fault into the guards).
+pub(crate) fn copy_mapped_as(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, fast: bool) {
     if len == 0 {
         return;
     }
@@ -6957,7 +6966,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
-    let whole = read(src, dst, len);
+    let whole = if fast && !title_dst { crate::fastcopy::copy(src, dst, len) } else { read(src, dst, len) };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
