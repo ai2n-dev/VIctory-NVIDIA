@@ -1101,6 +1101,8 @@ pub fn guard_cache() -> bool {
 thread_local! {
     /// [`guard_cache`] for this test thread.
     static CACHE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`alias_back`] for this test thread.
+    static ALIAS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// With [`guard_cache`]: the title reserved `[at, at + len)` as a
@@ -1563,6 +1565,131 @@ fn open_here(g: &mut Guards, start: usize, end: usize, why: usize) -> bool {
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
     }
     !blocks.is_empty()
+}
+
+/// Whether what shaders wrote is put back into title view memory through
+/// views of our own of the same sections (`VICTORY_ALIAS_BACK=1`; off by
+/// default): [`write_back`].
+pub(crate) fn alias_back() -> bool {
+    #[cfg(test)]
+    if ALIAS_HERE.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_BACK").is_some_and(|v| v == "1"))
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// The kernel's write into a process's memory (as `crate::host` uses
+    /// it): negative when a page of the range is not there or not writable.
+    fn NtWriteVirtualMemory(
+        process: *mut std::ffi::c_void,
+        base: *mut std::ffi::c_void,
+        buffer: *const std::ffi::c_void,
+        size: usize,
+        written: *mut usize,
+    ) -> i32;
+}
+
+/// With [`alias_back`]: puts `pieces` (title address, bytes, length), all
+/// inside `[at, at + len)`, into title memory through our own views of the
+/// sections the title's views there show, and notes the range written;
+/// true if done. False (nothing noted; some pieces may have landed) if the
+/// switch is off, the range is not all title views, the runtime is
+/// changing a mapping, or a write failed: the caller then does it as
+/// before ([`writing`], then `crate::host::write_mapped`), which writes the
+/// same bytes again.
+///
+/// What the shaders' bytes landing through the title's own view did: they
+/// opened the guarded blocks under them (and the same pages at the title's
+/// other views of them, [`open`]), so that every copy of that memory takes
+/// them again, and each of those blocks was made read-only again at its
+/// next copy: two `VirtualProtect` calls a block, and a pass of the guards
+/// over it. Here the bytes land through another view of the same physical
+/// pages, which no guard covers, and the blocks stay read-only: each
+/// guarded one is only noted not clean, which [`guard`] reports as written
+/// (and notes clean again) as it does a block the runtime wrote while
+/// read-only. Why that is exact: a guard's answer for a block is "written"
+/// unless it is clean; every block the old way opened (those under the
+/// range and, of those guarded together with their other views, the other
+/// views' blocks) is here not clean, and noted so after the bytes are
+/// there, so a guard that finds it clean took it before the write, like a
+/// copy made just before the write lands; the journal stamps every page a
+/// guard reports, for every copy alike (the copy that made the bytes takes
+/// them again too, as before). A title write to such a block still faults
+/// and opens it. The mapping cannot change while the bytes go in: the
+/// views are looked up and written under [`title_memory_reading_now`].
+pub(crate) fn write_back(at: usize, len: usize, pieces: &[(usize, *const u8, usize)]) -> bool {
+    if !alias_back() || len == 0 {
+        return false;
+    }
+    let end = at.saturating_add(len);
+    if pieces.iter().any(|&(dst, _, n)| dst < at || dst.saturating_add(n) > end) {
+        return false;
+    }
+    let Some(_reading) = title_memory_reading_now() else {
+        return false;
+    };
+    let Some(targets) = crate::inplace::alias_targets(at, len) else {
+        return false;
+    };
+    for &(dst, src, n) in pieces {
+        let mut done = 0;
+        while done < n {
+            let here = dst + done;
+            // The target piece holding `here` (they cover the range in order).
+            let i = targets.partition_point(|&(a, _, _)| a <= here) - 1;
+            let (a, bytes, alias) = targets[i];
+            let k = (a + bytes - here).min(n - done);
+            let mut wrote = 0;
+            // SAFETY: our own view, read-write, of section pages a title view
+            // shows (committed there, and so in every view); `src` holds `n`
+            // bytes.
+            let status = unsafe {
+                NtWriteVirtualMemory(
+                    -1isize as *mut _,
+                    (alias + (here - a)) as *mut _,
+                    src.add(done).cast(),
+                    k,
+                    &mut wrote,
+                )
+            };
+            if status < 0 {
+                return false;
+            }
+            done += k;
+        }
+    }
+    // The bytes are there: every guard over them (at any view) reports
+    // them written from now on.
+    {
+        let mut g = guards();
+        let mark = |g: &mut Guards, start: usize, end: usize| {
+            let blocks: Vec<usize> = g.protected.range(start / BLOCK..end.div_ceil(BLOCK)).copied().collect();
+            for block in blocks {
+                if g.clean.remove(&block) {
+                    count(G_ALIAS_KEPT, 1);
+                }
+            }
+        };
+        mark(&mut g, at, end);
+        let aliased: Vec<usize> = g.aliased.range(at / BLOCK..end.div_ceil(BLOCK)).copied().collect();
+        for block in aliased {
+            for alias in crate::inplace::pages_of(block * BLOCK) {
+                if alias / BLOCK != block {
+                    mark(&mut g, alias, alias.saturating_add(BLOCK));
+                }
+            }
+        }
+    }
+    count(G_ALIAS_BACK, 1);
+    // As `writing` and `crate::host::write_mapped` tell.
+    crate::descriptor::host::remapped(at, len);
+    for &(dst, _, n) in pieces {
+        ours(dst, n);
+    }
+    true
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -2594,9 +2721,10 @@ mod small_tests {
 mod cache_tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, MEM_COMMIT, MEM_MAPPED, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_MAPPED, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
         MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
-        MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile2, VirtualAlloc2, VirtualFree, VirtualQuery,
+        MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        UnmapViewOfFile, UnmapViewOfFile2, VirtualAlloc2, VirtualFree, VirtualQuery,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -2734,5 +2862,63 @@ mod cache_tests {
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
         title_memory_remapped(p, 2 * BLOCK);
         CACHE_HERE.with(|c| c.set(false));
+    }
+
+    /// Shaders' bytes put back through a view of our own: a copy at the
+    /// title's other view of the same pages sees them, the guarded block
+    /// stays read-only, and the copy at the written view sees them too.
+    #[test]
+    fn a_write_through_the_alias_is_seen_and_opens_no_guard() {
+        ALIAS_HERE.with(|a| a.set(true));
+        const SIZE: usize = 2 * BLOCK;
+        // SAFETY: a committed pagefile section, two views of it.
+        let (section, a, b) = unsafe {
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let a = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+            let b = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+            assert!(a != 0 && b != 0);
+            (section, a, b)
+        };
+        crate::inplace::title_memory_section(section as usize, SIZE as u64, true);
+        crate::inplace::title_memory_view(a, SIZE, section as usize, 0);
+        crate::inplace::title_memory_view(b, SIZE, section as usize, 0);
+        // Both copies take everything; nothing written since.
+        for view in [a, b] {
+            assert!(guard(view, view + SIZE).is_some());
+        }
+        for view in [a, b] {
+            assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        }
+        assert_eq!(query(a).Protect, PAGE_READONLY);
+        let bytes = *b"what the shaders wrote";
+        assert!(write_back(a + 100, bytes.len(), &[(a + 100, bytes.as_ptr(), bytes.len())]));
+        // Still read-only at both views: no guard was opened.
+        assert_eq!(query(a).Protect, PAGE_READONLY);
+        assert_eq!(query(b).Protect, PAGE_READONLY);
+        // SAFETY: inside both views.
+        let (at_a, at_b) = unsafe {
+            (
+                std::slice::from_raw_parts((a + 100) as *const u8, bytes.len()),
+                std::slice::from_raw_parts((b + 100) as *const u8, bytes.len()),
+            )
+        };
+        assert_eq!((at_a, at_b), (&bytes[..], &bytes[..]));
+        // The copy at the other view and the one at the written view see it.
+        assert_eq!(guard(b, b + SIZE), Some((b / PAGE..b / PAGE + 1).collect()));
+        assert_eq!(guard(a, a + SIZE), Some((a / PAGE..a / PAGE + 1).collect()));
+        assert_eq!(guard(a, a + SIZE), Some(Vec::new()));
+        // A range that is no view is left to the caller.
+        let plain = [0u8; 8];
+        assert!(!write_back(plain.as_ptr() as usize, 8, &[(plain.as_ptr() as usize, bytes.as_ptr(), 8)]));
+        for view in [a, b] {
+            title_memory_remapped(view, SIZE);
+            // SAFETY: our views.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        }
+        // SAFETY: our section handle.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(section) };
+        ALIAS_HERE.with(|a| a.set(false));
     }
 }
