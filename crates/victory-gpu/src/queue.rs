@@ -46,8 +46,10 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 enum Held {
     /// The queue waits for the fence (its address) to reach the value.
     Wait(usize, u64),
-    /// A list of the next submission waits for a memory value.
-    Value(crate::list::ValueWait),
+    /// A list of the next submission waits for a memory value; with
+    /// `VICTORY_ASK_BURST=1`, whether memory met it when the title made the
+    /// submission ([`held_value`]; false without the switch).
+    Value(crate::list::ValueWait, bool),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
@@ -194,7 +196,7 @@ fn submit_cut(this: This, lists: &[This]) {
         {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
-                held.extend(waits.into_iter().map(Held::Value));
+                held.extend(waits.into_iter().map(held_value));
                 held.push(Held::Run(taken, order));
             }
         }
@@ -274,7 +276,7 @@ fn submit_split(this: This, lists: &[This]) {
                     .unwrap_or(lists.len())
             };
             let waits: Vec<crate::list::ValueWait> = by[from..to].concat();
-            pieces.extend(waits.into_iter().map(Held::Value));
+            pieces.extend(waits.into_iter().map(held_value));
             let (taken, order) = crate::list::detach(&lists[from..to]);
             pieces.push(Held::Run(taken, order));
             from = to;
@@ -425,19 +427,46 @@ fn release_held_now(all: bool) {
             let line = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(line);
             loop {
+                // With `VICTORY_ASK_BURST=1`: the wait at the head is passed
+                // because memory meets it (whoever wrote it), or passed by
+                // force (`crate::watch::epoch_moves`).
+                let (mut by_memory, mut forced) = (false, false);
                 match held.first() {
                     None | Some(Held::Running) => break,
                     Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                        if (!all || crate::watch::burst()) && crate::fence::completed(fence as This) < value =>
                     {
-                        break;
+                        if !all {
+                            break;
+                        }
+                        forced = true;
                     }
-                    Some(Held::Value(wait)) if !all && !value_met(wait) => break,
+                    Some(Held::Value(wait, _)) if !all => match value_met_how(wait) {
+                        None => break,
+                        Some(memory) => by_memory = memory,
+                    },
                     Some(_) => {}
                 }
                 match held.remove(0) {
-                    Held::Wait(..) | Held::Running => {}
-                    Held::Value(wait) => {
+                    Held::Running => {}
+                    Held::Wait(..) => {
+                        if forced {
+                            crate::watch::epoch_moves(crate::watch::MOVED_BY_FORCE);
+                        }
+                    }
+                    Held::Value(wait, met_when_made) => {
+                        // Met in memory only since the title made the
+                        // submission (the title may have written the value,
+                        // and what it guards, since), or passed by force:
+                        // what was asked before now stands no longer for
+                        // what follows (with `VICTORY_ASK_BURST=1`).
+                        if !met_when_made && (by_memory || all) {
+                            crate::watch::epoch_moves(if all {
+                                crate::watch::MOVED_BY_FORCE
+                            } else {
+                                crate::watch::MOVED_BY_WAIT
+                            });
+                        }
                         // Passed at a present without being met: what the
                         // queue stood at.
                         if all && !value_met(&wait) {
@@ -465,10 +494,10 @@ fn release_held_now(all: bool) {
                         // each range shaders write compared once).
                         #[cfg(feature = "diagnostics")]
                         {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(..))).count();
                             if waits > 0
                                 && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w, _) if w.met()))
                             {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
@@ -546,6 +575,32 @@ fn release_held_now(all: bool) {
 #[cfg(windows)]
 fn value_met(wait: &crate::list::ValueWait) -> bool {
     wait.met() || (crate::host::late() && crate::host::late_met(wait))
+}
+
+/// [`value_met`], and if so whether memory meets it (true), or flights in
+/// the air will (false). Without `VICTORY_ASK_BURST=1` it is `value_met`
+/// alone (and says false). A flight's write found by `late_met` once it
+/// settled them is in memory, by whoever: true.
+#[cfg(windows)]
+fn value_met_how(wait: &crate::list::ValueWait) -> Option<bool> {
+    if !crate::watch::burst() {
+        return value_met(wait).then_some(false);
+    }
+    if wait.met() {
+        return Some(true);
+    }
+    if crate::host::late() && crate::host::late_met(wait) {
+        return Some(wait.met());
+    }
+    None
+}
+
+/// A held wait for a memory value; with `VICTORY_ASK_BURST=1`, noted with
+/// whether memory meets it now, as the title makes the submission.
+#[cfg(windows)]
+fn held_value(wait: crate::list::ValueWait) -> Held {
+    let met = crate::watch::burst() && wait.met();
+    Held::Value(wait, met)
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -636,6 +691,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
     #[cfg(windows)]
     crate::watch::count(crate::watch::SYNC_EXECUTES, 1);
+    // What the title wrote before this call may be read by these lists:
+    // with `VICTORY_ASK_BURST=1` askings made before now stand no longer
+    // for them (before they are put in a queue's line).
+    #[cfg(windows)]
+    crate::watch::epoch_moves(crate::watch::MOVED_BY_SUBMIT);
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
@@ -657,7 +717,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
                     tracing::info!(kind = queue(this).kind, ?unmet, "a submission is held for a memory value");
                 }
-                lock(&queue(this).held).extend(unmet.into_iter().map(Held::Value));
+                lock(&queue(this).held).extend(unmet.into_iter().map(held_value));
                 let mut waiting = lock(&WAITING);
                 if !waiting.contains(&(this as usize)) {
                     waiting.push(this as usize);
@@ -846,6 +906,9 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        // The value is there: with `VICTORY_ASK_BURST=1` the journal is told.
+        #[cfg(windows)]
+        crate::watch::ours(at as usize, bytes);
     }
 }
 
@@ -888,6 +951,10 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
+    // A present reads what the title wrote before it, and forces what the
+    // queues hold (`VICTORY_ASK_BURST=1`: a new epoch).
+    #[cfg(windows)]
+    crate::watch::epoch_moves(crate::watch::MOVED_BY_PRESENT);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::profile::frame();
     // Submissions sent to the card and not waited for are settled first,

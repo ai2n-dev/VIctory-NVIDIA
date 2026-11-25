@@ -3667,6 +3667,11 @@ fn read_backs(list: &HostList) {
                     );
                 }
                 buffer.Unmap(0, None);
+                // The rows are there: with `VICTORY_ASK_BURST=1` the
+                // journal is told.
+                if *rows > 0 {
+                    crate::watch::ours(*at, (*rows - 1) * *pitch + *row);
+                }
             }
         }
     }
@@ -5137,6 +5142,9 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            // The title's: its refreshes may use the burst's askings
+            // (`crate::watch::burst`).
+            let _title = crate::watch::title_submission();
             self.submit(&runs, true)
         };
         let Some((mut submitted, sent)) = sent else {
@@ -5442,6 +5450,10 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        // A title submission with `VICTORY_ASK_BURST=1`: the epoch is read
+        // here, after what let the submission in, and before any asking its
+        // refreshes rely on (`crate::watch::burst`); until `burst_end`.
+        crate::watch::burst_begin();
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
@@ -5485,6 +5497,7 @@ impl Host {
         }
         batch.flush();
         crate::watch::ask_once_end();
+        crate::watch::burst_end();
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -6842,6 +6855,8 @@ impl HostList {
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
+                    // And the burst's (`VICTORY_ASK_BURST`), at every view.
+                    crate::watch::ours(dst, len);
                     len
                 }
                 &Step::Fill(dst, src, len) => {
@@ -6874,6 +6889,8 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        // Nor does any asking of the burst's.
+                        crate::watch::unknown_written();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -7246,16 +7263,20 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         // destination.
         unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
     };
-    if len == 0 || write(dst as usize, len) {
+    if len == 0 {
         return;
     }
-    for_pieces(dst as usize, len, 64 << 10, |at, n| {
-        if !write(at, n) {
-            for_pieces(at, n, 4 << 10, |at, n| {
-                write(at, n);
-            });
-        }
-    });
+    if !write(dst as usize, len) {
+        for_pieces(dst as usize, len, 64 << 10, |at, n| {
+            if !write(at, n) {
+                for_pieces(at, n, 4 << 10, |at, n| {
+                    write(at, n);
+                });
+            }
+        });
+    }
+    // The bytes are there: with `VICTORY_ASK_BURST=1` the journal is told.
+    crate::watch::ours(dst as usize, len);
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
@@ -8573,6 +8594,136 @@ void main() {
         } else {
             eprintln!("queue2_tests: the direct queue alone (late {}, relay {})", late(), relay());
         }
+        drop(lists);
+    }
+
+    /// `VICTORY_ASK_BURST=1` (with `VICTORY_ASYNC_SUBMIT=1`): title
+    /// submissions in one epoch, sent ahead. 0 takes in a copy B of a
+    /// megabyte of title memory; 1 refreshes a copy A of all of it (asked
+    /// once for the epoch, B's range among it) and its shader writes a dword
+    /// in B's range, landed; 2 refreshes B, answered from the epoch's
+    /// asking, and its shader reads that dword through B. It must find what
+    /// 1's shader wrote: the landing is ours and told to the journal
+    /// (`watch::ours`), nothing asks the kernel again. Without the switch,
+    /// the same as before (every submission asks).
+    #[test]
+    fn warp_a_burst_sees_what_its_flights_landed_through_another_copy() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let Some(host) = host() else {
+            return;
+        };
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!("queue2_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)");
+            return;
+        }
+        const PIECE: usize = 64 << 10;
+        const LEN: usize = 4 << 20;
+        const MIB: usize = 1 << 20;
+        // SAFETY: a plain allocation of our own.
+        let title = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as *mut u8;
+        assert!(!title.is_null());
+        let dword = |at: usize| unsafe { title.add(at).cast::<u32>() };
+        for i in 0..LEN / 4 {
+            // SAFETY: inside the allocation.
+            unsafe { dword(i * 4).write_volatile(0x5A00_0000 | i as u32) };
+        }
+        crate::shadow::register(0x54_5454, title as u64, LEN as u64);
+        crate::shadow::register(0x55_5555, (title as usize + MIB) as u64, MIB as u64);
+        let a = crate::shadow::find(title as u64, LEN as u64).expect("copy A");
+        let b = crate::shadow::find((title as usize + MIB) as u64, MIB as u64).expect("copy B");
+        assert!(!std::sync::Arc::ptr_eq(&a, &b), "two copies");
+        let code = compile(ADD, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the test's shader");
+        // SAFETY: the shader's own root signature; plain creation.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("a root signature");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            (root, pso)
+        };
+        // A title submission of the epoch: refreshes `copy` whole and, if
+        // `shade`, stores `copy[from] + add` at `copy[to]` (offsets in the
+        // copy), `to`'s piece declared shader-written.
+        let submit = |copy: &std::sync::Arc<crate::shadow::Shadow>, start: usize, len: usize, shade: Option<(usize, usize, u32)>| {
+            let list = host.new_list().expect("a host list");
+            copy.refresh(&list, (title as usize + start) as u64, len as u64);
+            if let Some((from, to, add)) = shade {
+                copy.gpu_writes(&list, (title as usize + start + to / PIECE * PIECE) as u64, PIECE as u64);
+                // SAFETY: an open list; the copy's buffer, with unordered
+                // access; the shader's own root signature.
+                unsafe {
+                    list.list.SetComputeRootSignature(&root);
+                    list.list.SetPipelineState(&pso);
+                    let constants = [to as u32, from as u32, add, 1_000];
+                    list.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    list.list.SetComputeRootUnorderedAccessView(1, copy.buffer.GetGPUVirtualAddress());
+                    list.list.Dispatch(1, 1, 1);
+                }
+            }
+            list.close();
+            let _title = crate::watch::title_submission();
+            if late() {
+                host.execute_own(&list);
+            } else {
+                host.execute(&[&list]);
+            }
+            list
+        };
+        // SAFETY (all reads and writes below): inside the allocation.
+        let read = |at: usize| unsafe { dword(at).read_volatile() };
+        // The title's dword, in B's first page, before the epoch begins.
+        let x_at = MIB + 64;
+        unsafe { dword(x_at).write_volatile(0x0777_0000) };
+        crate::watch::epoch_moves(crate::watch::MOVED_BY_SUBMIT);
+        let mut lists = Vec::new();
+        // 0: B taken in.
+        lists.push(submit(&b, MIB, MIB, None));
+        // 1: A refreshed, its shader writes B's first page beside the dword.
+        let y_at = MIB + 4096;
+        lists.push(submit(&a, 0, LEN, Some((x_at, y_at, 1))));
+        // Landed (nothing orders a refresh of another copy behind a
+        // flight's shader writes): title memory holds 1's result, written
+        // by us, and the epoch has not moved.
+        settle_now(WHY_SYNC);
+        // 2: B refreshed in the same epoch, its shader reads 1's result.
+        let z_at = MIB + PIECE + 8;
+        lists.push(submit(&b, MIB, MIB, Some((y_at - MIB, z_at - MIB, 2))));
+        settle_now(WHY_SYNC);
+        assert_eq!(read(y_at), 0x0777_0001, "1: A's shader write came back");
+        assert_eq!(
+            read(z_at),
+            0x0777_0003,
+            "2: B's shader read {:#x} where 1's landing had put 0x07770001 (VICTORY_ASK_BURST={})",
+            read(z_at).wrapping_sub(2),
+            crate::watch::burst() as u8
+        );
+        for i in 0..LEN / 4 {
+            let at = i * 4;
+            let wanted = match at {
+                _ if at == x_at => 0x0777_0000,
+                _ if at == y_at => 0x0777_0001,
+                _ if at == z_at => 0x0777_0003,
+                _ => 0x5A00_0000 | i as u32,
+            };
+            assert_eq!(read(at), wanted, "dword {i} of title memory");
+        }
+        eprintln!("queue2_tests: burst {}, late {}, relay {}", crate::watch::burst(), late(), relay());
         drop(lists);
     }
 
