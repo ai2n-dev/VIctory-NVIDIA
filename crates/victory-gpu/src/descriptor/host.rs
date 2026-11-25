@@ -1687,13 +1687,23 @@ impl HostHeap {
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = kept.get_mut(index as usize) {
-            // A running submission may still read the old resource through
-            // this slot.
-            if let Some(old) = std::mem::replace(slot, resource) {
-                crate::host::retire(old);
-            }
+        let Some(slot) = kept.get_mut(index as usize) else {
+            return;
+        };
+        // A running submission may still read the old resource through
+        // this slot.
+        let Some(old) = std::mem::replace(slot, resource) else {
+            return;
+        };
+        // `VICTORY_RECORD_FAST`: retired after the lock (which every made
+        // slot takes; a retirement may release the resource there and
+        // then, or take the list of retired objects): retired a little
+        // later, so held for the submissions running then, which are as
+        // many or more.
+        if crate::descriptor::record_fast() {
+            drop(kept);
         }
+        crate::host::retire(old);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
