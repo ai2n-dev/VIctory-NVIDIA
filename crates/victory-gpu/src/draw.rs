@@ -186,6 +186,84 @@ fn windows() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
 }
 
+/// Why a batch of clamped indirect records stops taking records: a
+/// possible GPU writer of argument buffers was recorded after the batch's
+/// clamp (a compute dispatch, direct or indirect; a draw whose shaders can
+/// store to buffers), a record came from another argument or count copy,
+/// or the records go to another host list (a cut, or this one reset).
+#[derive(Clone, Copy)]
+enum Boundary {
+    Dispatch,
+    Store,
+    Source,
+    List,
+}
+
+/// Counters of indirect calls and of their batched validation
+/// (`VICTORY_INDIRECT_BATCH`), since the last frame line ([`log_indirect`]).
+/// Plain counters, not the diagnostics feature's: the development build
+/// (`--profile diag` without `--features diagnostics`) logs them too.
+#[derive(Clone, Copy)]
+pub(crate) enum Ind {
+    /// Calls that reach the argument clamp, by kind: draws, indexed draws,
+    /// dispatches, mesh dispatches; those with more than one record, and
+    /// those with a count buffer.
+    Draws,
+    Indexed,
+    Dispatches,
+    Mesh,
+    Multi,
+    Counted,
+    /// Counted with the switch off too: how often a batch, open since the
+    /// last indirect record of 64 or fewer that is not a dispatch, would
+    /// have stopped taking records ([`Boundary`]). A source change counts
+    /// a record whose argument or count copy is not the last one's.
+    WouldDispatch,
+    WouldStore,
+    WouldSource,
+    WouldList,
+    /// Counted with the switch on.
+    Count,
+}
+
+static INDIRECT_STATS: [AtomicU64; Ind::Count as usize] = [const { AtomicU64::new(0) }; Ind::Count as usize];
+
+fn ind(i: Ind) {
+    INDIRECT_STATS[i as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The counter of batches that would have closed for `why`.
+fn would_close(why: Boundary) -> Ind {
+    match why {
+        Boundary::Dispatch => Ind::WouldDispatch,
+        Boundary::Store => Ind::WouldStore,
+        Boundary::Source => Ind::WouldSource,
+        Boundary::List => Ind::WouldList,
+    }
+}
+
+/// Logs [`Ind`]'s counters per frame (with the frame-rate line, over its
+/// `frames`) and zeroes them.
+pub(crate) fn log_indirect(frames: f64) {
+    let c: Vec<f64> = INDIRECT_STATS.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let at = |i: Ind| c[i as usize];
+    tracing::info!(
+        "indirect calls per frame: {:.0} draws, {:.0} indexed, {:.0} dispatches, {:.0} mesh; {:.0} with more \
+         than one record, {:.0} with a count buffer; a batch would close for {:.0} dispatches, {:.0} storing \
+         draws, {:.0} source changes, {:.0} new lists",
+        at(Ind::Draws),
+        at(Ind::Indexed),
+        at(Ind::Dispatches),
+        at(Ind::Mesh),
+        at(Ind::Multi),
+        at(Ind::Counted),
+        at(Ind::WouldDispatch),
+        at(Ind::WouldStore),
+        at(Ind::WouldSource),
+        at(Ind::WouldList),
+    );
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -219,6 +297,11 @@ pub(crate) struct State {
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
+    /// Counted only ([`Ind`]): the host list, argument copy and count copy
+    /// of the last indirect record a batch of clamped records
+    /// (`VICTORY_INDIRECT_BATCH`) could have taken, while nothing since
+    /// would have closed that batch ([`Boundary`]).
+    batch_probe: Option<(usize, u64, Option<u64>)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -499,6 +582,59 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 impl State {
+    /// Whether a batch of clamped indirect records is open (or, counted
+    /// only, would be): a possible writer of arguments must close it.
+    fn batch_pending(&self) -> bool {
+        self.batch_probe.is_some()
+    }
+
+    /// A possible GPU writer of argument buffers was recorded (`why`):
+    /// records clamped before it are still right for the draws that read
+    /// them, but no later record is clamped with them.
+    fn batch_boundary(&mut self, why: Boundary) {
+        if self.batch_probe.take().is_some() {
+            ind(would_close(why));
+        }
+    }
+
+    /// Counts an indirect call that reaches the argument clamp, and what
+    /// would have closed a batch before it (`VICTORY_INDIRECT_BATCH`'s
+    /// boundaries, counted with the switch off too).
+    fn count_indirect(&mut self, list: &HostList, (kind, max): (u32, u32), args: u64, count: Option<u64>) {
+        ind(match kind {
+            0 => Ind::Draws,
+            1 => Ind::Indexed,
+            2 => Ind::Dispatches,
+            _ => Ind::Mesh,
+        });
+        if max > 1 {
+            ind(Ind::Multi);
+        }
+        if count.is_some() {
+            ind(Ind::Counted);
+        }
+        if kind == 2 {
+            self.batch_boundary(Boundary::Dispatch);
+            return;
+        }
+        // Past 64 records a call is clamped on its own: it neither takes
+        // nor ends a batch.
+        if max > 64 {
+            return;
+        }
+        const PROBE_USE: usize = usize::MAX - 0x79;
+        let here = list as *const HostList as usize;
+        let fresh = list.first_use(PROBE_USE);
+        if let Some((at, a, c)) = self.batch_probe {
+            if at != here || fresh {
+                ind(would_close(Boundary::List));
+            } else if (a, c) != (args, count) {
+                ind(would_close(Boundary::Source));
+            }
+        }
+        self.batch_probe = Some((here, args, count));
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
         self.pipeline = pipeline as usize;
@@ -942,6 +1078,12 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // Shaders that can store to buffers may write the arguments of
+        // records a batch would clamp at its start, before this draw or
+        // dispatch: no batch takes records after it ([`Boundary`]).
+        if self.batch_pending() && p.stages.iter().any(|stage| stage.translated().stores) {
+            self.batch_boundary(Boundary::Store);
+        }
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2034,6 +2176,7 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        self.batch_boundary(Boundary::Dispatch);
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -2953,6 +3096,7 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        self.count_indirect(list, (kind, max), args.id(), counter.as_ref().map(|(s, _)| s.id()));
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
