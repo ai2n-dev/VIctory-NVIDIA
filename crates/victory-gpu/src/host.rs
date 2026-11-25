@@ -3351,9 +3351,16 @@ fn late_line(frames: f64) {
     }
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
+        // Why the settles counted above as "title memory changed under
+        // shader writes" were due, where the put-in gave up (a settle can
+        // also come from `stale_under_writes` without the put-in: then
+        // none of these counts it).
+        let [unwatched, unknown, over, snapshot] = crate::shadow::merge_gave_up().map(|n| n as f64 / frames);
         tracing::info!(
             "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
-             {runs:.0} changed runs, {:.2} MB",
+             {runs:.0} changed runs, {:.2} MB; gave up (flights settled) for: memory not watched {unwatched:.1}, \
+             journal and guards could not say {unknown:.1}, more changed runs than left (VICTORY_MERGE_RUNS) {over:.1}, \
+             no snapshot {snapshot:.1}",
             bytes / (1 << 20) as f64
         );
     }
@@ -6605,6 +6612,8 @@ impl HostList {
                     {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
+                        add(C::FillCopies, 1);
+                        add(C::FillBytes, len as u64);
                         fill_check::runs(src, len);
                     }
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
@@ -6739,7 +6748,7 @@ impl Batch {
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
-        crate::copystat::range(from, to - from, us, 0);
+        crate::copystat::range(from, to - from, copied, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }

@@ -1747,6 +1747,30 @@ pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
+/// Since the last frame-rate line, the times [`Shadow::merge_under_writes`]
+/// gave up and left the flights to be settled, by why: the copy's memory is
+/// not watched, the journal and the guards could not say what was written,
+/// a copy in the card's memory had more changed runs than were left
+/// (`VICTORY_MERGE_RUNS`), a copy in the PC's memory had no snapshot.
+/// Counted only: what is done is as before. The submission stops looking
+/// at the first copy that gives up, so each counts one settle at most.
+static GAVE_UP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const GAVE_UP_UNWATCHED: usize = 0;
+const GAVE_UP_UNKNOWN: usize = 1;
+const GAVE_UP_RUNS: usize = 2;
+const GAVE_UP_SNAPSHOT: usize = 3;
+
+/// [`GAVE_UP`], taken.
+pub(crate) fn merge_gave_up() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| GAVE_UP[i].swap(0, Ordering::Relaxed))
+}
+
+/// [`Shadow::merge_under_writes`] gives up for `why` ([`GAVE_UP`]).
+fn gave_up(why: usize) -> bool {
+    GAVE_UP[why].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// `runs` (in order) with those a gap of `gap` bytes or fewer apart made
 /// one run, the gap's bytes included.
 fn joined_over(runs: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
@@ -2833,7 +2857,7 @@ impl Shadow {
             return false;
         }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
-            return true;
+            return gave_up(GAVE_UP_UNWATCHED);
         }
         let base = start / PAGE;
         let mut title = vec![0u8; PAGE];
@@ -2845,7 +2869,7 @@ impl Shadow {
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
             let Some((now, written)) = crate::watch::writes(a, e, true) else {
-                return true;
+                return gave_up(GAVE_UP_UNKNOWN);
             };
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -2880,7 +2904,7 @@ impl Shadow {
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                     let runs = joined_over(changed_runs(title, held), merge_gap());
                     if runs.len() > *runs_left {
-                        return true;
+                        return gave_up(GAVE_UP_RUNS);
                     }
                     *runs_left -= runs.len();
                     for (r, m) in runs {
@@ -2891,7 +2915,7 @@ impl Shadow {
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
-                        return true;
+                        return gave_up(GAVE_UP_SNAPSHOT);
                     };
                     // SAFETY: the snapshot's allocation holds the copy's
                     // bytes at the copy's offsets (`writing`), and these
@@ -3091,7 +3115,20 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // `VICTORY_REFRESH_SAME=1`: what the copy held, to count after the
+        // copy (made as without it) how much of it was there already.
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: inside the mapping; only the refreshing thread writes
+        // these offsets (no shader writes them: `update` refreshes around
+        // the ranges shaders write).
+        let held = crate::copystat::refresh_same().then(|| unsafe { std::slice::from_raw_parts(at.cast_const(), to - from) }.to_vec());
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        #[cfg(feature = "diagnostics")]
+        if let Some(held) = held {
+            // SAFETY: as above.
+            let now = unsafe { std::slice::from_raw_parts(at.cast_const(), to - from) };
+            crate::copystat::same(from, &held, now, self.card.is_some());
+        }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);

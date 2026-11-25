@@ -133,8 +133,31 @@ pub(crate) enum C {
     /// `watch::writes` askings not made because the range's first block is
     /// already known to be guarded view memory (no kernel call).
     WatchKnownView,
+    /// Of `Copies`: the fills of upload memory (`Step::Fill`), and their
+    /// bytes; the rest are copies into title memory (`Step::Copy`).
+    FillCopies,
+    FillBytes,
+    /// Bytes the refreshes actually copied into host copies (whole 64 KiB
+    /// pages the title wrote, or whole ranges of memory not watched), of
+    /// the `RefreshBytes` asked for.
+    RefreshCopied,
+    /// `VICTORY_REFRESH_SAME=1`: of the bytes refreshes copied, compared
+    /// with what the copy held before, those equal; the same in 4 KiB
+    /// pieces of title memory (whole pieces equal), and those pieces again
+    /// for copies in the card's memory only (what `VICTORY_REFRESH_COMPARE`
+    /// would not send up).
+    SameCompared,
+    SameBytes,
+    SameChunks,
+    SameChunksEqual,
+    SameCardChunks,
+    SameCardChunksEqual,
+    /// What the kernel's write-watch answers said: 4 KiB pages written,
+    /// and the 64 KiB pages (the unit copied) they fold into.
+    KernelSmall,
+    KernelPages,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 96;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -151,8 +174,9 @@ pub(crate) fn mode() -> u8 {
     })
 }
 
-/// Per source range (start, length): copies, bytes, microseconds, memory type.
-type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
+/// Per source range (start, length): copies, bytes, microseconds, memory
+/// type, bytes actually copied.
+type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32, u64)>;
 static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
 
 /// Per range copied whole because its memory is not watched (start,
@@ -261,16 +285,68 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
     e.1 += written as u64;
 }
 
-/// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
-pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+/// A copy of `len` bytes from `src` (memory type `kind`) took `us`, and
+/// `copied` of the bytes were actually copied (a refresh copies only what
+/// the title wrote).
+pub(crate) fn range(src: usize, len: usize, copied: usize, us: u64, kind: u32) {
+    add(C::RefreshCopied, copied as u64);
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
         .entry((src, len))
-        .or_insert((0, 0, 0, kind));
+        .or_insert((0, 0, 0, kind, 0));
     e.0 += 1;
     e.1 += len as u64;
     e.2 += us;
+    e.4 += copied as u64;
+}
+
+/// Whether refreshes compare what they copy with what the copy held
+/// (`VICTORY_REFRESH_SAME=1`; off by default, diagnostics builds): counts
+/// only, for [`C::SameBytes`]; the copy is made as without it.
+pub(crate) fn refresh_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_SAME").is_some_and(|v| v == "1"))
+}
+
+/// [`refresh_same`]: title memory at `address` was copied over `held`
+/// (what the copy held before) and the copy now holds `now`.
+pub(crate) fn same(address: usize, held: &[u8], now: &[u8], card: bool) {
+    const CHUNK: usize = 4096;
+    let n = held.len().min(now.len());
+    let equal = held[..n].iter().zip(&now[..n]).filter(|(a, b)| a == b).count();
+    add(C::SameCompared, n as u64);
+    add(C::SameBytes, equal as u64);
+    // Pieces cut at multiples of 4 KiB of title memory.
+    let (mut at, mut chunks, mut chunks_equal) = (0, 0u64, 0u64);
+    while at < n {
+        let end = (((address + at) / CHUNK + 1) * CHUNK - address).min(n);
+        chunks += 1;
+        chunks_equal += (held[at..end] == now[at..end]) as u64;
+        at = end;
+    }
+    add(C::SameChunks, chunks);
+    add(C::SameChunksEqual, chunks_equal);
+    if card {
+        add(C::SameCardChunks, chunks);
+        add(C::SameCardChunksEqual, chunks_equal);
+    }
+}
+
+/// What a kernel write-watch answer said (`found`: the 4 KiB pages
+/// written, in order): counted per 4 KiB and per 64 KiB page.
+pub(crate) fn kernel_answer(found: &[usize]) {
+    let page = crate::watch::PAGE;
+    let mut pages = 0u64;
+    let mut last = usize::MAX;
+    for &at in found {
+        if at / page != last {
+            last = at / page;
+            pages += 1;
+        }
+    }
+    add(C::KernelSmall, found.len() as u64);
+    add(C::KernelPages, pages);
 }
 
 /// Our own allocations alive now, by size of block (under 4 KiB, to 64 KiB,
@@ -1087,7 +1163,8 @@ pub(crate) fn log(frames: f64) {
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(
-        "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
+        "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB (of them fills {:.0} {:.1} MB); \
+         {:.0} refreshes {:.1} MB ({:.1} MB copied), \
          {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
          unchanged; {:.1} fallbacks; {:.0} guard faults; textures {:.1} MB watched and \
@@ -1095,8 +1172,11 @@ pub(crate) fn log(frames: f64) {
         c[C::Submissions as usize],
         c[C::Copies as usize],
         mb(c[C::CopyBytes as usize]),
+        c[C::FillCopies as usize],
+        mb(c[C::FillBytes as usize]),
         c[C::Refreshes as usize],
         mb(c[C::RefreshBytes as usize]),
+        mb(c[C::RefreshCopied as usize]),
         c[C::Skipped as usize],
         mb(c[C::SkippedBytes as usize]),
         c[C::Runs as usize],
@@ -1115,6 +1195,21 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::TexWatched as usize]),
         mb(c[C::TexHashed as usize]),
         mb(c[C::TexChanged as usize]),
+    );
+    // The write-watch answers' grain, and (`VICTORY_REFRESH_SAME=1`) how
+    // much of what the refreshes copied the copies held already.
+    tracing::info!(
+        "refresh grain per frame: the kernel's write watch found {:.0} 4 KiB pages written in {:.0} 64 KiB pages; \
+         VICTORY_REFRESH_SAME: {:.1} MB copied were compared, {:.1} MB of them already held; {:.0} of {:.0} \
+         4 KiB pieces held already, {:.0} of {:.0} in copies in the card's memory",
+        c[C::KernelSmall as usize],
+        c[C::KernelPages as usize],
+        mb(c[C::SameCompared as usize]),
+        mb(c[C::SameBytes as usize]),
+        c[C::SameChunksEqual as usize],
+        c[C::SameChunks as usize],
+        c[C::SameCardChunksEqual as usize],
+        c[C::SameCardChunks as usize],
     );
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
@@ -1328,8 +1423,8 @@ pub(crate) fn log(frames: f64) {
     log_memory();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
-    ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
-    for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
+    ranges.sort_by_key(|&(_, (_, bytes, _, _, _))| std::cmp::Reverse(bytes));
+    for ((src, len), (n, bytes, us, _, copied)) in ranges.into_iter().take(10) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1337,10 +1432,12 @@ pub(crate) fn log(frames: f64) {
         unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
         let kind = info.Type;
         tracing::info!(
-            "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
+            "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame, \
+             {:.2} MB/frame actually copied",
             n as f64 / frames,
             bytes as f64 / 1e6 / frames,
-            us as f64 / 1e3 / frames
+            us as f64 / 1e3 / frames,
+            copied as f64 / 1e6 / frames
         );
     }
 }
