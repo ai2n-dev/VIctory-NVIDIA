@@ -1850,6 +1850,59 @@ impl HostHeap {
         true
     }
 
+    /// [`HostHeap::mirror_copied`] for the slots of one heap page
+    /// (`VICTORY_HEAP_SYNC_BATCH=1`): `slots` are (index, handle, the
+    /// record's place in `bytes`), in order. The fingerprints' lock is taken
+    /// once for the page, not once a slot (some 250,000 a frame), and the
+    /// slots whose record changed are mirrored after it, in order: `mirror`
+    /// touches no fingerprint and no table stamp, so each slot is judged as
+    /// one by one. Returns how many were mirrored.
+    pub(crate) fn mirror_copied_page(&self, slots: &[(u32, u64, std::ops::Range<usize>)], bytes: &[u8]) -> u64 {
+        // The slots left to their draws first (as `mirror_copied` leaves
+        // them), outside the lock.
+        let looked: Vec<&(u32, u64, std::ops::Range<usize>)> = slots
+            .iter()
+            .filter(|(index, _, _)| {
+                if *index >= self.count {
+                    return false;
+                }
+                if !sync_tables() && self.tabled_lately(*index, crate::frame::current()) {
+                    COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                }
+                true
+            })
+            .collect();
+        if looked.is_empty() {
+            return 0;
+        }
+        let mut due: Vec<(u32, u64)> = Vec::with_capacity(looked.len());
+        {
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            if copied.is_empty() {
+                copied.resize(self.count as usize, 0);
+            }
+            for (index, handle, at) in looked {
+                let Some(record) = bytes.get(at.clone()) else {
+                    continue;
+                };
+                let print = record_print(record) | 1;
+                let Some(last) = copied.get_mut(*index as usize) else {
+                    continue;
+                };
+                if *last == print || (*last == 0 && record.iter().all(|&b| b == 0)) {
+                    continue;
+                }
+                *last = print;
+                due.push((*index, *handle));
+            }
+        }
+        for &(index, handle) in &due {
+            self.mirror(index, handle, false);
+        }
+        due.len() as u64
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
