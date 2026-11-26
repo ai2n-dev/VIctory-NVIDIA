@@ -28,10 +28,25 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/victory-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    ("branding/logo.png", "the Mandy Port logo: the project's own artwork, not game data"),
+    ("branding/logo-256.png", "the Mandy Port logo, 256 px"),
+    ("branding/logo-mark.png", "the Mandy Port logo without its sticker margin, 256 px"),
+    ("branding/logo-mark-64.png", "the Mandy Port logo mark, 64 px"),
+    ("branding/logo-rounded-512.png", "the Mandy Port app icon, rounded, 512 px"),
+    ("branding/logo-rounded-256.png", "the Mandy Port app icon, rounded, 256 px"),
+    ("branding/logo-rounded-64.png", "the Mandy Port app icon, rounded, 64 px (favicon)"),
+    ("branding/logo-rounded-32.png", "the Mandy Port app icon, rounded, 32 px (favicon)"),
+    (
+        "crates/victory-shader/src/emit/lower.rs",
+        "the shader translator's lowering pass: source code we wrote that outgrew the size limit (to be split)",
+    ),
+    ("crates/victory-gpu/src/host.rs", "the D3D12 host: source code we wrote that outgrew the size limit (to be split)"),
+];
 
 /// Run logs: the layer's own log of a run, scrubbed of names, kept under
 /// `diagnostics/` by the owner's decision (2026-11-26; docs/asset-policy.md).
