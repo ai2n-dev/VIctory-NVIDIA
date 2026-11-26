@@ -1164,11 +1164,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
 }
 
-/// A present plane (`D3D12XBOX_PRESENT_PLANE_PARAMETERS`, 48 bytes): frame
+/// The first present plane (`D3D12XBOX_PRESENT_PLANE_PARAMETERS`): frame
 /// token, the plane's resources, a source rectangle for each (or none:
-/// all of it), where each goes on the screen (normalized, or none: all of
-/// it), the colour space and flags. The planes of one present lie one
-/// after another.
+/// all of it), where each goes on the screen, the colour space and flags.
+/// These offsets are the title's (run exp-pl: plane 0 read as token 1,
+/// one 1920x1080 resource, source [0, 0, 1920, 1080], colour space 0,
+/// flags 0). How far the next plane lies is not 48 bytes, the size of
+/// these fields: read so, the second plane held no resources and a code
+/// address where its colour space and flags would be. The distance is
+/// found from the title's own planes ([`plane_stride`]).
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
@@ -1194,22 +1198,81 @@ pub(crate) struct Shown {
 const MOST_PLANES: usize = 4;
 const MOST_RESOURCES: usize = 4;
 
+/// The distances between two plane descriptions tried, nearest first: at
+/// least the 48 bytes of the fields read, in steps of 8.
+const PLANE_STRIDES: [usize; 11] = [48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128];
+
 /// Whether `p` can be a pointer of the title's: not null, 8-byte aligned,
-/// in user space. A plane past the first one that does not pass is not
-/// read further (nothing but the present tells its layout).
+/// in user space.
 fn plausible<T>(p: *const T) -> bool {
     let at = p as usize;
     at != 0 && at.is_multiple_of(8) && at < 0x0000_8000_0000_0000
 }
 
+/// Reads title memory without faulting: `(address, into)`, false if a page
+/// of it is not there (`crate::host::read_into`; a test's own).
+type Reader<'a> = &'a dyn Fn(usize, &mut [u8]) -> bool;
+
+fn word(read: Reader, at: usize) -> Option<u64> {
+    let mut bytes = [0; 8];
+    read(at, &mut bytes).then(|| u64::from_le_bytes(bytes))
+}
+
+/// The resource count, resources and source rectangles of the plane
+/// described at `at`.
+fn plane_header(read: Reader, at: usize) -> Option<(u32, usize, usize)> {
+    let mut bytes = [0; 32];
+    if !read(at, &mut bytes) {
+        return None;
+    }
+    let word = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap_or([0; 8]));
+    Some((word(8) as u32, word(16) as usize, word(24) as usize))
+}
+
+/// Whether `resource` is one of ours: its first word is the function table
+/// `table` every resource starts with.
+fn ours(read: Reader, resource: usize, table: usize) -> bool {
+    plausible(resource as *const u8) && word(read, resource) == Some(table as u64)
+}
+
+/// Resource `at` of a plane's list `resources` (with its source
+/// rectangle, from `rects` if given) if it is one of ours.
+fn plane_resource(read: Reader, (resources, rects): (usize, usize), at: usize, table: usize) -> Option<(usize, Option<[i32; 4]>)> {
+    let resource = word(read, resources + 8 * at)? as usize;
+    if !ours(read, resource, table) {
+        return None;
+    }
+    let rect = plausible(rects as *const u8)
+        .then(|| {
+            let mut bytes = [0; 16];
+            read(rects + 16 * at, &mut bytes).then(|| std::array::from_fn(|i| i32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]))))
+        })
+        .flatten();
+    Some((resource, rect))
+}
+
+/// How far apart the title's plane descriptions lie: the nearest of
+/// [`PLANE_STRIDES`] at which the second plane lists 1 to 4 resources of
+/// ours (`None`: none does).
+fn plane_stride(read: Reader, params: usize, table: usize) -> Option<usize> {
+    PLANE_STRIDES.into_iter().find(|&stride| {
+        plane_header(read, params + stride).is_some_and(|(count, resources, rects)| {
+            (1..=MOST_RESOURCES as u32).contains(&count)
+                && plausible(resources as *const u8)
+                && plane_resource(read, (resources, rects), 0, table).is_some()
+        })
+    })
+}
+
 /// Whether a present shows every plane it is given, each over the one
 /// before (`VICTORY_PRESENT_PLANES=1`), rather than the first plane's first
-/// resource alone. The title draws its logos, start-up videos, loading
-/// screen and HUD into a 3840x2160 plane of their own (two textures, one a
-/// frame) over the 1920x1080 plane of the 3D picture: shown alone, that
-/// one is black until the world draws into it (run exp-boot2: 1,424 black
-/// frames, 66 s). The other planes are blended over it with premultiplied
-/// alpha, scaled to the whole screen (their placement is not read).
+/// resource alone. With the Series S profile the title draws its logos,
+/// start-up videos, loading screen and HUD into a 3840x2160 plane of their
+/// own (two textures, one a frame) over the 1920x1080 plane of the 3D
+/// picture: shown alone, that one is black until the world draws into it
+/// (run exp-boot2: 1,424 black frames, 66 s). The other planes are blended
+/// over it with premultiplied alpha, scaled to the whole screen (their
+/// placement is not read).
 pub(crate) fn present_planes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_PLANES").is_some_and(|v| v == "1"))
@@ -1217,106 +1280,130 @@ pub(crate) fn present_planes() -> bool {
 
 /// The resources present `planes` of `plane_parameters` shows ([`Shown`]);
 /// with `all` false, the first plane's first one alone.
+#[cfg(windows)]
 fn shown(planes: u32, plane_parameters: *const Plane, all: bool) -> Shown {
+    let read = |at: usize, into: &mut [u8]| crate::host::read_into(at as *const u8, into);
+    shown_with(planes, plane_parameters, all, &read, crate::resource::functions_table())
+}
+
+#[cfg(not(windows))]
+fn shown(planes: u32, plane_parameters: *const Plane, _all: bool) -> Shown {
+    shown_with(planes, plane_parameters, false, &|_, _| false, 0)
+}
+
+/// [`shown`] with title memory read by `read`, and `table` the function
+/// table our resources start with. The first plane's first resource is
+/// read as before; everything else only through `read`, and only
+/// resources of ours are taken.
+fn shown_with(planes: u32, plane_parameters: *const Plane, all: bool, read: Reader, table: usize) -> Shown {
     let mut shown = Shown {
         base: std::ptr::null(),
         over: Vec::new(),
     };
-    if plane_parameters.is_null() {
+    if plane_parameters.is_null() || planes == 0 {
         return shown;
     }
-    for index in 0..(planes as usize).min(if all { MOST_PLANES } else { 1 }) {
-        // SAFETY: the title passes `planes` plane descriptions.
-        let plane = unsafe { &*plane_parameters.add(index) };
-        if plane.resources.is_null()
-            || index > 0
-                && (!plausible(plane.resources)
-                    || plane.count as usize > MOST_RESOURCES
-                    || !plane.source_rects.is_null() && !plausible(plane.source_rects))
-        {
+    // SAFETY: the title passes `planes` plane descriptions, the first of
+    // them as `Plane` reads it.
+    let first = unsafe { &*plane_parameters };
+    if first.count > 0 && !first.resources.is_null() {
+        // SAFETY: the plane lists `count` resources.
+        shown.base = unsafe { *first.resources };
+    }
+    if !all {
+        return shown;
+    }
+    let params = plane_parameters as usize;
+    let lists = (first.resources as usize, first.source_rects as usize);
+    for at in 1..(first.count as usize).min(MOST_RESOURCES) {
+        shown.over.extend(plane_resource(read, lists, at, table));
+    }
+    if planes < 2 {
+        return shown;
+    }
+    let Some(stride) = plane_stride(read, params, table) else {
+        return shown;
+    };
+    for index in 1..(planes as usize).min(MOST_PLANES) {
+        let Some((count, resources, rects)) = plane_header(read, params + index * stride) else {
+            continue;
+        };
+        if count as usize > MOST_RESOURCES || !plausible(resources as *const u8) {
             continue;
         }
-        for at in 0..(plane.count as usize).min(if all { MOST_RESOURCES } else { 1 }) {
-            // SAFETY: the plane lists `count` resources, and as many source
-            // rectangles if it has any.
-            let (resource, rect) = unsafe {
-                (
-                    *plane.resources.add(at),
-                    (!plane.source_rects.is_null()).then(|| *plane.source_rects.add(at)),
-                )
-            };
-            if resource.is_null() || (index, at) != (0, 0) && !plausible(resource) {
-                continue;
-            }
-            if index == 0 && at == 0 {
-                shown.base = resource;
-            } else {
-                shown.over.push((resource as usize, rect));
-            }
+        for at in 0..count as usize {
+            shown.over.extend(plane_resource(read, (resources, rects), at, table));
         }
     }
     shown
 }
 
 /// Diagnostics: a line for each new shape of the title's presents (how
-/// many planes, and the resources of each), up to 16: what the planes
-/// hold, to tell what [`present_planes`] would draw.
+/// many planes, the first plane, where the next ones lie and the resources
+/// found in them, and the description's first 192 bytes as words), up to
+/// 16: what [`present_planes`] would draw.
 #[cfg(windows)]
 fn note_planes(planes: u32, plane_parameters: *const Plane) {
-    static SEEN: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new(Vec::new());
+    static SEEN: std::sync::Mutex<Vec<(u32, u32, Option<usize>)>> = std::sync::Mutex::new(Vec::new());
     if plane_parameters.is_null() || planes == 0 {
         return;
     }
-    let n = (planes as usize).min(MOST_PLANES);
+    let read = |at: usize, into: &mut [u8]| crate::host::read_into(at as *const u8, into);
+    let table = crate::resource::functions_table();
+    let params = plane_parameters as usize;
     // SAFETY: the title passes `planes` plane descriptions.
-    let each: Vec<&Plane> = (0..n).map(|i| unsafe { &*plane_parameters.add(i) }).collect();
-    let shape: Vec<u32> = std::iter::once(planes).chain(each.iter().map(|p| p.count)).collect();
+    let first = unsafe { &*plane_parameters };
+    let stride = (planes > 1).then(|| plane_stride(&read, params, table)).flatten();
     {
         let mut seen = lock(&SEEN);
+        let shape = (planes, first.count, stride);
         if seen.contains(&shape) || seen.len() >= 16 {
             return;
         }
         seen.push(shape);
     }
-    let mut text = String::new();
-    for (index, plane) in each.iter().enumerate() {
-        use std::fmt::Write;
-        let _ = write!(
-            text,
-            "[plane {index}: token {:#x}, {} resources, colour space {}, flags {:#x}, placement {}",
-            plane.token,
-            plane.count,
-            plane.color_space,
-            plane.flags,
-            if plane.placement.is_null() { "none" } else { "given" },
-        );
-        let readable = index == 0
-            || plausible(plane.resources)
-                && plane.count as usize <= MOST_RESOURCES
-                && (plane.source_rects.is_null() || plausible(plane.source_rects));
-        if !plane.resources.is_null() && readable {
-            for at in 0..(plane.count as usize).min(MOST_RESOURCES) {
-                // SAFETY: as in `shown`.
-                let (resource, rect) = unsafe {
-                    (
-                        *plane.resources.add(at),
-                        (!plane.source_rects.is_null()).then(|| *plane.source_rects.add(at)),
-                    )
-                };
-                let ours = (index, at) == (0, 0) || plausible(resource);
-                let size = ours.then(|| crate::resource::host_resource(resource)).flatten().map(|t| {
-                    // SAFETY: a live resource.
-                    let d = unsafe { t.GetDesc() };
-                    format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
-                });
-                let _ = write!(text, "; {resource:?} {} source {rect:?}", size.as_deref().unwrap_or("not ours"));
-            }
-        }
-        text.push(']');
+    let describe = |resource: usize| {
+        crate::resource::host_resource(resource as This).map_or_else(
+            || "no host copy".to_owned(),
+            |t| {
+                // SAFETY: a live resource.
+                let d = unsafe { t.GetDesc() };
+                format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
+            },
+        )
+    };
+    use std::fmt::Write;
+    let mut text = format!(
+        "[plane 0: token {:#x}, {} resources, colour space {}, flags {:#x}, placement {}",
+        first.token,
+        first.count,
+        first.color_space,
+        first.flags,
+        if first.placement.is_null() { "none" } else { "given" },
+    );
+    if first.count > 0 && !first.resources.is_null() {
+        // SAFETY: the plane lists `count` resources.
+        let base = unsafe { *first.resources } as usize;
+        // SAFETY: as many source rectangles if it has any.
+        let rect = (!first.source_rects.is_null()).then(|| unsafe { *first.source_rects });
+        let _ = write!(text, "; {base:#x} {} source {rect:?}", describe(base));
     }
+    text.push(']');
+    let found = shown_with(planes, plane_parameters, true, &read, table);
+    for (resource, rect) in &found.over {
+        let _ = write!(text, " [over: {resource:#x} {} source {rect:?}]", describe(*resource));
+    }
+    let mut bytes = [0u8; 192];
+    let words: Vec<String> = if read(params, &mut bytes) {
+        bytes.chunks_exact(8).map(|w| format!("{:#x}", u64::from_le_bytes(w.try_into().unwrap_or([0; 8])))).collect()
+    } else {
+        Vec::new()
+    };
     tracing::info!(
         planes,
+        stride = ?stride,
         shown = if present_planes() { "every plane, each over the one before" } else { "the first plane's first resource alone (VICTORY_PRESENT_PLANES=1: every plane)" },
+        words = %words.join(" "),
         "a present of a new shape: {text}"
     );
 }
@@ -2095,62 +2182,111 @@ pub(crate) mod tests {
     }
 }
 
-/// How a present's planes are read ([`shown`]).
+/// How a present's planes are read ([`shown_with`]).
 #[cfg(test)]
 mod plane_tests {
     use super::*;
 
-    fn plane(token: u64, resources: &[This], rects: Option<&[[i32; 4]]>) -> Plane {
-        Plane {
-            token,
-            count: resources.len() as u32,
-            resources: resources.as_ptr(),
-            source_rects: rects.map_or(std::ptr::null(), |r| r.as_ptr()),
-            placement: std::ptr::null(),
-            color_space: 0,
-            flags: 0,
+    /// The function table the test's resources start with.
+    const TABLE: usize = 0x7ff6_2ca9_86f8;
+
+    /// Title memory of a test: buffers it reads, and nothing outside them.
+    struct Memory(Vec<(usize, usize)>);
+
+    impl Memory {
+        fn read(&self, at: usize, into: &mut [u8]) -> bool {
+            let inside = self.0.iter().any(|&(from, len)| at >= from && at + into.len() <= from + len);
+            if inside {
+                // SAFETY: inside a buffer the test keeps alive.
+                unsafe { std::ptr::copy_nonoverlapping(at as *const u8, into.as_mut_ptr(), into.len()) };
+            }
+            inside
         }
     }
 
+    /// Plane descriptions `stride` bytes apart, as the title writes them:
+    /// token, count, resources, source rectangles, then other fields.
+    fn planes(stride: usize, each: &[(u64, &[usize], Option<&[[i32; 4]]>)]) -> Vec<u64> {
+        let mut words = vec![0u64; stride / 8 * each.len() + 24];
+        for (i, (token, resources, rects)) in each.iter().enumerate() {
+            let at = i * stride / 8;
+            words[at] = *token;
+            words[at + 1] = resources.len() as u64;
+            words[at + 2] = resources.as_ptr() as u64;
+            words[at + 3] = rects.map_or(0, |r| r.as_ptr() as u64);
+            // Where the console's placement would be: an address in code,
+            // as the title's second plane showed.
+            words[at + 5] = 0x7ffb_d295_2df8;
+        }
+        words
+    }
+
+    fn span<T>(v: &[T]) -> (usize, usize) {
+        (v.as_ptr() as usize, std::mem::size_of_val(v))
+    }
+
     #[test]
-    fn a_plane_description_is_the_consoles_48_bytes() {
-        assert_eq!(std::mem::size_of::<Plane>(), 48);
+    fn the_second_plane_is_found_wherever_the_title_puts_it() {
+        // Three resources of ours: the 3D plane and the two UI targets.
+        let world = [TABLE, 1];
+        let ui_a = [TABLE, 2];
+        let ui_b = [TABLE, 3];
+        let first = [world.as_ptr() as usize];
+        let second = [ui_a.as_ptr() as usize];
+        let third = [ui_b.as_ptr() as usize];
+        let rect_0 = [[0, 0, 1920, 1080]];
+        let rect_1 = [[0, 0, 3840, 2160]];
+        for stride in [56, 64, 80] {
+            let words = planes(stride, &[(1, &first, Some(&rect_0)), (0, &second, Some(&rect_1))]);
+            let memory = Memory(vec![span(&words), span(&world), span(&ui_a), span(&ui_b), span(&first), span(&second), span(&rect_1)]);
+            let read = |at: usize, into: &mut [u8]| memory.read(at, into);
+            let params = words.as_ptr().cast::<Plane>();
+            assert_eq!(plane_stride(&read, params as usize, TABLE), Some(stride), "stride {stride}");
+            let all = shown_with(2, params, true, &read, TABLE);
+            assert_eq!(all.base, world.as_ptr().cast(), "stride {stride}");
+            assert_eq!(all.over, vec![(ui_a.as_ptr() as usize, Some([0, 0, 3840, 2160]))], "stride {stride}");
+            // Without the switch: the first plane's first resource alone.
+            let one = shown_with(2, params, false, &read, TABLE);
+            assert_eq!(one.base, world.as_ptr().cast());
+            assert!(one.over.is_empty());
+        }
+        // The other UI target, the next frame: no source rectangles.
+        let words = planes(56, &[(1, &first, None), (0, &third, None)]);
+        let memory = Memory(vec![span(&words), span(&world), span(&ui_b), span(&first), span(&third)]);
+        let read = |at: usize, into: &mut [u8]| memory.read(at, into);
+        let all = shown_with(2, words.as_ptr().cast(), true, &read, TABLE);
+        assert_eq!(all.over, vec![(ui_b.as_ptr() as usize, None)]);
+    }
+
+    #[test]
+    fn what_is_not_a_resource_of_ours_is_not_drawn() {
+        let world = [TABLE, 1];
+        let stranger = [0x1234_5678usize, 0];
+        let first = [world.as_ptr() as usize];
+        let second = [stranger.as_ptr() as usize];
+        let words = planes(56, &[(1, &first, None), (0, &second, None)]);
+        let memory = Memory(vec![span(&words), span(&world), span(&stranger), span(&first), span(&second)]);
+        let read = |at: usize, into: &mut [u8]| memory.read(at, into);
+        let all = shown_with(2, words.as_ptr().cast(), true, &read, TABLE);
+        assert_eq!(all.base, world.as_ptr().cast());
+        assert!(all.over.is_empty(), "{:?}", all.over);
+        assert_eq!(plane_stride(&read, words.as_ptr() as usize, TABLE), None);
+        // A second plane whose memory cannot be read: none either.
+        let unreadable = Memory(vec![span(&first[..])]);
+        let read = |at: usize, into: &mut [u8]| unreadable.read(at, into);
+        assert!(shown_with(2, words.as_ptr().cast(), true, &read, TABLE).over.is_empty());
+        // No planes, or none given: nothing.
+        assert!(shown_with(0, words.as_ptr().cast(), true, &read, TABLE).base.is_null());
+        assert!(shown_with(2, std::ptr::null(), true, &read, TABLE).base.is_null());
+    }
+
+    #[test]
+    fn the_first_planes_fields_lie_where_the_title_puts_them() {
+        assert_eq!(std::mem::offset_of!(Plane, count), 8);
         assert_eq!(std::mem::offset_of!(Plane, resources), 16);
         assert_eq!(std::mem::offset_of!(Plane, source_rects), 24);
         assert_eq!(std::mem::offset_of!(Plane, placement), 32);
+        assert_eq!(std::mem::offset_of!(Plane, color_space), 40);
         assert_eq!(std::mem::offset_of!(Plane, flags), 44);
-    }
-
-    #[test]
-    fn the_first_planes_first_resource_is_the_base_and_the_rest_go_over_it() {
-        let world = 0x1e68_0b21_280usize as This;
-        let (ui_a, ui_b) = (0x1e68_0b21_1b0usize as This, 0x1e68_0b1f_6e0usize as This);
-        let first = [world];
-        let second = [ui_a, ui_b];
-        let rects = [[0, 0, 3840, 2160], [0, 0, 1920, 1080]];
-        let planes = [plane(7, &first, None), plane(7, &second, Some(&rects))];
-        let all = shown(2, planes.as_ptr(), true);
-        assert_eq!(all.base, world);
-        assert_eq!(all.over, vec![(ui_a as usize, Some(rects[0])), (ui_b as usize, Some(rects[1]))]);
-        // Without the switch: the first plane's first resource alone, as
-        // before.
-        let one = shown(2, planes.as_ptr(), false);
-        assert_eq!(one.base, world);
-        assert!(one.over.is_empty());
-    }
-
-    #[test]
-    fn a_plane_that_cannot_be_the_titles_is_not_read() {
-        let world = 0x1000usize as This;
-        let first = [world];
-        let odd = [0x1003usize as This];
-        let many = [0x2000usize as This; 9];
-        let planes = [plane(1, &first, None), plane(1, &odd, None), plane(1, &many, None)];
-        let all = shown(3, planes.as_ptr(), true);
-        assert_eq!(all.base, world);
-        assert!(all.over.is_empty(), "{:?}", all.over);
-        // No planes, or none given: nothing.
-        assert!(shown(0, planes.as_ptr(), true).base.is_null());
-        assert!(shown(2, std::ptr::null(), true).base.is_null());
     }
 }

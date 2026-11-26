@@ -2820,6 +2820,13 @@ static HEAP_FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// The function table every resource of ours starts with: a pointer whose
+/// first word is this is one of our resources (`crate::queue`'s present
+/// planes are told so, read through the kernel).
+pub(crate) fn functions_table() -> usize {
+    RESOURCE_FUNCTIONS.0.as_ptr() as usize
+}
+
 /// IUnknown 3, object 4, device child 1, resource 10 (7 as on PC, then 3
 /// console ones).
 static RESOURCE_FUNCTIONS: Table<32> = {
