@@ -26,6 +26,8 @@ use crate::watch::PAGE;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
+    /// The bytes of `buffer`.
+    width: u64,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -2720,11 +2722,20 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize);
     }
 
+    /// The bytes of the host buffer (asked once: the runtime takes 100 ns
+    /// to say, and every buffer view a draw binds is checked against it).
+    pub(crate) fn width(&self) -> u64 {
+        self.width
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+        // SAFETY: a live buffer.
+        let width = unsafe { buffer.GetDesc() }.Width;
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
+            width,
             buffer,
             data,
             gpu,
@@ -2773,6 +2784,15 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            return;
+        }
+        // EXPERIMENT, not a mode to play with: `VICTORY_NO_COPY_BACK=1` declares nothing as
+        // shader-written, so nothing is compared, fetched or landed and no flight holds a
+        // range. It measures the upper bound of what the whole copy-back costs a frame. The
+        // picture is wrong with it: the title never sees what shaders wrote, and a refresh
+        // copies title bytes over shader results on the card.
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("VICTORY_NO_COPY_BACK").is_some_and(|v| v == "1")) {
             return;
         }
         let len = len.min(self.left(address));
@@ -4107,10 +4127,83 @@ struct Entry {
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
-static BUFFERS: Mutex<BTreeMap<(u64, usize), Entry>> = Mutex::new(BTreeMap::new());
+/// A reader-writer lock: [`lookup`] of a buffer whose copy is made only
+/// reads the map, and the recording threads ask it for every buffer view
+/// and root view a draw binds (15 to 18 ms a frame of their waits on the
+/// mutex it was, summed). Everything that changes the map, or makes a
+/// copy, takes it alone ([`buffers`]) as it took the mutex.
+static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    BUFFERS.lock().unwrap_or_else(|e| e.into_inner())
+/// The map alone (as the mutex it was).
+fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    // What threads remember of it ([`FOUND`]) is of before.
+    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    map
+}
+
+/// How often [`BUFFERS`] was taken to be changed.
+static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// Answers a thread remembers.
+const FOUND_MOST: usize = 1024;
+
+/// An ask (address, bytes), the count of changes it was answered at, and the
+/// answer.
+type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+
+thread_local! {
+    /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
+    /// ask: the same buffers are asked about draw after draw, from five
+    /// threads, each time through the map's lock and a dozen of its nodes
+    /// (7 % of the recording threads' time on avatarmanz's profile waits-1).
+    static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not). On by default,
+/// as in avatarmanz a1bdba4, and exact: an answer is handed out only while
+/// the map has not been taken to be changed since it was given (every
+/// change takes it through [`buffers`], which counts first), and only a copy
+/// still alive; one let go meanwhile was let go under the map's lock, which
+/// counted before (see [`found`]).
+fn quick_find() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_FIND").is_none_or(|v| v != "0"))
+}
+
+fn found_at(address: u64, len: u64) -> usize {
+    let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 54) as usize % FOUND_MOST
+}
+
+/// What this thread remembers of an ask, if nothing changed since.
+fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let shadow = FOUND.with(|f| {
+        let f = f.borrow();
+        let (a, n, at, shadow) = f.get(found_at(address, len))?;
+        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+    })?;
+    // Whoever takes the map to let a copy go that nobody holds finds it held
+    // now, or had counted before: then it is not handed out.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+}
+
+/// Remembers an answer given while `changed` was the count.
+fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+    FOUND.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.is_empty() {
+            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+        }
+        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+    });
+}
+
+/// The map for a reader that changes nothing in it.
+fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -4133,7 +4226,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    buffers_read()
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
@@ -4177,7 +4270,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
-    let mut spans: Vec<(u64, u64, bool)> = buffers().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
+    let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
     let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
@@ -4216,7 +4309,39 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let quick = quick_find();
+    if quick && let Some(shadow) = found(address, len) {
+        return Some(shadow);
+    }
     let end = address.checked_add(len.max(1))?;
+    // Shared first: the same search, and what it finds when the buffer's
+    // copy is made, or that no buffer holds the range, is the answer the
+    // map alone would give at this moment. Only a buffer without its copy
+    // yet takes the map alone, and is looked for again there (another
+    // thread may have changed it in between).
+    {
+        let map = buffers_read();
+        let found = map
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= end)
+            .map(|(_, e)| e.shadow.clone());
+        match found {
+            None => {
+                drop(map);
+                return loose(address, end, len <= 1, any);
+            }
+            Some(Some(shadow)) => {
+                if quick {
+                    // (Nobody changes the map while this lock is held.)
+                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), &shadow);
+                }
+                return Some(shadow);
+            }
+            Some(None) => {}
+        }
+    }
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
@@ -4447,9 +4572,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+        // (Read first: the lines are shared by all recording threads.)
+        let now = crate::host::moment();
+        if shadow.used.load(Ordering::Relaxed) != now {
+            shadow.used.store(now, Ordering::Relaxed);
+        }
+        if shadow.asked[0].load(Ordering::Relaxed) > address {
+            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        }
+        if shadow.asked[1].load(Ordering::Relaxed) < end {
+            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+        }
         if unsized_ask {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
@@ -4918,6 +5051,83 @@ mod fine_tests {
         EDGES_HERE.with(|e| e.set(false));
     }
 
+    /// The map of title buffers read shared (`lookup`): a buffer whose
+    /// copy is made is found by its readers, the copy the map holds at the
+    /// time; one released is not found any more, and a buffer registered
+    /// again at the same start (memory remapped) gives its own copy, also
+    /// to readers on other threads that ask meanwhile.
+    #[test]
+    fn warp_buffers_read_shared_see_registers_and_releases() {
+        let Some(buffer) = card_merge_tests_buffer() else {
+            return;
+        };
+        // Far from any memory of the process, so that `loose` is not asked.
+        const START: u64 = 0x7ffd_0000_0000;
+        const LEN: u64 = 1 << 20;
+        let copy = |len: u64| Arc::new(Shadow::new(buffer.clone(), std::ptr::null_mut(), 0, START, len));
+        let set = |resource: usize, shadow: &Arc<Shadow>| {
+            buffers().get_mut(&(START, resource)).unwrap().shadow = Some(shadow.clone());
+        };
+        let found = |at: u64, len: u64| {
+            let map = buffers_read();
+            map.range(..=(at, usize::MAX))
+                .rev()
+                .take(64)
+                .find(|(_, e)| e.end >= at + len.max(1))
+                .and_then(|(_, e)| e.shadow.clone())
+        };
+        register(1, START, LEN);
+        let a = copy(LEN);
+        set(1, &a);
+        let got = find(START + 0x100, 0x40).expect("the registered buffer");
+        assert!(Arc::ptr_eq(&got, &a));
+        // Released, and the same memory registered again by another resource.
+        unregister(1, START);
+        assert!(found(START + 0x100, 0x40).is_none(), "a released buffer is still found");
+        register(2, START, LEN);
+        let b = copy(LEN);
+        set(2, &b);
+        assert!(Arc::ptr_eq(&find(START + 0x100, 0x40).unwrap(), &b), "the copy of the buffer registered again");
+        // Readers on other threads while a buffer over the same memory comes
+        // (with its copy, at once) and goes: they find one of the two, never
+        // the one released, never none.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let seen = [AtomicU64::new(0), AtomicU64::new(0)];
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let got = find(START + 0x200, 0x10).expect("a buffer is always there");
+                        let k = if Arc::ptr_eq(&got, &b) {
+                            0
+                        } else {
+                            assert!(Arc::ptr_eq(&got, &a), "a copy of neither buffer");
+                            1
+                        };
+                        seen[k].fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            for _ in 0..2000 {
+                buffers().insert(
+                    (START, 3),
+                    Entry {
+                        end: START + LEN,
+                        shadow: Some(a.clone()),
+                    },
+                );
+                std::thread::yield_now();
+                unregister(3, START);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(seen[0].load(Ordering::Relaxed) > 0);
+        let got = find(START + 0x200, 0x10).expect("still registered");
+        assert!(Arc::ptr_eq(&got, &b), "the copy of the buffer left registered");
+        unregister(2, START);
+        assert!(found(START, 1).is_none());
+    }
+
     /// `VICTORY_WATCH_4K`: two copies of the same write-watched memory. A
     /// title write into one 4 KiB page of a 64 KiB page brings that 4 KiB
     /// page into each (a byte changed in a copy alone elsewhere in the
@@ -5001,7 +5211,7 @@ mod fine_tests {
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
+    let mut all: Vec<(u64, u64, u64)> = buffers_read()
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();

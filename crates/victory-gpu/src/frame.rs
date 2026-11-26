@@ -53,7 +53,21 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval");
+    // EXPERIMENT (`VICTORY_FRAME_SCALE=<factor>`, e.g. 0.25): the interval the title asked for
+    // is multiplied, so its frame events tick faster. A frame that takes longer than a tick is
+    // not held (see `wait`), so the world is not affected; the start-up screens, which run at
+    // the title's 30 a second with nothing to draw, go as fast as the title's own work lets
+    // them if that work is counted in frames.
+    static SCALE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let scale = *SCALE.get_or_init(|| {
+        std::env::var("VICTORY_FRAME_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| *s > 0.01 && *s <= 4.0)
+            .unwrap_or(1.0)
+    });
+    let interval = interval.mul_f64(scale);
+    tracing::info!(?interval, scale, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()

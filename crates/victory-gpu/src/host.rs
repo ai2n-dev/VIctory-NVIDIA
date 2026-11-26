@@ -77,7 +77,12 @@ static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A retired object, dropped on whatever thread finishes the submission.
-struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
+#[allow(dead_code)]
+enum Retired {
+    Any(Box<dyn std::any::Any>),
+    /// What a descriptor slot showed: 20,000 a frame, without a box each.
+    Resource(ID3D12Resource),
+}
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
 unsafe impl Send for Retired {}
@@ -93,7 +98,20 @@ pub(crate) fn now_ms() -> u64 {
 /// second since the start. Host copies of title memory, staging buffers and
 /// host textures note when they were last used with it.
 pub(crate) fn moment() -> u64 {
-    (crate::frame::current() << 32) | ((now_ms() / 100) & 0xffff_ffff)
+    (crate::frame::current() << 32) | ((coarse_ms() / 100) & 0xffff_ffff)
+}
+
+/// [`now_ms`] to the system's tick (16 ms): a few nanoseconds, where the
+/// performance counter's are 25. For what is noted tens of thousands of
+/// times a frame and read in tenths of a second ([`moment`]). From
+/// avatarmanz a1bdba4.
+pub(crate) fn coarse_ms() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    // The same beginning as `now_ms`.
+    static BEGAN: OnceLock<u64> = OnceLock::new();
+    // SAFETY: a plain query.
+    let now = unsafe { GetTickCount64() };
+    now.saturating_sub(*BEGAN.get_or_init(|| now.saturating_sub(now_ms())))
 }
 
 /// Whether `moment` lies at least `ms` milliseconds and `frames` frames
@@ -204,6 +222,12 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// The numbers of [`HostList::epoch`].
+fn next_epoch() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -217,7 +241,22 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .push((started, Retired::Any(Box::new(object))));
+}
+
+/// [`retire`] for a resource.
+pub(crate) fn retire_resource(object: ID3D12Resource) {
+    let started = STARTED.load(Ordering::Acquire);
+    if started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(object);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((started, Retired::Resource(object)));
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -805,6 +844,10 @@ pub(crate) struct HostList {
     /// [`HostList::indirect_batch_slot`]. Kept across resets; what was
     /// handed out starts again at each.
     indirect_batch: Mutex<Option<BatchBuffer>>,
+    /// Another number each time something changes that what a draw reads
+    /// depends on ([`HostList::changed_something`]); no two lists have the
+    /// same (`VICTORY_READY_ONCE`, `crate::draw`).
+    epoch: std::sync::atomic::AtomicU64,
     /// The buffers of `crate::indirect::window_check`, made at its first use.
     window_check: OnceLock<Option<crate::indirect::WindowCheck>>,
     /// Counts the list in [`ALIVE`] while it lives.
@@ -1604,6 +1647,112 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 }
 "#;
+
+/// [`CARD_COMPARE`] with one group per piece ([`card_hash64`]): a piece's
+/// 64 threads walk it side by side, each every 64th 16 bytes, and one of
+/// them hashes their 64 hashes: 64 steps after one another, where one
+/// thread walked the piece in 4,096. On avatarmanz's 7900 XTX these passes
+/// took 24.8 ms of a frame's 82 on the card (405 of them), most of it
+/// waiting for those steps; with this the card's time went 79 to 66 ms.
+///
+/// The hash is another function of the piece's bytes, so the hashes stored
+/// after an upload and the ones compared after the lists must all come from
+/// this one (every pass goes through [`card_pass`], every pipeline through
+/// [`card_compare_source`]). Each step is a bijection of the running hash
+/// for a fixed input, and injective in the input for a fixed hash, so one
+/// changed 16 bytes always changes its thread's hash and the piece's, as
+/// before; only several changes at once can collide, as before.
+pub(crate) const CARD_COMPARE_64: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Span : register(b0) {
+    uint first;    // the first piece
+    uint skew;     // where the copy starts in its piece 0
+    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
+    uint pieces;
+    uint out_at;   // the first piece's dword in `differs`, in bytes
+    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+groupshared uint4 parts[64];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint piece = first + id.x;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    [loop]
+    for (uint at = lo + thread * 16u; at < hi; at += 1024u) {
+        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    parts[thread] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread != 0u) return;
+    h = parts[0];
+    [loop]
+    for (uint i = 1u; i < 64u; ++i) {
+        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    if (compare != 0u) {
+        differs.Store(out_at + id.x * 4u, any(h != hashes.Load4(piece * 16u)) ? 1u : 0u);
+        if (compare == 2u) hashes.Store4(piece * 16u, h);
+    } else {
+        hashes.Store4(piece * 16u, h);
+    }
+}
+"#;
+
+/// Whether our hash and compare passes over copies in the card's memory
+/// walk a piece with 64 threads ([`CARD_COMPARE_64`]) and the passes after
+/// an upload run behind every copy of it and one barrier call
+/// (`VICTORY_CARD_HASH64=0` goes back to [`CARD_COMPARE`], a pass behind
+/// each copy's own barrier). On by default: from avatarmanz f669746, where
+/// it is always on, and exact (see [`CARD_COMPARE_64`]).
+pub(crate) fn card_hash64() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_HASH64").is_none_or(|v| v != "0"))
+}
+
+/// The compare's source, as [`card_hash64`] says: every pass of a session
+/// hashes with the same one.
+pub(crate) fn card_compare_source() -> &'static str {
+    if card_hash64() { CARD_COMPARE_64 } else { CARD_COMPARE }
+}
+
+/// The groups a pass of [`card_compare_source`] over `pieces` pieces takes.
+pub(crate) fn card_compare_groups(pieces: u32) -> u32 {
+    if card_hash64() { pieces } else { pieces.div_ceil(64) }
+}
+
+/// One pass of [`card_compare_source`] over a span's pieces, into
+/// `differs` from dword `at` on (`mode` as the shader's `compare`), in
+/// parts a dispatch can hold.
+///
+/// # Safety
+/// The list is open with the compare's root signature, pipeline and buffers
+/// set, and the pieces lie in the buffer.
+unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+    // In pieces: a group each with [`card_hash64`], 64 to a group without.
+    let most = if card_hash64() { D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION } else { u32::MAX };
+    let mut done = 0;
+    while done < span.pieces {
+        let n = (span.pieces - done).min(most);
+        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
+        // SAFETY: the caller's.
+        unsafe {
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.Dispatch(card_compare_groups(n), 1, 1);
+        }
+        done += n;
+    }
+}
 
 /// Whether the pieces a flight's compare flags come down to the PC inside
 /// the flight itself (`VICTORY_CARD_FETCH_INFLIGHT=1`; off by default, and
@@ -4048,6 +4197,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 indirect_batch: Mutex::default(),
+                epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 window_check: OnceLock::new(),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -4125,8 +4275,8 @@ impl Host {
         // pointer is ours.
         unsafe {
             D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
+                card_compare_source().as_ptr().cast(),
+                card_compare_source().len(),
                 windows::core::s!("card compare"),
                 None,
                 None,
@@ -4436,6 +4586,30 @@ impl Host {
                     list.Reset(allocator, None)?;
                     // Where the next range lies in the landing buffer.
                     let mut at = 0u64;
+                    // The hash passes over what was just sent up
+                    // (`card_pass`): the pieces of each range, or of its
+                    // runs (`rehash_runs`), all of them the first time.
+                    let rehash = |shadow: &Arc<crate::shadow::Shadow>, ranges: &[(usize, usize)], before: &ID3D12Resource, size: u64| {
+                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            vec![shadow.card_run(0, usize::MAX)]
+                        } else {
+                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+                        };
+                        // The same pieces in fewer passes (`rehash_runs`).
+                        let runs = if rehash_runs() { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                        for run in runs {
+                            card_pass(list, &run, size as u32, 0, 0);
+                        }
+                    };
+                    // With `card_hash64`: every copy first, then one barrier
+                    // call, then every pass (a wait between each copy and
+                    // its pass had the card do them one after the other).
+                    let joined = card_hash64();
+                    let mut sent = Vec::new();
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
@@ -4459,30 +4633,37 @@ impl Host {
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
                         if !ranges.is_empty() {
-                            list.ResourceBarrier(&[transition(
+                            let barrier = transition(
                                 &shadow.buffer,
                                 D3D12_RESOURCE_STATE_COPY_DEST,
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            )]);
+                            );
+                            if joined {
+                                sent.push(barrier);
+                                continue;
+                            }
+                            list.ResourceBarrier(&[barrier]);
+                        }
+                        if joined {
+                            continue;
                         }
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if rehash_runs() { crate::shadow::joined_piece_runs(runs) } else { runs };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
-                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            list.Dispatch(run.pieces.div_ceil(64), 1, 1);
+                        rehash(shadow, ranges, &before, size);
+                    }
+                    if joined {
+                        if !sent.is_empty() {
+                            list.ResourceBarrier(&sent);
+                        }
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for (shadow, ranges) in &dirty {
+                            let Some((_, Some(before), size)) = shadow.card_sides() else {
+                                continue;
+                            };
+                            rehash(shadow, ranges, &before, size);
                         }
                     }
                     list.Close()?;
@@ -4567,11 +4748,9 @@ impl Host {
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
                         };
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if flown { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces.div_ceil(64), 1, 1);
+                        card_pass(list, &r.span, size as u32, r.at, if flown { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
@@ -6188,6 +6367,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
@@ -6236,15 +6416,19 @@ impl HostList {
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let texture = crate::resource::host_resource(resource)?;
         let copy = crate::resource::host_copy(resource)?;
-        let wanted = legal_state(texture, wanted);
+        let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
+                self.changed_something();
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                if before != wanted {
+                    self.changed_something();
+                }
                 (before != wanted).then_some((texture, before))
             }
         }
@@ -6255,7 +6439,8 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let wanted = legal_state(&copy.texture, wanted);
+        let wanted = legal_for(copy.flags(), wanted);
+        self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -6319,6 +6504,7 @@ impl HostList {
                 writing: false,
                 late: false,
             });
+        let was = (u.needs, u.behind, u.writing);
         let copy = match u.behind[side] {
             Some(behind) => behind,
             None => {
@@ -6334,6 +6520,9 @@ impl HostList {
             (true, true) => u.writing = true,
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
+        }
+        if was != (u.needs, u.behind, u.writing) || copy || colour {
+            self.changed_something();
         }
         // shortcut: the depth plane's twin is not drawn into the plane
         // here: the pass sets a pipeline and a target of ours, which a list
@@ -6440,6 +6629,7 @@ impl HostList {
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
+            self.changed_something();
         }
     }
 
@@ -6640,6 +6830,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.refreshed.clear();
+        self.changed_something();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -7021,11 +7212,24 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// Something changed in this list that bringing a draw's textures and
+    /// buffers up to date depends on: a texture's state, a twin, what was
+    /// refreshed.
+    pub(crate) fn changed_something(&self) {
+        self.epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// See [`HostList::changed_something`].
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Run(Box::new(work)));
         self.deferred().refreshed.clear();
+        self.changed_something();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -7728,10 +7932,12 @@ impl Meter {
             let [own, asking, still, all] =
                 [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
             if all >= 1.0 {
+                let behind = crate::texture::BEHIND_GUARD.load(Ordering::Relaxed);
                 tracing::info!(
                     "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
                      is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
-                     hold still (the runtime remapping it); the rest is reading, hashing and detiling"
+                     hold still (the runtime remapping it); the rest is reading, hashing and detiling; {behind} textures found \
+                     written behind their guards so far, hashed at every check since"
                 );
             }
             let [through, left] = [0, 1].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -7774,6 +7980,15 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            #[cfg(feature = "diagnostics")]
+            if crate::descriptor::record_fast() {
+                let [fast, locked] =
+                    [0, 1].map(|i| crate::descriptor::host::MIRRORED_FAST[i].swap(0, Ordering::Relaxed));
+                tracing::info!(
+                    "VICTORY_RECORD_FAST: since the last line, {fast} slots mirrored without the lock (made from the record \
+                     already), {locked} under it"
+                );
+            }
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest] =
@@ -7921,11 +8136,291 @@ impl Meter {
     }
 }
 
+/// A plane a present draws over the first one (`crate::queue::Shown`):
+/// the title resource, its host texture, the host state it is in and stays
+/// in, and the rectangle of it to show (none: all of it).
+pub(crate) struct Over<'a> {
+    pub(crate) resource: usize,
+    pub(crate) texture: &'a ID3D12Resource,
+    pub(crate) state: u32,
+    pub(crate) rect: Option<[i32; 4]>,
+}
+
+/// The pass that draws a plane over the back buffer: one triangle over the
+/// whole screen sampling the plane (its source rectangle, scaled to the
+/// screen with a linear filter), blended with premultiplied alpha.
+const OVER_PASS: &str = r#"
+#define RS "RootConstants(num32BitConstants = 4, b0), DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_LINEAR, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP, visibility = SHADER_VISIBILITY_PIXEL)"
+cbuffer place : register(b0) { float4 rect; };
+Texture2D<float4> plane : register(t0);
+SamplerState linear_clamp : register(s0);
+struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V corner(uint i : SV_VertexID) {
+    float2 t = float2(float(i & 1), float(i >> 1)) * 2.0;
+    V v;
+    v.p = float4(t.x * 2.0 - 1.0, 1.0 - t.y * 2.0, 0.0, 1.0);
+    v.uv = rect.xy + t * rect.zw;
+    return v;
+}
+[RootSignature(RS)]
+float4 over(V v) : SV_Target {
+    return plane.SampleLevel(linear_clamp, v.uv, 0);
+}
+"#;
+
+/// Views of the planes the pass reads, in a heap of ours used as a ring
+/// (a present or two in the air, a few planes each).
+const OVER_VIEWS: u32 = 64;
+
+/// What the pass draws with: its heap, and per back-buffer format the root
+/// signature and pipeline, made when first needed (`None`: refused).
+struct OverPass {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+    made: Mutex<Vec<(i32, Option<PlanePipeline>)>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for OverPass {}
+// SAFETY: as above.
+unsafe impl Sync for OverPass {}
+
+fn over_pass() -> Option<&'static OverPass> {
+    static PASS: OnceLock<Option<OverPass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let host = host()?;
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: plain heap creation and queries.
+        unsafe {
+            let views: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: OVER_VIEWS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .ok()?;
+            Some(OverPass {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: host.device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                next: AtomicU32::new(0),
+                made: Mutex::default(),
+            })
+        }
+    })
+    .as_ref()
+}
+
+impl OverPass {
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, pipeline)) = made.iter().find(|m| m.0 == format.0) {
+            return pipeline.clone();
+        }
+        let pipeline = match Self::make(device, format) {
+            Ok(pipeline) => Some(pipeline),
+            Err(e) => {
+                tracing::warn!(error = %e, format = format.0, "no pipeline to draw a present's planes over the first: the first is shown alone");
+                None
+            }
+        };
+        made.push((format.0, pipeline.clone()));
+        pipeline
+    }
+
+    fn make(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
+        use windows::core::s;
+        let vs = compile(OVER_PASS, s!("corner"), s!("vs_5_1"))?;
+        let ps = compile(OVER_PASS, s!("over"), s!("ps_5_1"))?;
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        };
+        let mut blend = D3D12_BLEND_DESC::default();
+        // Premultiplied alpha: the plane's colour plus what is under it
+        // times one less the plane's alpha; the alpha kept as it was.
+        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            LogicOpEnable: false.into(),
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ZERO,
+            DestBlendAlpha: D3D12_BLEND_ONE,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+        formats[0] = format;
+        // SAFETY: the root signature is inside the pixel shader; the
+        // description points at live data and never releases its pointer.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: code(&vs[..]),
+                PS: code(&ps[..]),
+                BlendState: blend,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: formats,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
+            Ok((root, pipeline))
+        }
+    }
+}
+
+/// The format a plane is read as: its own, or for a typeless one the
+/// plain format of its family; `None`: not a colour format the pass reads.
+fn over_view_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(DXGI_FORMAT(match format.0 {
+        27 => 28,
+        23 => 24,
+        9 => 10,
+        90 => 87,
+        24 | 28 | 29 | 10 | 11 | 87 | 91 => format.0,
+        _ => return None,
+    }))
+}
+
+/// The root constants that place source rectangle `rect` of a `width` x
+/// `height` plane over the whole screen: where it starts and how much of
+/// the plane it spans, in texture coordinates (none: all of it).
+pub(crate) fn over_place(rect: Option<[i32; 4]>, width: u64, height: u32) -> [f32; 4] {
+    let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+    match rect {
+        Some([left, top, right, bottom]) if right > left && bottom > top => {
+            [left as f32 / w, top as f32 / h, (right - left) as f32 / w, (bottom - top) as f32 / h]
+        }
+        _ => [0.0, 0.0, 1.0, 1.0],
+    }
+}
+
+/// Records into `list` the draws of `over` onto `back` (in the render
+/// target state, `width` x `height`, of `format`), each plane over the
+/// one before; each plane is put back in its state. How many were drawn.
+fn record_over(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    (width, height, format): (u32, u32, DXGI_FORMAT),
+    over: &[Over<'_>],
+) -> usize {
+    const PIXEL_SHADER_RESOURCE: i32 = 0x80;
+    let Some(pass) = over_pass() else {
+        return 0;
+    };
+    let Some((root, pipeline)) = pass.pipeline(&host.device, format) else {
+        return 0;
+    };
+    let target = host.rtv(Some(back), None);
+    let mut drawn = 0;
+    for plane in over {
+        // SAFETY: a live resource.
+        let desc = unsafe { plane.texture.GetDesc() };
+        let Some(view_format) = over_view_format(desc.Format) else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(format = desc.Format.0, "a present's plane in a format the pass does not read: not drawn"));
+            continue;
+        };
+        let state = D3D12_RESOURCE_STATES(plane.state as i32);
+        let readable = D3D12_RESOURCE_STATES(PIXEL_SHADER_RESOURCE);
+        let slot = pass.next.fetch_add(1, Ordering::Relaxed) % OVER_VIEWS;
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: view_format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        let place = over_place(plane.rect, desc.Width, desc.Height);
+        // SAFETY: an open list; a slot of our heap; live resources and
+        // objects (the pass's own live as long as the process).
+        unsafe {
+            host.device.CreateShaderResourceView(
+                plane.texture,
+                Some(&view),
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: pass.cpu + (slot * pass.step) as usize,
+                },
+            );
+            if state != readable {
+                list.ResourceBarrier(&[transition(plane.texture, state, readable)]);
+            }
+            list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+            list.SetGraphicsRootSignature(&root);
+            list.SetPipelineState(&pipeline);
+            list.SetGraphicsRoot32BitConstants(0, 4, place.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(
+                1,
+                D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: pass.gpu + u64::from(slot * pass.step),
+                },
+            );
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            }]);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.DrawInstanced(3, 1, 0, 0);
+            if state != readable {
+                list.ResourceBarrier(&[transition(plane.texture, readable, state)]);
+            }
+        }
+        drawn += 1;
+    }
+    drawn
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
-    /// as frame `frame` (saved if captures are on). `None` if nothing was
-    /// shown; else, in diagnostics builds, whether the frame was black.
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+    /// with the planes `over` drawn over it in order, as frame `frame`
+    /// (saved if captures are on). `None` if nothing was shown; else, in
+    /// diagnostics builds, whether the frame was black.
+    pub(crate) fn present(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        over: &[Over<'_>],
+        frame: u64,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
@@ -8010,21 +8505,42 @@ impl Host {
                 ),
             ]);
             list.CopyResource(&back, texture);
-            #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
-                .then(|| crate::capture::read_back(&self.device, list, texture))
-                .flatten();
-            #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = frame;
-            list.ResourceBarrier(&[
-                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
-                transition(
+            // The planes over the first: drawn onto the back buffer, which
+            // is then what a capture reads.
+            if !over.is_empty() {
+                list.ResourceBarrier(&[transition(
                     &back,
                     D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                ),
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                let drawn_over = record_over(self, list, &back, (p.width, p.height, p.format), over);
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    tracing::info!(frame, planes = drawn_over, "a present's other planes are drawn over its first (VICTORY_PRESENT_PLANES=1)")
+                });
+            }
+            let read = if over.is_empty() { texture } else { &back };
+            #[cfg(feature = "diagnostics")]
+            let capture = crate::capture::wanted(frame)
+                .then(|| crate::capture::read_back(&self.device, list, read))
+                .flatten();
+            #[cfg(feature = "diagnostics")]
+            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, read) };
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (frame, read);
+            let back_now = if over.is_empty() {
+                D3D12_RESOURCE_STATE_COPY_DEST
+            } else {
+                D3D12_RESOURCE_STATE_COPY_SOURCE
+            };
+            list.ResourceBarrier(&[
+                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                transition(&back, back_now, D3D12_RESOURCE_STATE_PRESENT),
             ]);
             copy.close();
             match slot {
@@ -9315,5 +9831,152 @@ void main() {
             }
         }
         drop((a, b, trial));
+    }
+}
+
+/// The pass that draws a present's other planes over its first
+/// ([`record_over`]): the plain parts, and on the software adapter what it
+/// draws (`VICTORY_D3D12_WARP=1 cargo test --profile diag -p victory-gpu
+/// --features diagnostics warp_ -- --test-threads=1`).
+#[cfg(test)]
+mod over_tests {
+    use super::*;
+
+    #[test]
+    fn a_source_rectangle_places_that_part_of_the_plane_over_the_screen() {
+        assert_eq!(over_place(None, 3840, 2160), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(over_place(Some([0, 0, 1920, 1080]), 3840, 2160), [0.0, 0.0, 0.5, 0.5]);
+        assert_eq!(over_place(Some([960, 540, 3840, 2160]), 3840, 2160), [0.25, 0.25, 0.75, 0.75]);
+        // An empty or turned rectangle: all of it.
+        assert_eq!(over_place(Some([10, 10, 10, 20]), 100, 100), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(over_place(Some([0, 0, 0, 0]), 0, 0), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn planes_are_read_in_their_typed_formats() {
+        assert_eq!(over_view_format(DXGI_FORMAT(27)), Some(DXGI_FORMAT(28)));
+        assert_eq!(over_view_format(DXGI_FORMAT(28)), Some(DXGI_FORMAT(28)));
+        assert_eq!(over_view_format(DXGI_FORMAT(90)), Some(DXGI_FORMAT(87)));
+        assert_eq!(over_view_format(DXGI_FORMAT(9)), Some(DXGI_FORMAT(10)));
+        // A depth format is no plane to draw.
+        assert_eq!(over_view_format(DXGI_FORMAT(40)), None);
+    }
+
+    /// A committed `width` x `height` RGBA8 render target in the render
+    /// target state.
+    fn target(host: &Host, width: u64, height: u32) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut texture,
+                )
+                .expect("a render target");
+        }
+        texture.expect("a render target")
+    }
+
+    /// A half-transparent red plane (premultiplied: 0.5, 0, 0, 0.5) twice
+    /// the size of a blue screen comes out over it as the blend of the
+    /// two; its top-left quarter alone, as that quarter (here the same
+    /// colour, as the plane is all one).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn warp_a_plane_is_blended_over_the_screen_with_premultiplied_alpha() {
+        let Some(host) = host() else {
+            eprintln!("over_tests: skipped, no host device");
+            return;
+        };
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!("over_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1)");
+            return;
+        }
+        let screen = target(host, 4, 2);
+        let plane = target(host, 8, 4);
+        // The plane's left half opaque green, its right half half red.
+        let list = host.new_list().expect("a list");
+        // SAFETY: an open list; live resources in the render target state.
+        unsafe {
+            list.list.ClearRenderTargetView(host.rtv(Some(&screen), None), &[0.0, 0.0, 1.0, 1.0], None);
+            list.list.ClearRenderTargetView(host.rtv(Some(&plane), None), &[0.5, 0.0, 0.0, 0.5], None);
+            let left = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+            list.list.ClearRenderTargetView(host.rtv(Some(&plane), None), &[0.0, 1.0, 0.0, 1.0], Some(&[left]));
+        }
+        let over = [Over {
+            resource: 0,
+            texture: &plane,
+            state: D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+            rect: None,
+        }];
+        let drawn = record_over(host, &list.list, &screen, (4, 2, DXGI_FORMAT_R8G8B8A8_UNORM), &over);
+        assert_eq!(drawn, 1);
+        // SAFETY: an open list; a live resource.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &screen,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        let (buffer, footprint) = crate::capture::read_back(&host.device, &list.list, &screen).expect("a read back");
+        list.close();
+        host.execute(&[&list]);
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the submission was waited for; the buffer holds the rows.
+        let rows: Vec<[u8; 4]> = unsafe {
+            buffer.Map(0, None, Some(&mut data)).expect("mapped");
+            let pitch = footprint.Footprint.RowPitch as usize;
+            let mut px = Vec::new();
+            for y in 0..2 {
+                for x in 0..4 {
+                    let at = data.cast::<u8>().add(footprint.Offset as usize + y * pitch + x * 4);
+                    px.push([*at, *at.add(1), *at.add(2), *at.add(3)]);
+                }
+            }
+            buffer.Unmap(0, None);
+            px
+        };
+        let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(&x, y)| x.abs_diff(y) <= 2);
+        for y in 0..2 {
+            // Left half: opaque green over blue is green; the alpha stays.
+            for x in 0..2 {
+                assert!(near(rows[y * 4 + x], [0, 255, 0, 255]), "pixel {x},{y}: {:?}", rows[y * 4 + x]);
+            }
+            // Right half: 0.5 red + blue * 0.5.
+            for x in 2..4 {
+                assert!(near(rows[y * 4 + x], [128, 0, 128, 255]), "pixel {x},{y}: {:?}", rows[y * 4 + x]);
+            }
+        }
     }
 }
