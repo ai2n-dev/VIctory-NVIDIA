@@ -1521,6 +1521,9 @@ struct CardWork {
     /// The fetch inside flights ([`inflight_fetch`]), if it is on and was
     /// made.
     inflight: Option<CardInflight>,
+    /// The scatter pass ([`crate::shadow::merge_scatter`]), if it is on and
+    /// was made.
+    scatter: Option<CardScatter>,
 }
 
 /// What the fetch inside flights needs ([`inflight_fetch`], [`CARD_FETCH`]).
@@ -1743,6 +1746,49 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
 }
 "#;
 
+/// The scatter pass of [`crate::shadow::merge_scatter`]: for each entry of
+/// a table in upload memory (`crate::shadow::ScatterEntry`: a word's
+/// offset in the copy, its bytes, its mask), the card side's word becomes
+/// `(word & ~mask) | (value & mask)`. A table has one entry per word at
+/// most, so no two threads touch a word and a plain load and store is
+/// exact; nothing else on the card touches the copy meanwhile (the pass is
+/// in our sync list on the direct queue, behind every flight sent before
+/// and ahead of the submission's lists, `Host::card_before`). `base` is the
+/// first entry of this dispatch: a table longer than 65,535 groups of 64
+/// takes several.
+pub(crate) const CARD_SCATTER: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Table : register(b0) {
+    uint base;     // the first entry of this dispatch
+    uint count;    // entries in this dispatch
+};
+ByteAddressBuffer table : register(t0);
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= count) return;
+    uint3 e = table.Load3((base + id.x) * 12u);
+    uint w = card.Load(e.x);
+    card.Store(e.x, (w & ~e.z) | (e.y & e.z));
+}
+"#;
+
+/// Entries of [`CARD_SCATTER`] one dispatch takes at most.
+const SCATTER_DISPATCH: u32 = 65_535 * 64;
+
+/// What [`CARD_SCATTER`] needs, made with the card work when the switch is
+/// on (`None`: it could not be made, and the put-in runs as without it).
+struct CardScatter {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    /// Upload buffers for tables not in use (buffer, mapping, bytes): a plan
+    /// takes one per copy it scatters to and gives it back with its lists
+    /// (`Host::card_done`), so a table lives until the list that reads it
+    /// has run and may be reset.
+    spare: Vec<(ID3D12Resource, usize, u64)>,
+}
+
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
 /// once (`VICTORY_CARD_REHASH_RUNS=1`; off by default), and not in a pass
@@ -1816,6 +1862,9 @@ struct CardPlan {
     /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
+    /// The upload buffers of the scatter tables its sync list reads
+    /// ([`CardScatter::spare`]), given back by `Host::card_done`.
+    tables: Vec<(ID3D12Resource, usize, u64)>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4120,7 +4169,43 @@ impl Host {
                 taken: 0,
                 out: 0,
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
+                scatter: if crate::shadow::merge_scatter() { self.make_card_scatter() } else { None },
             })
+        }
+    }
+
+    /// [`CardScatter`]; `None` (and the runs go up as copies of their own)
+    /// if the shader cannot be had.
+    fn make_card_scatter(&self) -> Option<CardScatter> {
+        let made = (|| -> windows::core::Result<CardScatter> {
+            let code = compile(CARD_SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
+            // SAFETY: the shader's own bytes; the root signature is inside it.
+            unsafe {
+                let root: ID3D12RootSignature = self.device.CreateRootSignature(0, &code)?;
+                let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })?;
+                Ok(CardScatter {
+                    root,
+                    pso,
+                    spare: Vec::new(),
+                })
+            }
+        })();
+        match made {
+            Ok(scatter) => {
+                tracing::info!("title bytes put in under flights' shader writes go up by a scatter pass (VICTORY_MERGE_SCATTER=1)");
+                Some(scatter)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no scatter pass (VICTORY_MERGE_SCATTER=1): the runs go up one by one");
+                None
+            }
         }
     }
 
@@ -4281,11 +4366,14 @@ impl Host {
                 Some(before)
             }) {
                 whole.push(shadow.clone());
-                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), Vec::new()));
+                if !dirty.iter().any(|(s, _, _)| Arc::ptr_eq(s, shadow)) {
+                    dirty.push((shadow.clone(), Vec::new(), Vec::new()));
                 }
             }
         }
+        // The upload buffers of this send's scatter tables
+        // ([`crate::shadow::merge_scatter`]), kept by the plan.
+        let mut tables: Vec<(ID3D12Resource, usize, u64)> = Vec::new();
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         // The changed bytes through the copy queue (`VICTORY_QUEUE2` bit
         // 2): the landing buffer they are in, in the order of `dirty`'s
@@ -4295,8 +4383,8 @@ impl Host {
         if let Some(second) = crate::queue2::second().filter(|s| s.uploads()) {
             let bytes: u64 = dirty
                 .iter()
-                .filter(|(shadow, _)| shadow.carded())
-                .flat_map(|(_, ranges)| ranges.iter().map(|&(a, b)| (b - a) as u64))
+                .filter(|(shadow, _, _)| shadow.carded())
+                .flat_map(|(_, ranges, _)| ranges.iter().map(|&(a, b)| (b - a) as u64))
                 .sum();
             // SAFETY: a plain query.
             let completed = unsafe { self.fence.GetCompletedValue() };
@@ -4311,7 +4399,7 @@ impl Host {
                     (|| -> windows::core::Result<()> {
                         let copy = second.up.list()?;
                         let mut at = 0u64;
-                        for (shadow, ranges) in &dirty {
+                        for (shadow, ranges, _) in &dirty {
                             let Some((staging, _, _)) = shadow.card_sides() else {
                                 continue;
                             };
