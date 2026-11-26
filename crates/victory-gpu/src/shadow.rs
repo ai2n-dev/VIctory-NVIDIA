@@ -106,6 +106,16 @@ struct Card {
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<Vec<(usize, usize, u64)>>,
+    /// With [`merge_scatter`]: the offsets whose title bytes were put into
+    /// the CPU's side under flights' shader writes and go to the card's
+    /// side by the scatter pass of the next send, not by copies of their
+    /// own (start to end, apart from each other). Locked inside `dirty`'s
+    /// lock; [`Shadow::card_merge_relay`] skips them as it skips `dirty`.
+    scatter: Mutex<BTreeMap<usize, usize>>,
+    /// With [`relay`] and [`merge_scatter`], as `sent` for `scatter`: per
+    /// send, the number of the send and the runs its scatter pass put in
+    /// (in order, apart). Locked inside `dirty`'s lock.
+    scatter_sent: Mutex<Vec<(u64, Vec<(usize, usize)>)>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -374,7 +384,12 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+///
+/// The third of each is what [`merge_scatter`] left for the scatter pass:
+/// runs of offsets (in order, apart) whose bytes go up by one entry per
+/// 4-byte word ([`scatter_table`]), not by copies; taken and noted the same
+/// way, in the same lock. Empty without the switch.
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
@@ -382,30 +397,176 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
+        let (ranges, scattered) = shadow
             .card
             .as_ref()
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let ranges = std::mem::take(&mut *dirty);
+                let scattered: Vec<(usize, usize)> =
+                    std::mem::take(&mut *c.scatter.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.retain(|s| s.2 > fetched);
                     sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+                    let mut scatter_sent = c.scatter_sent.lock().unwrap_or_else(|e| e.into_inner());
+                    scatter_sent.retain(|s| s.0 > fetched);
+                    if !scattered.is_empty() {
+                        scatter_sent.push((sent_as, scattered.clone()));
+                    }
                 }
-                ranges
+                (ranges, scattered)
             })
             .unwrap_or_default();
-        if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
+        if !ranges.is_empty() || !scattered.is_empty() {
+            out.push((shadow, joined(ranges), scattered));
         }
         true
     });
     out
 }
 
+/// Whether the title bytes put into copies in the card's memory under
+/// flights' shader writes ([`Shadow::merge_under_writes`]) go up by a
+/// scatter pass on the card (`VICTORY_MERGE_SCATTER=1`; off by default:
+/// each changed run is a copy of its own, at most `VICTORY_MERGE_RUNS` of
+/// them a submission, and past that the flights are settled).
+///
+/// Run of 2026-11-25: 28,000 to 96,000 changed runs a frame of 2.5 bytes
+/// on average (the title's per-draw constants in the 174 MB heap that
+/// flights declare written), so the cap of 512 settled every flight in the
+/// air about twice a frame, 33 to 46 ms of the submitting thread.
+///
+/// With the switch, once a copy has more than [`merge_scatter_min`] runs
+/// in a submission (or more than are left), its runs are noted in
+/// `Card::scatter` and not sent up one by one: the next send builds one
+/// table for the copy (per 4-byte word of the copy: its offset, the CPU
+/// side's bytes, and a mask of the bytes the title changed,
+/// [`scatter_table`]) and one compute pass of ours on the direct queue
+/// writes `word = (word & !mask) | (value & mask)` into the card's side
+/// (`Host::card_before`, `CARD_SCATTER`). Bytes outside a mask keep what
+/// the card holds, whatever a shader stored there (a byte or a short
+/// inside a word the title changed other bytes of). The run count no
+/// longer makes the put-in give up.
+pub(crate) fn merge_scatter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MERGE_SCATTER").is_some_and(|v| v == "1"))
+}
+
+/// The runs of a copy in one submission past which [`merge_scatter`] takes
+/// them (`VICTORY_MERGE_SCATTER_MIN`, 16 by default): fewer go up as copies
+/// of their own, as without the switch.
+fn merge_scatter_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("VICTORY_MERGE_SCATTER_MIN").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(16))
+}
+
+/// Since the last frame line, of [`merge_scatter`]: scatter passes, table
+/// entries, title bytes they put in, table bytes; then (never taken) the
+/// passes since the start.
+pub(crate) static SCATTER_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`SCATTER_STATS`]' first four, taken.
+pub(crate) fn scatter_stats() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| SCATTER_STATS[i].swap(0, Ordering::Relaxed))
+}
+
+/// One entry of [`scatter_table`], as `CARD_SCATTER` reads it: the offset
+/// in the copy of a 4-byte word (a multiple of 4), the bytes to put in
+/// (little-endian, those outside the mask 0), and the mask, 0xFF for each
+/// byte to put in.
+pub(crate) type ScatterEntry = [u32; 3];
+
+/// The table of `runs` (offsets `[a, b)` of a copy, in any order, may touch
+/// or overlap) for `CARD_SCATTER`: one entry per 4-byte word that holds a
+/// byte of some run, in order of offset, never two for one word (the masks
+/// of runs sharing a word are merged), the mask exactly the bytes of the
+/// runs that lie in the word. `byte(i)` is the byte to put at offset `i`;
+/// it is asked only for offsets in a run. Words are 4-byte lines of the
+/// copy's buffer, whose size is a multiple of 64 KiB, so a word at the end
+/// of a copy of any length still lies in its buffer.
+pub(crate) fn scatter_table(runs: &[(usize, usize)], mut byte: impl FnMut(usize) -> u8) -> Vec<ScatterEntry> {
+    let mut sorted: Vec<(usize, usize)> = runs.iter().copied().filter(|&(a, b)| a < b).collect();
+    sorted.sort_unstable();
+    let mut out: Vec<ScatterEntry> = Vec::new();
+    // The word being filled: its offset, bytes, mask.
+    let mut word: Option<(usize, u32, u32)> = None;
+    for (a, b) in sorted {
+        for i in a..b {
+            let w = i & !3;
+            let shift = 8 * (i & 3) as u32;
+            match &mut word {
+                Some((at, value, mask)) if *at == w => {
+                    if *mask & (0xFF << shift) == 0 {
+                        *value |= u32::from(byte(i)) << shift;
+                        *mask |= 0xFF << shift;
+                    }
+                }
+                Some((at, ..)) if *at > w => {
+                    // An overlapping run back in a word already written out
+                    // (runs are sorted by start): merged into its entry.
+                    let k = out.partition_point(|e| (e[0] as usize) < w);
+                    if let Some(e) = out.get_mut(k).filter(|e| e[0] as usize == w) {
+                        if e[2] & (0xFF << shift) == 0 {
+                            e[1] |= u32::from(byte(i)) << shift;
+                            e[2] |= 0xFF << shift;
+                        }
+                    }
+                }
+                _ => {
+                    if let Some((at, value, mask)) = word.take() {
+                        out.push([at as u32, value, mask]);
+                    }
+                    word = Some((w, u32::from(byte(i)) << shift, 0xFF << shift));
+                }
+            }
+        }
+    }
+    if let Some((at, value, mask)) = word {
+        out.push([at as u32, value, mask]);
+    }
+    out
+}
+
+/// `(a, b)` noted in `runs` (offsets, start to end, apart from each other):
+/// those it overlaps or touches are made one with it.
+fn note_run(runs: &mut BTreeMap<usize, usize>, a: usize, b: usize) {
+    let (mut a, mut b) = (a, b);
+    // The run before `a` that reaches it, if any; then those starting in it.
+    if let Some((&s, &e)) = runs.range(..=a).next_back()
+        && e >= a
+    {
+        a = s;
+        b = b.max(e);
+    }
+    let within: Vec<usize> = runs.range(a..=b).map(|(&s, _)| s).collect();
+    for s in within {
+        if let Some(e) = runs.remove(&s) {
+            b = b.max(e);
+        }
+    }
+    runs.insert(a, b);
+}
+
+/// Of `runs` (start to end, apart, in order of start), those that overlap
+/// `[from, to)`, pushed to `out`.
+fn runs_over(runs: &BTreeMap<usize, usize>, from: usize, to: usize, out: &mut Vec<(usize, usize)>) {
+    for (&a, &b) in runs.range(..to).rev() {
+        if b <= from {
+            break;
+        }
+        out.push((a, b));
+    }
+}
+
+/// As [`runs_over`], for runs in a sorted vector (in order, apart).
+fn sorted_runs_over(runs: &[(usize, usize)], from: usize, to: usize, out: &mut Vec<(usize, usize)>) {
+    let first = runs.partition_point(|&(_, b)| b <= from);
+    out.extend(runs[first..].iter().take_while(|&&(a, _)| a < to).copied());
+}
+
 /// Ranges in order, those that overlap or touch as one.
-fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (from, to) in ranges {
@@ -3146,6 +3307,9 @@ impl Shadow {
         }
         let base = start / PAGE;
         let mut title = vec![0u8; PAGE];
+        // With [`merge_scatter`]: the changed runs of this copy so far, and
+        // whether they now go to the scatter pass.
+        let (mut copy_runs, mut scattering) = (0usize, false);
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3187,7 +3351,35 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = joined_over(changed_runs(title, held), merge_gap());
+                    let mut runs = joined_over(changed_runs(title, held), merge_gap());
+                    // With the scatter pass, past a few runs of this copy
+                    // (and always where the cap would give up): the runs
+                    // go up by one table and one pass at the next send,
+                    // and are noted for it (`Card::scatter`) inside the
+                    // lock of the CPU's side, held from the read above.
+                    // Only with the relay: its merge is the one that knows
+                    // to leave these runs alone (`card_merge_relay`); the
+                    // settle's merge without it (`card_merge`) takes any
+                    // byte the card holds otherwise for a shader's.
+                    if merge_scatter() && relay() && let Some(card) = &self.card {
+                        if !scattering && (copy_runs + runs.len() > merge_scatter_min() || runs.len() > *runs_left) {
+                            scattering = true;
+                        }
+                        copy_runs += runs.len();
+                        if scattering {
+                            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut scatter = card.scatter.lock().unwrap_or_else(|e| e.into_inner());
+                            for &(r, m) in &runs {
+                                held[r..r + m].copy_from_slice(&title[r..r + m]);
+                                note_run(&mut scatter, at + r, at + r + m);
+                                MERGED[1].fetch_add(1, Ordering::Relaxed);
+                                MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                                SCATTER_STATS[2].fetch_add(m as u64, Ordering::Relaxed);
+                            }
+                            drop((scatter, dirty));
+                            runs.clear();
+                        }
+                    }
                     if runs.len() > *runs_left {
                         return gave_up(GAVE_UP_RUNS);
                     }
@@ -3668,6 +3860,28 @@ impl Shadow {
         }
     }
 
+    /// The table of the scatter pass ([`merge_scatter`], [`scatter_table`])
+    /// for `runs`, taken by [`card_dirty`]: the bytes are the CPU side's as
+    /// they are now, read under the lock its writers hold (the put-in and
+    /// the relay's merge; neither writes these offsets meanwhile: the
+    /// merge skips them, and the put-in runs on this thread).
+    pub(crate) fn card_scatter_table(&self, runs: &[(usize, usize)]) -> Vec<ScatterEntry> {
+        let len = self.len as usize;
+        let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(self.card.as_ref().is_none_or(|c| c.size <= u64::from(u32::MAX)));
+        let runs: Vec<(usize, usize)> = runs.iter().map(|&(a, b)| (a.min(len), b.min(len))).collect();
+        // SAFETY: inside the mapping (offsets cut to the copy).
+        scatter_table(&runs, |i| unsafe { self.data.add(i).read() })
+    }
+
+    /// Tests: the CPU side's bytes at offsets `[from, to)`.
+    #[cfg(test)]
+    pub(crate) fn card_cpu_peek(&self, from: usize, to: usize) -> Vec<u8> {
+        let to = to.min(self.len as usize);
+        // SAFETY: inside the mapping.
+        unsafe { std::slice::from_raw_parts(self.data.add(from), to.saturating_sub(from)) }.to_vec()
+    }
+
     /// Tests: the offsets of the CPU side still to go up to the card's
     /// side, left where they are.
     #[cfg(test)]
@@ -3863,12 +4077,21 @@ impl Shadow {
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            dirty
+            let mut skip: Vec<(usize, usize)> = dirty
                 .iter()
                 .copied()
                 .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
                 .filter(|&(a, b)| a < at + n && b > at)
-                .collect()
+                .collect();
+            // The runs of the scatter pass ([`merge_scatter`]) as those
+            // above: still to go up, or gone up with a later send.
+            runs_over(&card.scatter.lock().unwrap_or_else(|e| e.into_inner()), at, at + n, &mut skip);
+            for (s, runs) in card.scatter_sent.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if *s > fetched_after {
+                    sorted_runs_over(runs, at, at + n, &mut skip);
+                }
+            }
+            skip
         };
         title.clear();
         title.resize(n, 0);
@@ -4166,6 +4389,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
+                    scatter: Mutex::default(),
+                    scatter_sent: Mutex::default(),
                     size,
                 };
                 (on_card, Some(card))
@@ -4390,6 +4615,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                scatter: Mutex::default(),
+                scatter_sent: Mutex::default(),
                 size: len,
             };
             (on_card, Some(card))
@@ -4669,6 +4896,8 @@ mod card_merge_tests {
                 before: Mutex::new(None),
                 dirty: Mutex::default(),
                 sent: Mutex::new(vec![(title_byte, title_byte + 1, 7)]),
+                scatter: Mutex::default(),
+                scatter_sent: Mutex::default(),
                 // 0: no card bytes counted (`Drop` takes them off again).
                 size: 0,
             });

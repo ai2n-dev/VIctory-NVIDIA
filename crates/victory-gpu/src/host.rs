@@ -1564,6 +1564,9 @@ struct CardWork {
     /// The fetch inside flights ([`inflight_fetch`]), if it is on and was
     /// made.
     inflight: Option<CardInflight>,
+    /// The scatter pass ([`crate::shadow::merge_scatter`]), if it is on and
+    /// was made.
+    scatter: Option<CardScatter>,
 }
 
 /// What the fetch inside flights needs ([`inflight_fetch`], [`CARD_FETCH`]).
@@ -1892,6 +1895,49 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
 }
 "#;
 
+/// The scatter pass of [`crate::shadow::merge_scatter`]: for each entry of
+/// a table in upload memory (`crate::shadow::ScatterEntry`: a word's
+/// offset in the copy, its bytes, its mask), the card side's word becomes
+/// `(word & ~mask) | (value & mask)`. A table has one entry per word at
+/// most, so no two threads touch a word and a plain load and store is
+/// exact; nothing else on the card touches the copy meanwhile (the pass is
+/// in our sync list on the direct queue, behind every flight sent before
+/// and ahead of the submission's lists, `Host::card_before`). `base` is the
+/// first entry of this dispatch: a table longer than 65,535 groups of 64
+/// takes several.
+pub(crate) const CARD_SCATTER: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Table : register(b0) {
+    uint base;     // the first entry of this dispatch
+    uint count;    // entries in this dispatch
+};
+ByteAddressBuffer table : register(t0);
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= count) return;
+    uint3 e = table.Load3((base + id.x) * 12u);
+    uint w = card.Load(e.x);
+    card.Store(e.x, (w & ~e.z) | (e.y & e.z));
+}
+"#;
+
+/// Entries of [`CARD_SCATTER`] one dispatch takes at most.
+const SCATTER_DISPATCH: u32 = 65_535 * 64;
+
+/// What [`CARD_SCATTER`] needs, made with the card work when the switch is
+/// on (`None`: it could not be made, and the put-in runs as without it).
+struct CardScatter {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    /// Upload buffers for tables not in use (buffer, mapping, bytes): a plan
+    /// takes one per copy it scatters to and gives it back with its lists
+    /// (`Host::card_done`), so a table lives until the list that reads it
+    /// has run and may be reset.
+    spare: Vec<(ID3D12Resource, usize, u64)>,
+}
+
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
 /// once (`VICTORY_CARD_REHASH_RUNS=1`; off by default), and not in a pass
@@ -1965,6 +2011,9 @@ struct CardPlan {
     /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
+    /// The upload buffers of the scatter tables its sync list reads
+    /// ([`CardScatter::spare`]), given back by `Host::card_done`.
+    tables: Vec<(ID3D12Resource, usize, u64)>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2526,14 +2575,81 @@ struct Flight {
 /// The frame a flight sent now belongs to and its place among that
 /// frame's flights.
 fn flight_place() -> (u64, u32) {
-    static PLACE: Mutex<(u64, u32)> = Mutex::new((0, 0));
     let frame = crate::queue::frames_presented();
-    let mut place = PLACE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut place = FLIGHT_PLACE.lock().unwrap_or_else(|e| e.into_inner());
     if place.0 != frame {
         *place = (frame, 0);
     }
     place.1 += 1;
     (frame, place.1 - 1)
+}
+
+/// [`flight_place`]'s frame and the flights sent in it so far.
+static FLIGHT_PLACE: Mutex<(u64, u32)> = Mutex::new((0, 0));
+
+/// The frame now and the place a flight sent now would take in it (the
+/// flights sent in the frame so far), leaving it as it is.
+fn flight_place_now() -> (u64, u32) {
+    let frame = crate::queue::frames_presented();
+    let place = FLIGHT_PLACE.lock().unwrap_or_else(|e| e.into_inner());
+    (frame, if place.0 == frame { place.1 } else { 0 })
+}
+
+/// Counter C1 (`relay waits split per frame:`): each [`relay_wait`] cut in
+/// two, since the last frame line: microseconds until the host's fence
+/// reached the line's target as it was when the wait began, microseconds
+/// after that (the relay landing what the card had run), and the waits.
+/// A wait that began with the fence there already is all tail.
+static RELAY_SPLIT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Counter C1: where in their frame the waits of [`relay_wait`] came, as
+/// (place, why): the place is the flights sent in the frame before the
+/// wait began ([`flight_place_now`]), so the submission being prepared
+/// when it was one. The frame being counted, and the last frame done.
+struct SettlePlaces {
+    frame: u64,
+    now: Vec<(u32, usize)>,
+    last: Vec<(u32, usize)>,
+    /// Since the last frame line: waits and their places summed.
+    waits: u64,
+    places: u64,
+}
+
+static SETTLE_PLACES: Mutex<SettlePlaces> = Mutex::new(SettlePlaces {
+    frame: 0,
+    now: Vec::new(),
+    last: Vec::new(),
+    waits: 0,
+    places: 0,
+});
+
+/// A [`relay_wait`] for `why` begins: its place in the frame is noted.
+fn settle_place(why: usize) {
+    let (frame, place) = flight_place_now();
+    let mut s = SETTLE_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    if s.frame != frame {
+        s.last = std::mem::take(&mut s.now);
+        s.frame = frame;
+    }
+    s.now.push((place, why));
+    s.waits += 1;
+    s.places += u64::from(place);
+}
+
+/// The short name of a `WHY_` place, for the frame line.
+fn why_name(why: usize) -> &'static str {
+    match why {
+        WHY_SYNC => "sync",
+        WHY_CARD_DONE => "card-done",
+        WHY_VALUE => "value",
+        WHY_STALE => "stale",
+        WHY_READ => "read",
+        WHY_RUN => "ours",
+        WHY_MOST => "most",
+        WHY_WRITES => "writes",
+        WHY_FENCE => "fence",
+        _ => "?",
+    }
 }
 
 /// With [`relay`], for the relay's frame line (prefix "flights on the card
@@ -2632,6 +2748,13 @@ struct Line {
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
+    /// Things ever taken out of `line` to be landed or settled, and of
+    /// those, the things whose landing is done (their merges, read-backs,
+    /// writes and signals). `taken + line.len()` is the place in the line
+    /// of the last thing put in: once `done` reaches it, everything that
+    /// was in the line then has landed ([`settle_unlocked`]).
+    taken: u64,
+    done: u64,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -2647,6 +2770,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     poke: false,
     landed: Vec::new(),
     in_hand: Vec::new(),
+    taken: 0,
+    done: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -3261,22 +3386,222 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
+    settle_now_as(why, if why == WHY_VALUE { HOLD_VALUE } else { HOLD_OTHER });
+}
+
+/// [`settle_now`], the submission lock held as `who` (a `HOLD_` kind).
+fn settle_now_as(why: usize, who: usize) {
     if !late() {
         return;
     }
     let Some(host) = host() else {
         return;
     };
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let mut submitted = lock_submitted(host, who);
     host.settle(&mut submitted, why);
 }
 
-/// [`settle_now`] at a present, and for a fence the title blocks on.
+/// [`settle_now`] at a present, and for a fence the title blocks on
+/// ([`settle_unlocked`] with `VICTORY_SETTLE_UNLOCKED=1`).
 pub(crate) fn settle_for_present() {
-    settle_now(WHY_SYNC);
+    if settle_unlocked_on() { settle_unlocked(WHY_SYNC, HOLD_PRESENT) } else { settle_now_as(WHY_SYNC, HOLD_PRESENT) }
 }
 pub(crate) fn settle_for_fence() {
-    settle_now(WHY_FENCE);
+    if settle_unlocked_on() { settle_unlocked(WHY_FENCE, HOLD_FENCE) } else { settle_now_as(WHY_FENCE, HOLD_FENCE) }
+}
+
+/// Who takes the submission lock, for counter C3 ([`lock_submitted`]): a
+/// submission (preparation to send), the settle at a present, for a
+/// blocking fence wait, when the card is done ([`late_helper`]), for a wait
+/// for a memory value, any other.
+const HOLD_SUBMIT: usize = 1;
+const HOLD_PRESENT: usize = 2;
+const HOLD_FENCE: usize = 3;
+const HOLD_CARD_DONE: usize = 4;
+const HOLD_VALUE: usize = 5;
+const HOLD_OTHER: usize = 6;
+
+/// The `HOLD_` kind that took the submission lock last (so, while it is
+/// held, who holds it; 0 before anyone took it).
+static HOLDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counter C3, since the last frame line: for submissions that found the
+/// submission lock held, the microseconds they waited for it and the
+/// waits, per `HOLD_` kind of the holder (index `2 * kind`, `2 * kind + 1`).
+static LOCK_WAITS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+
+/// Counter C3, since the last frame line: what a submission did before it
+/// counted as started (the copystat "waiting for the submission lock" is
+/// all of it), microseconds: the lock, settles, `sync_heaps`, the sweep
+/// (with its settle), `make_waiting`; then submissions.
+static BEFORE_START: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The submission lock, taken as `who` (a `HOLD_` kind); a submission that
+/// finds it held counts the wait by who holds it (C3). No other change.
+fn lock_submitted(host: &Host, who: usize) -> std::sync::MutexGuard<'_, u64> {
+    let guard = match host.submitted.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let held_by = HOLDER.load(Ordering::Relaxed).min(HOLD_OTHER);
+            let waiting = std::time::Instant::now();
+            let guard = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            if who == HOLD_SUBMIT {
+                LOCK_WAITS[2 * held_by].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                LOCK_WAITS[2 * held_by + 1].fetch_add(1, Ordering::Relaxed);
+            }
+            guard
+        }
+    };
+    HOLDER.store(who, Ordering::Relaxed);
+    guard
+}
+
+/// For the frame-rate line, with [`late`] (prefix "submission lock per
+/// frame:"): C3 ([`LOCK_WAITS`], [`BEFORE_START`]) and the settles by
+/// cause. Before `late_line` takes its counts.
+fn lock_line(frames: f64) {
+    let w: Vec<f64> = LOCK_WAITS.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let b: Vec<f64> = BEFORE_START.iter().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let s = |why: usize| LATE_STATS[why].load(Ordering::Relaxed) as f64 / frames;
+    let waits: f64 = w.iter().skip(1).step_by(2).sum();
+    let us: f64 = w.iter().step_by(2).sum();
+    let held = |kind: usize| format!("{:.1} ms ({:.1}x)", w[2 * kind] / 1000.0, w[2 * kind + 1]);
+    tracing::info!(
+        "submission lock per frame: submissions found it held {waits:.1} times and waited {:.1} ms for it, held by: another \
+         submission {}, a present settle {}, a blocking fence settle {}, the card-done settle {}, a memory-value settle {}, \
+         another settle {}, not known {}; before a submission counted as started ({:.1} submissions): {:.1} ms for the lock, \
+         {:.1} ms in settles, {:.1} ms syncing heaps, {:.1} ms sweeping, {:.1} ms making waiting slots; settles by cause: \
+         synchronous or present {:.1}, card done {:.1}, memory value {:.1}, title memory changed under shader writes {:.1}, \
+         title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, bottom-of-pipe writes {:.1}, blocking fence {:.1}",
+        us / 1000.0,
+        held(HOLD_SUBMIT),
+        held(HOLD_PRESENT),
+        held(HOLD_FENCE),
+        held(HOLD_CARD_DONE),
+        held(HOLD_VALUE),
+        held(HOLD_OTHER),
+        held(0),
+        b[5],
+        b[0] / 1000.0,
+        b[1] / 1000.0,
+        b[2] / 1000.0,
+        b[3] / 1000.0,
+        b[4] / 1000.0,
+        s(WHY_SYNC),
+        s(WHY_CARD_DONE),
+        s(WHY_VALUE),
+        s(WHY_STALE),
+        s(WHY_READ),
+        s(WHY_RUN),
+        s(WHY_MOST),
+        s(WHY_WRITES),
+        s(WHY_FENCE),
+    );
+}
+
+/// Whether the settles at a present and for a fence the title blocks on
+/// wait for the card without the submission lock (`VICTORY_SETTLE_UNLOCKED=1`;
+/// off by default: [`settle_now`] holds it while it waits, and the
+/// submitting thread stands behind it). See [`settle_unlocked`].
+fn settle_unlocked_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SETTLE_UNLOCKED").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("settles at a present and for a blocking fence wait wait for the card without the submission lock (VICTORY_SETTLE_UNLOCKED=1)");
+        }
+        on
+    })
+}
+
+/// [`settle_now`] for `why`, with the waiting done outside the submission
+/// lock (`VICTORY_SETTLE_UNLOCKED=1`). It ends where `settle_now` ends for
+/// what was sent before it: everything that was in the line of flights
+/// when it began, and the submission being prepared then, has landed (its
+/// shader writes merged into title memory, its read-backs, bottom-of-pipe
+/// writes and fence signals done). It does not wait for submissions sent
+/// after that; those could not be sent at all while `settle_now` held the
+/// lock, and they reach title memory later in the line's order either way.
+///
+/// What the submission lock keeps, and how this keeps it:
+/// - Its value is the last value signalled on the host's fence, and the
+///   host's `event` is used under it. Not touched here outside the lock:
+///   the wait uses a private event and the line's `target`.
+/// - A submission is prepared and sent under it (refreshes and put-ins
+///   write copies' CPU side, `pending` ranges and snapshots are made,
+///   the line takes the flight). Taking the lock once first waits for a
+///   submission being prepared to be sent, so it is in what is waited for,
+///   as it was when `settle_now` stood behind it. The ticket (the place of
+///   the last thing in the line, and the fence value behind it) is read
+///   then, under both the submission lock and the line's lock.
+/// - With the relay nothing else needs it: the thread that lands flights
+///   never takes it, takes the line in order and counts what it has landed
+///   (`Line::done`), and `Host::settle` only waits. The wait is
+///   [`relay_wait_for`] until `done` reaches the ticket.
+/// - Without the relay `Host::settle` merges the flights' results into the
+///   copies' CPU side and snapshots and frees their ranges: that stays
+///   under the lock, beside a submission's preparing never. Only the wait
+///   for the card moves out: the fence is waited for without the lock up to
+///   the target read, the lock taken, and the line's target looked at
+///   again; if something newer went up meanwhile the card is waited for
+///   again without the lock (as the thread that settles when the card is
+///   done does), at most a few times, then under the lock as before. The
+///   settle under the lock then finds the card done and only merges.
+fn settle_unlocked(why: usize, who: usize) {
+    if !late() {
+        return;
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    // The ticket, under the submission lock (see above).
+    let ticket = |host: &Host| {
+        let _submitted = lock_submitted(host, who);
+        let line = line();
+        (line.taken + line.line.len() as u64, line.target, line.line.is_empty() && !line.settling)
+    };
+    if relay() {
+        let (place, target, _) = ticket(host);
+        relay_wait_for(why, true, Some(target), |line| line.done >= place);
+        return;
+    }
+    // SAFETY: a plain event of our own, closed below.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        settle_now_as(why, who);
+        return;
+    };
+    let (_, mut target, empty) = ticket(host);
+    let mut tries = 0;
+    let waiting = std::time::Instant::now();
+    let was_working = working(false);
+    loop {
+        if !empty || tries > 0 {
+            // SAFETY: the host's fence (free-threaded) and our event.
+            unsafe {
+                if host.fence.SetEventOnCompletion(target, event).is_ok() {
+                    WaitForSingleObject(event, INFINITE);
+                }
+            }
+        }
+        let mut submitted = lock_submitted(host, who);
+        let now = line().target;
+        tries += 1;
+        if now == target || tries >= 3 {
+            stood(waiting);
+            working(was_working);
+            let us = waiting.elapsed().as_micros() as u64;
+            LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
+            LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+            host.settle(&mut submitted, why);
+            break;
+        }
+        // Something newer went up meanwhile: waited for again, the lock
+        // let go.
+        target = now;
+    }
+    // SAFETY: our own event.
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -3331,7 +3656,7 @@ fn late_helper() {
             }
         }
         {
-            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let mut submitted = lock_submitted(host, HOLD_CARD_DONE);
             // Something newer went up meanwhile: the card is waited for
             // again, the submitting thread is not held up for it.
             if line().target != target {
@@ -3375,25 +3700,71 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
-fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+///
+/// `whole`: `done` holds only once the line is empty (a settle), so only
+/// once the host's fence has reached the line's target. Counter C1 then
+/// waits for that fence first and for the landing after it: the same end,
+/// its time cut exactly where the card was done. Otherwise the fence is
+/// looked at each millisecond until it is there (the cut is that coarse).
+fn relay_wait(why: usize, whole: bool, done: impl Fn(&Line) -> bool) {
+    relay_wait_for(why, whole, None, done);
+}
+
+/// [`relay_wait`], the card's part ending at the host fence's value `at`
+/// if given (the line's target as it was when a ticket was taken,
+/// [`settle_unlocked`]) and not at the line's target now.
+fn relay_wait_for(why: usize, whole: bool, at: Option<u64>, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
     }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
+    settle_place(why);
     // For the frame line: whether the card is what this waits for, or the
     // relay's landing of what the card has run.
+    let target = at.unwrap_or(line.target);
+    let fence = host().map(|h| &h.fence);
     // SAFETY: a plain query.
-    let card_busy = host().is_some_and(|h| unsafe { h.fence.GetCompletedValue() } < line.target);
+    let reached = || fence.is_none_or(|f| unsafe { f.GetCompletedValue() } >= target);
+    let card_busy = !reached();
     let was_working = working(false);
     let waiting = std::time::Instant::now();
+    // When the fence was found at the target (C1).
+    let mut fence_at: Option<std::time::Instant> = (!card_busy).then_some(waiting);
+    if card_busy && whole {
+        drop(line);
+        // SAFETY: an event of our own, closed below; the host's fence.
+        unsafe {
+            if let (Some(fence), Ok(event)) = (fence, CreateEventW(None, false, false, None)) {
+                if fence.SetEventOnCompletion(target, event).is_ok() {
+                    WaitForSingleObject(event, INFINITE);
+                }
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            }
+        }
+        fence_at = Some(std::time::Instant::now());
+        line = self::line();
+    }
     while !done(&line) {
-        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        if fence_at.is_none() {
+            if reached() {
+                fence_at = Some(std::time::Instant::now());
+                continue;
+            }
+            line = LINE_LANDED.wait_timeout(line, std::time::Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
+        } else {
+            line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
     }
     drop(line);
     stood(waiting);
     working(was_working);
+    let ended = std::time::Instant::now();
+    let fence_at = fence_at.unwrap_or(ended);
+    RELAY_SPLIT[0].fetch_add(fence_at.saturating_duration_since(waiting).as_micros() as u64, Ordering::Relaxed);
+    RELAY_SPLIT[1].fetch_add(ended.saturating_duration_since(fence_at).as_micros() as u64, Ordering::Relaxed);
+    RELAY_SPLIT[2].fetch_add(1, Ordering::Relaxed);
     let us = waiting.elapsed().as_micros() as u64;
     let split = if card_busy { 0 } else { 2 };
     RELAY_WAITS[split].fetch_add(us, Ordering::Relaxed);
@@ -3455,6 +3826,7 @@ fn relay_worker() {
                     break Err(fences[0].unwrap_or(0));
                 }
                 line.settling = true;
+                line.taken += n as u64;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
                     .iter()
@@ -3539,6 +3911,16 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     fill_check::line();
     fill_ahead::line(frames);
+    if crate::shadow::merge_scatter() {
+        let [passes, words, bytes, table] = crate::shadow::scatter_stats().map(|n| n as f64 / frames);
+        tracing::info!(
+            "scatter merge per frame: {passes:.1} passes, {words:.0} words, {:.1} KB of title bytes put in, {:.1} KB of tables \
+             (VICTORY_MERGE_SCATTER=1)",
+            bytes / 1024.0,
+            table / 1024.0
+        );
+    }
+    lock_line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
@@ -3610,6 +3992,22 @@ fn late_line(frames: f64) {
             w[2] / 1000.0,
             w[3],
         );
+        {
+            let [fence_us, tail_us, waits] = [0, 1, 2].map(|i| RELAY_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let mut s = SETTLE_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+            let (n, sum) = (std::mem::take(&mut s.waits), std::mem::take(&mut s.places));
+            let last: Vec<String> = s.last.iter().take(16).map(|&(place, why)| format!("{place}:{}", why_name(why))).collect();
+            drop(s);
+            tracing::info!(
+                "relay waits split per frame (C1): {:.1} ms until the card reached the line's target, {:.1} ms of relay \
+                 landing tail after it, in {waits:.1} waits; place in the frame of the submission that waited (flights \
+                 sent before it in its frame): mean {:.1}, the last frame done [{}]",
+                fence_us / 1000.0,
+                tail_us / 1000.0,
+                if n > 0 { sum as f64 / n as f64 } else { 0.0 },
+                last.join(", ")
+            );
+        }
         let done = std::mem::take(&mut ON_CARD.lock().unwrap_or_else(|e| e.into_inner()).done);
         if done[0] > 0 {
             let n = done[0] as f64;
@@ -4148,7 +4546,43 @@ impl Host {
                 taken: 0,
                 out: 0,
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
+                scatter: if crate::shadow::merge_scatter() { self.make_card_scatter() } else { None },
             })
+        }
+    }
+
+    /// [`CardScatter`]; `None` (and the runs go up as copies of their own)
+    /// if the shader cannot be had.
+    fn make_card_scatter(&self) -> Option<CardScatter> {
+        let made = (|| -> windows::core::Result<CardScatter> {
+            let code = compile(CARD_SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
+            // SAFETY: the shader's own bytes; the root signature is inside it.
+            unsafe {
+                let root: ID3D12RootSignature = self.device.CreateRootSignature(0, &code)?;
+                let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })?;
+                Ok(CardScatter {
+                    root,
+                    pso,
+                    spare: Vec::new(),
+                })
+            }
+        })();
+        match made {
+            Ok(scatter) => {
+                tracing::info!("title bytes put in under flights' shader writes go up by a scatter pass (VICTORY_MERGE_SCATTER=1)");
+                Some(scatter)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no scatter pass (VICTORY_MERGE_SCATTER=1): the runs go up one by one");
+                None
+            }
         }
     }
 
@@ -4309,10 +4743,56 @@ impl Host {
                 Some(before)
             }) {
                 whole.push(shadow.clone());
-                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), Vec::new()));
+                if !dirty.iter().any(|(s, _, _)| Arc::ptr_eq(s, shadow)) {
+                    dirty.push((shadow.clone(), Vec::new(), Vec::new()));
                 }
             }
+        }
+        // The upload buffers of this send's scatter tables
+        // ([`crate::shadow::merge_scatter`]), kept by the plan until its
+        // lists have run (`Host::card_done`).
+        let mut tables: Vec<(ID3D12Resource, usize, u64)> = Vec::new();
+        // Per copy of `dirty`, in its order: the table its scatter pass
+        // reads and the table's entries. The bytes are the CPU side's now;
+        // the runs were noted in `Card::scatter_sent` with this send's
+        // number by `card_dirty`, so the relay's merge leaves them alone
+        // until a fetch behind this send. Without the pass (it could not
+        // be made, or no upload memory) the runs go up as copies of their
+        // own instead, which is as exact: they are byte-exact runs.
+        let mut scatters: Vec<Option<(ID3D12Resource, u32)>> = Vec::with_capacity(dirty.len());
+        for (shadow, ranges, scattered) in dirty.iter_mut() {
+            if scattered.is_empty() {
+                scatters.push(None);
+                continue;
+            }
+            let table = shadow.card_scatter_table(scattered);
+            let bytes = (table.len() * std::mem::size_of::<crate::shadow::ScatterEntry>()) as u64;
+            let buffer = work.scatter.as_mut().and_then(|scatter| match scatter.spare.iter().position(|s| s.2 >= bytes) {
+                Some(k) => Some(scatter.spare.swap_remove(k)),
+                None => {
+                    let size = bytes.max(64 << 10).next_power_of_two();
+                    let (buffer, data) = self.upload_buffer(size)?;
+                    name(&buffer, || "scatter table of title bytes for a copy in the card's memory".into());
+                    Some((buffer, data as usize, size))
+                }
+            });
+            let Some(buffer) = buffer.filter(|_| !table.is_empty()) else {
+                ranges.extend(scattered.drain(..));
+                *ranges = crate::shadow::joined(std::mem::take(ranges));
+                scatters.push(None);
+                continue;
+            };
+            // SAFETY: the buffer's mapping holds `buffer.2 >= bytes` bytes,
+            // and no list that reads it is on the card (it came back with
+            // its plan, or is new).
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), buffer.1 as *mut u8, bytes as usize) };
+            use crate::shadow::SCATTER_STATS;
+            SCATTER_STATS[0].fetch_add(1, Ordering::Relaxed);
+            SCATTER_STATS[1].fetch_add(table.len() as u64, Ordering::Relaxed);
+            SCATTER_STATS[3].fetch_add(bytes, Ordering::Relaxed);
+            SCATTER_STATS[4].fetch_add(1, Ordering::Relaxed);
+            scatters.push(Some((buffer.0.clone(), table.len() as u32)));
+            tables.push(buffer);
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         // The changed bytes through the copy queue (`VICTORY_QUEUE2` bit
@@ -4323,8 +4803,8 @@ impl Host {
         if let Some(second) = crate::queue2::second().filter(|s| s.uploads()) {
             let bytes: u64 = dirty
                 .iter()
-                .filter(|(shadow, _)| shadow.carded())
-                .flat_map(|(_, ranges)| ranges.iter().map(|&(a, b)| (b - a) as u64))
+                .filter(|(shadow, _, _)| shadow.carded())
+                .flat_map(|(_, ranges, _)| ranges.iter().map(|&(a, b)| (b - a) as u64))
                 .sum();
             // SAFETY: a plain query.
             let completed = unsafe { self.fence.GetCompletedValue() };
@@ -4339,7 +4819,7 @@ impl Host {
                     (|| -> windows::core::Result<()> {
                         let copy = second.up.list()?;
                         let mut at = 0u64;
-                        for (shadow, ranges) in &dirty {
+                        for (shadow, ranges, _) in &dirty {
                             let Some((staging, _, _)) = shadow.card_sides() else {
                                 continue;
                             };
@@ -4379,16 +4859,24 @@ impl Host {
                     // The hash passes over what was just sent up
                     // (`card_pass`): the pieces of each range, or of its
                     // runs (`rehash_runs`), all of them the first time.
-                    let rehash = |shadow: &Arc<crate::shadow::Shadow>, ranges: &[(usize, usize)], before: &ID3D12Resource, size: u64| {
+                    // With the scatter pass: the pieces its runs touch, too
+                    // (thousands of runs of a few bytes: always joined into
+                    // runs of pieces, each piece once).
+                    let rehash = |shadow: &Arc<crate::shadow::Shadow>,
+                                  ranges: &[(usize, usize)],
+                                  scattered: &[(usize, usize)],
+                                  before: &ID3D12Resource,
+                                  size: u64| {
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+                            ranges.iter().chain(scattered).map(|&(a, b)| shadow.card_run(a, b)).collect()
                         };
                         // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if rehash_runs() { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        let runs =
+                            if rehash_runs() || !scattered.is_empty() { crate::shadow::joined_piece_runs(runs) } else { runs };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -4400,7 +4888,7 @@ impl Host {
                     // its pass had the card do them one after the other).
                     let joined = card_hash64();
                     let mut sent = Vec::new();
-                    for (shadow, ranges) in &dirty {
+                    for ((shadow, ranges, scattered), table) in dirty.iter().zip(&scatters) {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
                         };
@@ -4413,6 +4901,33 @@ impl Host {
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        // The scatter pass ([`CARD_SCATTER`]): behind this
+                        // copy's own copies (a byte in both is the CPU
+                        // side's either way), on this queue behind every
+                        // flight sent before and ahead of this submission's
+                        // lists. The copy's buffer comes in as the copies
+                        // left it (or as the start of a list leaves a
+                        // buffer: common) and goes out for unordered access.
+                        let scattered_now = match (table, work.scatter.as_ref()) {
+                            (Some((table, count)), Some(pass)) => {
+                                let from = if ranges.is_empty() { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_COPY_DEST };
+                                list.ResourceBarrier(&[transition(&shadow.buffer, from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                                list.SetComputeRootSignature(&pass.root);
+                                list.SetPipelineState(&pass.pso);
+                                list.SetComputeRootShaderResourceView(1, table.GetGPUVirtualAddress());
+                                list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                                let mut base = 0u32;
+                                while base < *count {
+                                    let n = (*count - base).min(SCATTER_DISPATCH);
+                                    let constants = [base, n];
+                                    list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                                    list.Dispatch(n.div_ceil(64), 1, 1);
+                                    base += n;
+                                }
+                                true
+                            }
+                            _ => false,
+                        };
                         let Some(before) = before else {
                             continue;
                         };
@@ -4422,10 +4937,13 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        if !ranges.is_empty() {
+                        // (The transition out of unordered access also
+                        // has the scatter's stores done before the hash
+                        // reads them.)
+                        if !ranges.is_empty() || scattered_now {
                             let barrier = transition(
                                 &shadow.buffer,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                if scattered_now { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { D3D12_RESOURCE_STATE_COPY_DEST },
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             );
                             if joined {
@@ -4440,7 +4958,7 @@ impl Host {
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        rehash(shadow, ranges, &before, size);
+                        rehash(shadow, ranges, scattered, &before, size);
                     }
                     if joined {
                         if !sent.is_empty() {
@@ -4449,11 +4967,11 @@ impl Host {
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        for (shadow, ranges) in &dirty {
+                        for (shadow, ranges, scattered) in &dirty {
                             let Some((_, Some(before), size)) = shadow.card_sides() else {
                                 continue;
                             };
-                            rehash(shadow, ranges, &before, size);
+                            rehash(shadow, ranges, scattered, &before, size);
                         }
                     }
                     list.Close()?;
@@ -4471,11 +4989,12 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: dirty.into_iter().map(|(shadow, _, _)| shadow).collect(),
             lists: used,
             sent_as,
             inflight: false,
             inflight_landed: 0,
+            tables,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -4613,6 +5132,14 @@ impl Host {
         };
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
+        }
+        // The scatter tables its sync list read: free again (a few kept).
+        if let Some(scatter) = work.scatter.as_mut() {
+            scatter.spare.extend(plan.tables);
+            if scatter.spare.len() > 32 {
+                scatter.spare.sort_unstable_by_key(|s| std::cmp::Reverse(s.2));
+                scatter.spare.truncate(32);
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -5032,6 +5559,7 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        let count = items.len() as u64;
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -5121,10 +5649,12 @@ impl Host {
                 poke,
                 landed: kept,
                 in_hand,
+                done,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
+            *done += count;
             // What is still in the air, from the flights that are.
             written.clear();
             *lists = 0;
@@ -5359,7 +5889,7 @@ impl Host {
             self.settle(&mut submitted, WHY_WRITES);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            relay_wait(WHY_MOST, false, |line| line.lists < late_most());
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
@@ -5430,7 +5960,7 @@ impl Host {
             // nothing is being landed. Every point that settled before
             // comes here, so each still sees title memory, fences and
             // bottom-of-pipe values as after a settle.
-            relay_wait(why, |line| line.line.is_empty() && !line.settling);
+            relay_wait(why, true, |line| line.line.is_empty() && !line.settling);
             return;
         }
         let was_working = working(true);
@@ -5445,8 +5975,10 @@ impl Host {
                 line.settling = true;
                 line.written.clear();
                 line.lists = 0;
+                line.taken += line.line.len() as u64;
                 std::mem::take(&mut line.line)
             };
+            let count = items.len() as u64;
             let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();
             if !counted {
                 counted = true;
@@ -5545,7 +6077,12 @@ impl Host {
                 FINISHED.store(last, Ordering::Release);
                 bury(last);
             }
-            line().landed.extend(landed);
+            {
+                let mut line = line();
+                line.landed.extend(landed);
+                line.done += count;
+            }
+            LINE_LANDED.notify_all();
         }
         if counted {
             self.log_messages();
@@ -5573,7 +6110,10 @@ impl Host {
         crate::profile::seen(crate::profile::Seen::Submit);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // C3: where the time before `started` goes.
+        let asked = std::time::Instant::now();
+        let mut submitted = lock_submitted(self, HOLD_SUBMIT);
+        let locked = std::time::Instant::now();
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
@@ -5585,14 +6125,16 @@ impl Host {
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, runs, false).is_none());
+                relay_wait(why, false, |line| blocked_by(&line.written, runs, false).is_none());
             } else {
                 self.settle(&mut submitted, why);
             }
         }
+        let settled_first = std::time::Instant::now();
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
         crate::descriptor::sync_heaps();
+        let synced = std::time::Instant::now();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -5609,6 +6151,7 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
+        let swept = std::time::Instant::now();
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -5617,6 +6160,13 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        for (i, (from, to)) in [(asked, locked), (locked, settled_first), (settled_first, synced), (synced, swept), (swept, started)]
+            .into_iter()
+            .enumerate()
+        {
+            BEFORE_START[i].fetch_add(to.saturating_duration_since(from).as_micros() as u64, Ordering::Relaxed);
+        }
+        BEFORE_START[5].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let lock = (started - called).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
@@ -9621,6 +10171,382 @@ void main() {
             }
         }
         drop((a, b, trial));
+    }
+
+    /// Flight A: after `spin` steps, byte 1 of the word at `piece + 64 i`
+    /// (masked, as the translator stores a byte) and the whole word at
+    /// `piece + 64 i + 36`, for 64 values of `i`.
+    const SOME_BYTES: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
+cbuffer What : register(b0) { uint piece; uint spin; };
+RWByteAddressBuffer memory : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint h = 0u;
+    [loop]
+    for (uint s = 0u; s < spin; s++) {
+        h = (h ^ memory.Load(piece) ^ s) * 0x01000193u;
+    }
+    // (Never so: it keeps the loop from being taken out.)
+    if (h == 0x89ABCDEFu && spin == 7u) {
+        memory.Store(piece + 60u, h);
+    }
+    [loop]
+    for (uint i = 0u; i < 64u; i++) {
+        uint at = piece + 64u * i;
+        uint old;
+        memory.InterlockedAnd(at, 0xFFFF00FFu, old);
+        memory.InterlockedOr(at, (0xC0u + i) << 8, old);
+        memory.Store(at + 36u, 0xBEEF0000u | i);
+    }
+}
+"#;
+
+    /// Flight B: the 64 KiB at `from` copied to `to` (256 groups of 64).
+    const COPY_PIECE: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
+cbuffer What : register(b0) { uint from; uint to; };
+RWByteAddressBuffer memory : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    memory.Store(to + 4u * id.x, memory.Load(from + 4u * id.x));
+}
+"#;
+
+    /// `VICTORY_MERGE_SCATTER=1` (R1): flight A's shader writes some bytes
+    /// of piece 20 for a second or so; meanwhile the title rewrites 4,000
+    /// separate bytes of the same piece (64 of them in words whose byte 1
+    /// the shader stores). Flight B refreshes the copy and copies piece 20
+    /// to piece 30 on the card. With the switch the title's bytes go up by
+    /// one scatter pass and nothing is settled for them; without it (cap
+    /// of `VICTORY_MERGE_RUNS`) the flights are settled first. Either way
+    /// title memory, the copy's CPU side and what B saw on the card hold
+    /// the shader's bytes and the title's, each where it wrote.
+    #[test]
+    fn warp_title_bytes_under_a_flights_writes_go_up_by_one_scatter() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let Some(host) = host() else {
+            return;
+        };
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!("queue2_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)");
+            return;
+        }
+        if !relay() || !late_exact() {
+            eprintln!("queue2_tests: skipped, title bytes are put in under flights only with the relay (VICTORY_RELAY=2)");
+            return;
+        }
+        const PIECE: usize = 64 << 10;
+        const LEN: usize = 4 << 20;
+        const P: usize = 20 * PIECE;
+        const Q: usize = 30 * PIECE;
+        const TRIAL_AT: usize = 40 * PIECE;
+        const TITLE_BYTES: usize = 4000;
+        // SAFETY: a plain allocation of our own.
+        let title = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as *mut u8;
+        assert!(!title.is_null());
+        let dword = |at: usize| unsafe { title.add(at).cast::<u32>() };
+        let first = |i: usize| 0x5A00_0000 | i as u32;
+        for i in 0..LEN / 4 {
+            // SAFETY: inside the allocation.
+            unsafe { dword(i * 4).write_volatile(first(i)) };
+        }
+        crate::shadow::register(0x53_5353, title as u64, LEN as u64);
+        let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
+        if !shadow.carded() {
+            eprintln!("queue2_tests: skipped, the copy is not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)");
+            return;
+        }
+        let pipeline = |source: &str| -> (ID3D12RootSignature, ID3D12PipelineState) {
+            let code = compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the test's shader");
+            // SAFETY: the shader's own root signature; plain creation.
+            unsafe {
+                let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("a root signature");
+                let pso = host
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .expect("a pipeline");
+                (root, pso)
+            }
+        };
+        let (some, copy) = (pipeline(SOME_BYTES), pipeline(COPY_PIECE));
+        // A list that refreshes the whole copy, declares `declared` written
+        // and runs `what` with `constants`, `groups` groups.
+        let record = |what: &(ID3D12RootSignature, ID3D12PipelineState), declared: usize, constants: [u32; 2], groups: u32| {
+            let list = host.new_list().expect("a host list");
+            shadow.refresh(&list, title as u64, LEN as u64);
+            shadow.gpu_writes(&list, (title as usize + declared) as u64, PIECE as u64);
+            // SAFETY: an open list; the copy's buffer, with unordered
+            // access; the shader's own root signature.
+            unsafe {
+                list.list.SetComputeRootSignature(&what.0);
+                list.list.SetPipelineState(&what.1);
+                list.list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                list.list.SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                list.list.Dispatch(groups, 1, 1);
+            }
+            list.close();
+            list
+        };
+        // How many steps keep the card busy for a second or so.
+        const TRIAL: u32 = 1 << 20;
+        let trial = record(&some, TRIAL_AT, [TRIAL_AT as u32, TRIAL], 1);
+        let timing = std::time::Instant::now();
+        host.execute(&[&trial]);
+        let took = timing.elapsed().as_secs_f64().max(1e-4);
+        let spin = (f64::from(TRIAL) * 1.5 / took).clamp(f64::from(TRIAL), 2.0e9) as u32;
+        let stale = || LATE_STATS[WHY_STALE].load(Ordering::Relaxed);
+        let scatters = || crate::shadow::SCATTER_STATS[4].load(Ordering::Relaxed);
+        let (stale_before, scatters_before) = (stale(), scatters());
+        // Flight A, on the card for a second or so.
+        let a = record(&some, P, [P as u32, spin], 1);
+        host.execute_own(&a);
+        // The title's bytes: one in each 8, byte 2 of its word (so byte 2
+        // of the shader's masked words, never a byte the shader stores).
+        let title_byte = |j: usize| 0x80 | (j & 0x7F) as u8;
+        for j in 0..TITLE_BYTES {
+            // SAFETY: inside the allocation.
+            unsafe { title.add(P + 8 * j + 2).write_volatile(title_byte(j)) };
+        }
+        let a_running = flying();
+        // Flight B: the copy refreshed under A, piece 20 copied to 30.
+        let b = record(&copy, Q, [P as u32, Q as u32], (PIECE / 4 / 64) as u32);
+        host.execute_own(&b);
+        let (stale_after, scatters_after) = (stale(), scatters());
+        settle_now(WHY_SYNC);
+        eprintln!(
+            "queue2_tests: VICTORY_MERGE_SCATTER {}: {} settles for title memory changed under shader writes, {} scatter passes; A in the air at B: {a_running}; {spin} steps",
+            crate::shadow::merge_scatter(),
+            stale_after - stale_before,
+            scatters_after - scatters_before
+        );
+        // What piece 20 must hold: the first bytes, the shader's, the title's.
+        let mut want: Vec<u8> = (P / 4..(P + PIECE) / 4).flat_map(|i| first(i).to_le_bytes()).collect();
+        for i in 0..64 {
+            want[64 * i + 1] = 0xC0 + i as u8;
+            want[64 * i + 36..64 * i + 40].copy_from_slice(&(0xBEEF_0000u32 | i as u32).to_le_bytes());
+        }
+        for j in 0..TITLE_BYTES {
+            want[8 * j + 2] = title_byte(j);
+        }
+        // SAFETY: inside the allocation.
+        let held = |at: usize| unsafe { std::slice::from_raw_parts(title.add(at), PIECE) }.to_vec();
+        let first_wrong = |got: &[u8]| got.iter().zip(&want).position(|(g, w)| g != w);
+        assert_eq!(first_wrong(&held(P)), None, "title memory of piece 20 (offset in it)");
+        assert_eq!(first_wrong(&held(Q)), None, "what flight B found on the card in piece 20 (offset in it)");
+        assert_eq!(first_wrong(&shadow.card_cpu_peek(P, P + PIECE)), None, "the copy's CPU side of piece 20 (offset in it)");
+        assert_eq!(first_wrong(&shadow.card_cpu_peek(Q, Q + PIECE)), None, "the copy's CPU side of piece 30 (offset in it)");
+        // Nothing else moved.
+        for i in (0..LEN / 4).filter(|&i| ![P, Q, TRIAL_AT].contains(&(i * 4 / PIECE * PIECE))) {
+            // SAFETY: inside the allocation.
+            assert_eq!(unsafe { dword(i * 4).read_volatile() }, first(i), "dword {i} of title memory changed");
+        }
+        if crate::shadow::merge_scatter() && a_running {
+            assert_eq!(stale_after, stale_before, "flights settled for title bytes the scatter pass should have taken");
+            assert_eq!(scatters_after - scatters_before, 1, "one scatter pass for the copy in B's submission");
+        }
+        drop((a, b, trial));
+    }
+
+    /// For the settle tests: 4 MB of write-watched "title memory" with a
+    /// copy in the card's memory, [`TWICE`]'s pipeline, and the steps that
+    /// keep the card busy about `seconds`. `None`: skipped (not the
+    /// software adapter, no flights sent ahead, or not in the card).
+    #[allow(clippy::type_complexity)]
+    fn settle_setup(
+        id: usize,
+        seconds: f64,
+    ) -> Option<(&'static Host, *mut u8, std::sync::Arc<crate::shadow::Shadow>, (ID3D12RootSignature, ID3D12PipelineState), u32)> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let host = host()?;
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software || !late() {
+            eprintln!("queue2_tests: skipped, not the software adapter or no flights sent ahead (VICTORY_D3D12_WARP=1, VICTORY_RELAY=2)");
+            return None;
+        }
+        const LEN: usize = 4 << 20;
+        // SAFETY: a plain allocation of our own.
+        let title = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as *mut u8;
+        assert!(!title.is_null());
+        for i in 0..LEN / 4 {
+            // SAFETY: inside the allocation.
+            unsafe { title.add(i * 4).cast::<u32>().write_volatile(0x5A00_0000 | i as u32) };
+        }
+        crate::shadow::register(id, title as u64, LEN as u64);
+        let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
+        if !shadow.carded() {
+            eprintln!("queue2_tests: skipped, the copy is not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)");
+            return None;
+        }
+        let code = compile(TWICE, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the test's shader");
+        // SAFETY: the shader's own root signature; plain creation.
+        let pipeline = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("a root signature");
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            (root, pso)
+        };
+        let setup = (host, title, shadow, pipeline, 0);
+        const TRIAL: u32 = 1 << 20;
+        let trial = settle_list(&setup, 40, 1, 2, TRIAL);
+        let timing = std::time::Instant::now();
+        host.execute(&[&trial]);
+        let took = timing.elapsed().as_secs_f64().max(1e-4);
+        let spin = (f64::from(TRIAL) * seconds / took).clamp(f64::from(TRIAL), 2.0e9) as u32;
+        Some((setup.0, setup.1, setup.2, setup.3, spin))
+    }
+
+    /// A list that refreshes piece `piece` of the settle tests' copy,
+    /// declares it written, and runs [`TWICE`] on its dword 256.
+    #[allow(clippy::type_complexity)]
+    fn settle_list(
+        setup: &(&'static Host, *mut u8, std::sync::Arc<crate::shadow::Shadow>, (ID3D12RootSignature, ID3D12PipelineState), u32),
+        piece: usize,
+        first: u32,
+        last: u32,
+        spin: u32,
+    ) -> HostList {
+        const PIECE: usize = 64 << 10;
+        let (host, title, shadow, (root, pso), _) = setup;
+        let list = host.new_list().expect("a host list");
+        shadow.refresh(&list, (*title as usize + piece * PIECE) as u64, PIECE as u64);
+        shadow.gpu_writes(&list, (*title as usize + piece * PIECE) as u64, PIECE as u64);
+        // SAFETY: an open list; the copy's buffer, with unordered access;
+        // the shader's own root signature.
+        unsafe {
+            list.list.SetComputeRootSignature(root);
+            list.list.SetPipelineState(pso);
+            let constants = [(piece * PIECE + 256) as u32, first, last, spin];
+            list.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.list.SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+        }
+        list.close();
+        list
+    }
+
+    /// `VICTORY_SETTLE_UNLOCKED=1`: flight A keeps the card busy for a
+    /// second or so; a title thread settles for its present; meanwhile the
+    /// submitting thread prepares and sends flight B. With the switch B goes
+    /// to the card while A is still on it (the settle waits without the
+    /// submission lock); either way the present's settle ends only once A
+    /// has landed (it was sent before), and A and B land in their order.
+    #[test]
+    fn warp_a_present_settle_lets_the_next_submission_be_prepared_and_sent() {
+        const PIECE: usize = 64 << 10;
+        const LEFT_A: u32 = 0x600D_000A;
+        const LEFT_B: u32 = 0x600D_000B;
+        let Some(setup) = settle_setup(0x54_5454, 1.0) else {
+            return;
+        };
+        let (host, title, spin) = (setup.0, setup.1 as usize, setup.4);
+        let dword = move |at: usize| unsafe { (title as *const u8).add(at).cast::<u32>().read_volatile() };
+        // SAFETY: a plain query.
+        let completed = || unsafe { host.fence.GetCompletedValue() };
+        let a = settle_list(&setup, 20, 0xDEAD_000A, LEFT_A, spin);
+        let number_a = host.execute_own(&a);
+        let fence_a = *host.submitted.lock().unwrap();
+        // The title thread's present.
+        let present = std::thread::spawn(move || {
+            settle_for_present();
+            (dword(20 * PIECE + 256), completed_value(), FINISHED.load(Ordering::Acquire))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // The submitting thread: B, prepared and sent behind A.
+        let b = settle_list(&setup, 21, 0xDEAD_000B, LEFT_B, 16);
+        let number_b = host.execute_own(&b);
+        let b_beside_a = completed() < fence_a;
+        let (seen_a, done_at_present, finished_at_present) = present.join().expect("the present's thread");
+        eprintln!(
+            "queue2_tests: VICTORY_SETTLE_UNLOCKED {}: B sent while A was on the card: {b_beside_a}; at the present's end A's dword {seen_a:#x}, the fence {done_at_present} (A's {fence_a}), flights landed to {finished_at_present} (A {number_a}, B {number_b})",
+            settle_unlocked_on()
+        );
+        assert_eq!(seen_a, LEFT_A, "the present's settle ended before flight A, sent before it, had landed");
+        assert!(done_at_present >= fence_a && finished_at_present >= number_a, "the present's settle ended before A");
+        if settle_unlocked_on() {
+            assert!(b_beside_a, "flight B waited for A: the present's settle held the submission lock while it waited");
+        }
+        settle_now(WHY_SYNC);
+        assert_eq!(FINISHED.load(Ordering::Acquire), number_b, "B landed last");
+        assert_eq!((dword(20 * PIECE + 256), dword(21 * PIECE + 256)), (LEFT_A, LEFT_B), "what A and B wrote");
+        assert_eq!((dword(20 * PIECE + 260), dword(21 * PIECE + 260)), (0, 0), "a half-way count");
+        drop((a, b));
+    }
+
+    /// The host fence's value now (for a thread of the test's).
+    fn completed_value() -> u64 {
+        // SAFETY: a plain query.
+        host().map_or(0, |h| unsafe { h.fence.GetCompletedValue() })
+    }
+
+    /// The settle when the card is done racing a submission (without the
+    /// relay that is [`late_helper`]'s, with it the relay's landing): flight
+    /// A keeps the card busy; B is sent meanwhile and is not held up by
+    /// the wait for A; both land, in order, with nothing settled by hand.
+    #[test]
+    fn warp_the_card_done_settle_racing_a_submission_lands_both_in_order() {
+        const PIECE: usize = 64 << 10;
+        const LEFT_A: u32 = 0x600D_001A;
+        const LEFT_B: u32 = 0x600D_001B;
+        let Some(setup) = settle_setup(0x55_5555, 0.5) else {
+            return;
+        };
+        let (host, title, spin) = (setup.0, setup.1 as usize, setup.4);
+        let dword = move |at: usize| unsafe { (title as *const u8).add(at).cast::<u32>().read_volatile() };
+        // SAFETY: a plain query.
+        let completed = || unsafe { host.fence.GetCompletedValue() };
+        let a = settle_list(&setup, 22, 0xDEAD_001A, LEFT_A, spin);
+        host.execute_own(&a);
+        let fence_a = *host.submitted.lock().unwrap();
+        // Let the settling thread begin its wait for A.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let b = settle_list(&setup, 23, 0xDEAD_001B, LEFT_B, 16);
+        let number_b = host.execute_own(&b);
+        let b_beside_a = completed() < fence_a;
+        // Landed by the threads of their own, not by a settle here.
+        let waiting = std::time::Instant::now();
+        while FINISHED.load(Ordering::Acquire) < number_b && waiting.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        eprintln!("queue2_tests: relay {}: B sent while A was on the card: {b_beside_a}", relay());
+        assert!(b_beside_a, "flight B waited for A's card-done settle");
+        assert!(FINISHED.load(Ordering::Acquire) >= number_b, "A and B did not land by themselves");
+        settle_now(WHY_SYNC);
+        assert_eq!((dword(22 * PIECE + 256), dword(23 * PIECE + 256)), (LEFT_A, LEFT_B), "what A and B wrote");
+        drop((a, b));
     }
 }
 
