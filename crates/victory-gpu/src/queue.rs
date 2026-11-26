@@ -84,6 +84,8 @@ struct Queued {
     number: u64,
     /// The plane's first resource (a reference of ours), or null.
     resource: usize,
+    /// The planes over it ([`Shown::over`]; references of ours).
+    over: Vec<(usize, Option<[i32; 4]>)>,
     /// When the title called it.
     at: std::time::Instant,
 }
@@ -578,19 +580,32 @@ pub(crate) fn wait_for_queued_present() {
 /// queue's line, and the submitting thread is woken. `resource` is the
 /// plane's first resource or null.
 #[cfg(windows)]
-fn queue_present(resource: This) {
-    if !resource.is_null() {
-        // Kept until the present has run: the title may let it go first.
-        object::add_ref(resource);
+fn queue_present(shown: Shown) {
+    // Kept until the present has run: the title may let them go first.
+    for resource in std::iter::once(shown.base).chain(shown.over.iter().map(|&(r, _)| r as This)) {
+        if !resource.is_null() {
+            object::add_ref(resource);
+        }
     }
-    enqueue_present(resource);
+    enqueue_present_over(shown);
     release_held(false);
 }
 
 /// [`queue_present`] but for the waking: the present before has run, then
 /// this one goes into every queue's line. Its number.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn enqueue_present(resource: This) -> u64 {
+    enqueue_present_over(Shown {
+        base: resource,
+        over: Vec::new(),
+    })
+}
+
+/// The present before has run, then this one, with the planes over its
+/// first, goes into every queue's line. Its number.
+#[cfg(windows)]
+fn enqueue_present_over(shown: Shown) -> u64 {
+    let resource = shown.base;
     {
         let presents = lock(&PRESENTS);
         let ahead = presents.done < presents.queued;
@@ -608,6 +623,7 @@ fn enqueue_present(resource: This) -> u64 {
         presents.pending = Some(Queued {
             number,
             resource: resource as usize,
+            over: shown.over,
             at: std::time::Instant::now(),
         });
         crate::frame::present_queued_in(crate::frame::begun());
@@ -672,16 +688,20 @@ fn run_present(number: u64) -> bool {
         queued
     };
     let resource = queued.as_ref().map_or(0, |q| q.resource) as This;
+    let over = queued.as_ref().map(|q| q.over.clone()).unwrap_or_default();
     if let Some(q) = &queued {
         PRESENT_STATS[2].fetch_add(q.at.elapsed().as_micros() as u64, Ordering::Relaxed);
         PRESENT_STATS[3].fetch_add(1, Ordering::Relaxed);
     }
     #[cfg(test)]
     tests::trace(format!("present {number}"));
-    present_now(resource);
-    if !resource.is_null() {
-        // Ours, taken in `queue_present`.
-        object::release_through_table(resource);
+    let shown = Shown { base: resource, over };
+    present_now(&shown);
+    // Ours, taken in `queue_present`.
+    for resource in std::iter::once(resource).chain(shown.over.iter().map(|&(r, _)| r as This)) {
+        if !resource.is_null() {
+            object::release_through_table(resource);
+        }
     }
     let mut presents = lock(&PRESENTS);
     presents.done = presents.done.max(number);
@@ -1144,12 +1164,161 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
 }
 
-/// The start of a present plane: frame token, then the plane's resources.
+/// A present plane (`D3D12XBOX_PRESENT_PLANE_PARAMETERS`, 48 bytes): frame
+/// token, the plane's resources, a source rectangle for each (or none:
+/// all of it), where each goes on the screen (normalized, or none: all of
+/// it), the colour space and flags. The planes of one present lie one
+/// after another.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+    source_rects: *const [i32; 4],
+    placement: *const u8,
+    color_space: u32,
+    flags: u32,
+}
+
+/// What a present shows: the first plane's first resource (null: nothing),
+/// and to draw over it, bottom first, the other resources of the planes
+/// with their source rectangles ([`present_planes`]).
+pub(crate) struct Shown {
+    pub(crate) base: This,
+    pub(crate) over: Vec<(usize, Option<[i32; 4]>)>,
+}
+
+/// Planes and resources a plane past which a present is not read: more
+/// than the console shows, and a bound on what a bad pointer would make
+/// us read.
+const MOST_PLANES: usize = 4;
+const MOST_RESOURCES: usize = 4;
+
+/// Whether `p` can be a pointer of the title's: not null, 8-byte aligned,
+/// in user space. A plane past the first one that does not pass is not
+/// read further (nothing but the present tells its layout).
+fn plausible<T>(p: *const T) -> bool {
+    let at = p as usize;
+    at != 0 && at.is_multiple_of(8) && at < 0x0000_8000_0000_0000
+}
+
+/// Whether a present shows every plane it is given, each over the one
+/// before (`VICTORY_PRESENT_PLANES=1`), rather than the first plane's first
+/// resource alone. The title draws its logos, start-up videos, loading
+/// screen and HUD into a 3840x2160 plane of their own (two textures, one a
+/// frame) over the 1920x1080 plane of the 3D picture: shown alone, that
+/// one is black until the world draws into it (run exp-boot2: 1,424 black
+/// frames, 66 s). The other planes are blended over it with premultiplied
+/// alpha, scaled to the whole screen (their placement is not read).
+pub(crate) fn present_planes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_PLANES").is_some_and(|v| v == "1"))
+}
+
+/// The resources present `planes` of `plane_parameters` shows ([`Shown`]);
+/// with `all` false, the first plane's first one alone.
+fn shown(planes: u32, plane_parameters: *const Plane, all: bool) -> Shown {
+    let mut shown = Shown {
+        base: std::ptr::null(),
+        over: Vec::new(),
+    };
+    if plane_parameters.is_null() {
+        return shown;
+    }
+    for index in 0..(planes as usize).min(if all { MOST_PLANES } else { 1 }) {
+        // SAFETY: the title passes `planes` plane descriptions.
+        let plane = unsafe { &*plane_parameters.add(index) };
+        if plane.resources.is_null()
+            || index > 0
+                && (!plausible(plane.resources)
+                    || plane.count as usize > MOST_RESOURCES
+                    || !plane.source_rects.is_null() && !plausible(plane.source_rects))
+        {
+            continue;
+        }
+        for at in 0..(plane.count as usize).min(if all { MOST_RESOURCES } else { 1 }) {
+            // SAFETY: the plane lists `count` resources, and as many source
+            // rectangles if it has any.
+            let (resource, rect) = unsafe {
+                (
+                    *plane.resources.add(at),
+                    (!plane.source_rects.is_null()).then(|| *plane.source_rects.add(at)),
+                )
+            };
+            if resource.is_null() || (index, at) != (0, 0) && !plausible(resource) {
+                continue;
+            }
+            if index == 0 && at == 0 {
+                shown.base = resource;
+            } else {
+                shown.over.push((resource as usize, rect));
+            }
+        }
+    }
+    shown
+}
+
+/// Diagnostics: a line for each new shape of the title's presents (how
+/// many planes, and the resources of each), up to 16: what the planes
+/// hold, to tell what [`present_planes`] would draw.
+#[cfg(windows)]
+fn note_planes(planes: u32, plane_parameters: *const Plane) {
+    static SEEN: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new(Vec::new());
+    if plane_parameters.is_null() || planes == 0 {
+        return;
+    }
+    let n = (planes as usize).min(MOST_PLANES);
+    // SAFETY: the title passes `planes` plane descriptions.
+    let each: Vec<&Plane> = (0..n).map(|i| unsafe { &*plane_parameters.add(i) }).collect();
+    let shape: Vec<u32> = std::iter::once(planes).chain(each.iter().map(|p| p.count)).collect();
+    {
+        let mut seen = lock(&SEEN);
+        if seen.contains(&shape) || seen.len() >= 16 {
+            return;
+        }
+        seen.push(shape);
+    }
+    let mut text = String::new();
+    for (index, plane) in each.iter().enumerate() {
+        use std::fmt::Write;
+        let _ = write!(
+            text,
+            "[plane {index}: token {:#x}, {} resources, colour space {}, flags {:#x}, placement {}",
+            plane.token,
+            plane.count,
+            plane.color_space,
+            plane.flags,
+            if plane.placement.is_null() { "none" } else { "given" },
+        );
+        let readable = index == 0
+            || plausible(plane.resources)
+                && plane.count as usize <= MOST_RESOURCES
+                && (plane.source_rects.is_null() || plausible(plane.source_rects));
+        if !plane.resources.is_null() && readable {
+            for at in 0..(plane.count as usize).min(MOST_RESOURCES) {
+                // SAFETY: as in `shown`.
+                let (resource, rect) = unsafe {
+                    (
+                        *plane.resources.add(at),
+                        (!plane.source_rects.is_null()).then(|| *plane.source_rects.add(at)),
+                    )
+                };
+                let ours = (index, at) == (0, 0) || plausible(resource);
+                let size = ours.then(|| crate::resource::host_resource(resource)).flatten().map(|t| {
+                    // SAFETY: a live resource.
+                    let d = unsafe { t.GetDesc() };
+                    format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
+                });
+                let _ = write!(text, "; {resource:?} {} source {rect:?}", size.as_deref().unwrap_or("not ours"));
+            }
+        }
+        text.push(']');
+    }
+    tracing::info!(
+        planes,
+        shown = if present_planes() { "every plane, each over the one before" } else { "the first plane's first resource alone (VICTORY_PRESENT_PLANES=1: every plane)" },
+        "a present of a new shape: {text}"
+    );
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -1340,8 +1509,11 @@ extern "system" fn present(
     // Queued behind the frame's submissions, run by our thread once they
     // are sent; the title goes on (`VICTORY_PRESENT_QUEUED=1`).
     #[cfg(windows)]
+    note_planes(planes, plane_parameters);
+    let shown = shown(planes, plane_parameters, present_planes());
+    #[cfg(windows)]
     if present_queued() && crate::host::host().is_some() {
-        queue_present(plane_resource(planes, plane_parameters));
+        queue_present(shown);
         return S_OK;
     }
     // Submissions sent to the card and not waited for are settled first,
@@ -1365,29 +1537,16 @@ extern "system" fn present(
     // its fence: a wait is not kept across frames.
     #[cfg(windows)]
     release_held(forces());
-    present_now(plane_resource(planes, plane_parameters));
+    present_now(&shown);
     S_OK
 }
 
-/// The resource a present shows: the first plane's first, or null.
-fn plane_resource(planes: u32, plane_parameters: *const Plane) -> This {
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-    {
-        // SAFETY: the plane lists `count` resources.
-        unsafe { *plane.resources }
-    } else {
-        std::ptr::null()
-    }
-}
-
 /// What a present does once the queues have run what was given before it:
-/// counts the frame and shows `resource` (null: nothing). On the title's
-/// thread, or with [`present_queued`] on the thread that runs the lines.
-fn present_now(resource: This) {
+/// counts the frame and shows what `shown` names (a null base: nothing).
+/// On the title's thread, or with [`present_queued`] on the thread that
+/// runs the lines.
+fn present_now(shown: &Shown) {
+    let resource = shown.base;
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1430,9 +1589,26 @@ fn present_now(resource: This) {
         && let Some(host) = crate::host::host()
     {
         const COPY_SOURCE: u32 = 0x800;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
-        let shown = host.present(texture, state, frame);
+        // The planes over it, each in the state it was in (our list puts
+        // it back).
+        let over: Vec<crate::host::Over> = shown
+            .over
+            .iter()
+            .filter(|&&(over, _)| over as This != resource)
+            .filter_map(|&(over, rect)| {
+                let texture = crate::resource::host_resource(over as This)?;
+                let state = crate::resource::host_transition(over as This, PIXEL_SHADER_RESOURCE)
+                    .map_or(PIXEL_SHADER_RESOURCE, |(_, before)| before);
+                Some(crate::host::Over { resource: over, texture, state, rect })
+            })
+            .collect();
+        let shown = host.present(texture, state, &over, frame);
+        for over in &over {
+            crate::resource::host_transition(over.resource as This, over.state);
+        }
         crate::resource::host_transition(resource, state);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, state, shown);
@@ -1916,5 +2092,65 @@ pub(crate) mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+}
+
+/// How a present's planes are read ([`shown`]).
+#[cfg(test)]
+mod plane_tests {
+    use super::*;
+
+    fn plane(token: u64, resources: &[This], rects: Option<&[[i32; 4]]>) -> Plane {
+        Plane {
+            token,
+            count: resources.len() as u32,
+            resources: resources.as_ptr(),
+            source_rects: rects.map_or(std::ptr::null(), |r| r.as_ptr()),
+            placement: std::ptr::null(),
+            color_space: 0,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn a_plane_description_is_the_consoles_48_bytes() {
+        assert_eq!(std::mem::size_of::<Plane>(), 48);
+        assert_eq!(std::mem::offset_of!(Plane, resources), 16);
+        assert_eq!(std::mem::offset_of!(Plane, source_rects), 24);
+        assert_eq!(std::mem::offset_of!(Plane, placement), 32);
+        assert_eq!(std::mem::offset_of!(Plane, flags), 44);
+    }
+
+    #[test]
+    fn the_first_planes_first_resource_is_the_base_and_the_rest_go_over_it() {
+        let world = 0x1e68_0b21_280usize as This;
+        let (ui_a, ui_b) = (0x1e68_0b21_1b0usize as This, 0x1e68_0b1f_6e0usize as This);
+        let first = [world];
+        let second = [ui_a, ui_b];
+        let rects = [[0, 0, 3840, 2160], [0, 0, 1920, 1080]];
+        let planes = [plane(7, &first, None), plane(7, &second, Some(&rects))];
+        let all = shown(2, planes.as_ptr(), true);
+        assert_eq!(all.base, world);
+        assert_eq!(all.over, vec![(ui_a as usize, Some(rects[0])), (ui_b as usize, Some(rects[1]))]);
+        // Without the switch: the first plane's first resource alone, as
+        // before.
+        let one = shown(2, planes.as_ptr(), false);
+        assert_eq!(one.base, world);
+        assert!(one.over.is_empty());
+    }
+
+    #[test]
+    fn a_plane_that_cannot_be_the_titles_is_not_read() {
+        let world = 0x1000usize as This;
+        let first = [world];
+        let odd = [0x1003usize as This];
+        let many = [0x2000usize as This; 9];
+        let planes = [plane(1, &first, None), plane(1, &odd, None), plane(1, &many, None)];
+        let all = shown(3, planes.as_ptr(), true);
+        assert_eq!(all.base, world);
+        assert!(all.over.is_empty(), "{:?}", all.over);
+        // No planes, or none given: nothing.
+        assert!(shown(0, planes.as_ptr(), true).base.is_null());
+        assert!(shown(2, std::ptr::null(), true).base.is_null());
     }
 }
