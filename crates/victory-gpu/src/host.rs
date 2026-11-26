@@ -8198,6 +8198,9 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    /// The last present, and frames of a second or more since the start.
+    presented: std::time::Instant,
+    long_frames: u32,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -8212,6 +8215,8 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            presented: now,
+            long_frames: 0,
             caption: None,
         }
     }
@@ -8222,6 +8227,17 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        // A frame of a second or more is said on its own: the 5-second lines
+        // average it away (the start-up measurements count these).
+        let gap = std::mem::replace(&mut self.presented, std::time::Instant::now()).elapsed();
+        if gap >= std::time::Duration::from_secs(1) {
+            self.long_frames += 1;
+            tracing::info!(
+                "a frame of a second or more: {} ms from the present before it ({} such frames since the start)",
+                gap.as_millis(),
+                self.long_frames
+            );
+        }
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {

@@ -145,7 +145,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file });
+    let files = Files::new(file, Io::chosen());
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
     WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
     put(out, file)
 }
@@ -259,7 +260,152 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
-    file: std::fs::File,
+    files: Files,
+}
+
+/// How the workers read files (`VICTORY_DSTORAGE_IO`), after avatarmanz's
+/// fbc1830. The host does the reads of one synchronous handle one after the
+/// other, so sixteen workers on one handle read one at a time: 48 KiB at
+/// random from the title's level package gave 185 MB/s through one handle
+/// and 990 MB/s through one per worker (their 7900 XTX machine, NVMe).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Io {
+    /// `one` (the default): every worker through the handle the title
+    /// opened, as before.
+    One,
+    /// `handles`: a handle of its own for each worker, opened again from
+    /// the title's on the worker's first read of the file.
+    Handles,
+    /// `overlapped`: one more handle, opened for overlapped reads, which
+    /// the host runs side by side; each worker waits for its own.
+    Overlapped,
+}
+
+impl Io {
+    fn chosen() -> Io {
+        static CHOSEN: OnceLock<Io> = OnceLock::new();
+        *CHOSEN.get_or_init(|| {
+            let io = match std::env::var("VICTORY_DSTORAGE_IO").as_deref().map(str::trim) {
+                Ok("handles") => Io::Handles,
+                Ok("overlapped") => Io::Overlapped,
+                _ => Io::One,
+            };
+            tracing::info!(?io, "dstorage: how files are read (VICTORY_DSTORAGE_IO=one|handles|overlapped)");
+            io
+        })
+    }
+}
+
+/// A file as the workers read it: the handle the title opened, and those
+/// opened again from it when a worker first reads.
+struct Files {
+    first: std::fs::File,
+    others: Box<[OnceLock<Option<std::fs::File>>]>,
+    io: Io,
+}
+
+impl Files {
+    fn new(first: std::fs::File, io: Io) -> Files {
+        let others = match io {
+            Io::One => 0,
+            Io::Overlapped => 1,
+            Io::Handles => workers(),
+        };
+        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+    }
+
+    /// Reads at `offset`, as [`FileExt::seek_read`].
+    fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+        let flags = if self.io == Io::Overlapped { FILE_FLAG_OVERLAPPED } else { 0 };
+        let other = match self.others.len() {
+            0 => None,
+            n => self.others[this_thread() % n].get_or_init(|| reopen(&self.first, flags)).as_ref(),
+        };
+        match (other, self.io) {
+            (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
+            (file, _) => file.unwrap_or(&self.first).seek_read(out, offset),
+        }
+    }
+}
+
+/// The number of DirectStorage workers: one per logical processor.
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
+/// A number for this thread: 0 for the first that asks, and so on (the
+/// workers are the only threads that read).
+fn this_thread() -> usize {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    thread_local! {
+        static NUMBER: usize = NEXT.fetch_add(1, Ordering::Relaxed) as usize;
+    }
+    NUMBER.with(|n| *n)
+}
+
+/// Another handle to `file`, for reading; `None` if the host gives none
+/// (the first one is used then).
+fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+    // SAFETY: a file we hold open.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, flags) };
+    if handle == INVALID_HANDLE_VALUE {
+        tracing::warn!(error = %std::io::Error::last_os_error(), flags, "dstorage: a file could not be opened again");
+        return None;
+    }
+    // SAFETY: a handle just opened, ours alone.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// A read through a handle opened for overlapped reads, waited for.
+fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    /// Set when this thread's read is done.
+    struct Event(HANDLE);
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // SAFETY: our own event.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    thread_local! {
+        static DONE: Event =
+            // SAFETY: a plain manual-reset event.
+            Event(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+    }
+    DONE.with(|done| {
+        if done.0.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut overlapped = OVERLAPPED { hEvent: done.0, ..Default::default() };
+        overlapped.Anonymous.Anonymous.Offset = offset as u32;
+        overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        let len = out.len().min(1 << 30) as u32;
+        let mut n = 0;
+        // SAFETY: `out` and `overlapped` stay until the read is done, which
+        // is waited for below.
+        let mut read = unsafe {
+            ReadFile(file.as_raw_handle(), out.as_mut_ptr(), len, std::ptr::null_mut(), &mut overlapped)
+        } != 0;
+        let mut error = std::io::Error::last_os_error();
+        if read || error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+            // SAFETY: as above.
+            read = unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut n, 1) } != 0;
+            error = std::io::Error::last_os_error();
+        }
+        match error.raw_os_error() {
+            _ if read => Ok(n as usize),
+            Some(code) if code == ERROR_HANDLE_EOF as i32 => Ok(0),
+            _ => Err(error),
+        }
+    })
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -422,8 +568,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let started = (0..workers)
+        let started = (0..workers())
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
@@ -526,7 +671,13 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            // Since the start: requests and bytes (the boot's reading, for
+            // the start-up measurements).
+            static TOTAL: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+            let total_requests = TOTAL[0].fetch_add(*requests, Ordering::Relaxed) + *requests;
+            let total_mb = (TOTAL[1].fetch_add(*bytes, Ordering::Relaxed) + *bytes) / 1_000_000;
+            // Once every 5 s that something was read: info, not debug.
+            tracing::info!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
@@ -535,6 +686,8 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                total_requests,
+                total_mb,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -797,6 +950,18 @@ fn queue(this: QueueRef, command: Command) {
         if lane.entries() + 1 < lane.capacity.max(2) {
             break;
         }
+        // Full of commands nobody submitted, and nothing of it running to
+        // make room: it submits itself, or the title would wait forever.
+        if !lane.unsubmitted.is_empty() && lane.reads.is_empty() && lane.running.is_empty() {
+            tracing::info!(
+                queue = id,
+                commands = lane.unsubmitted.len(),
+                "dstorage: a queue full of commands that are not submitted submits itself"
+            );
+            lanes.submit(id);
+            scheduler.work.notify_all();
+            continue;
+        }
         lanes = scheduler
             .finished
             .wait(lanes)
@@ -806,10 +971,29 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     lane.unsubmitted.push(command);
-    if lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
+    if !at_submit() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id);
         scheduler.work.notify_all();
     }
+}
+
+/// Whether a queue's requests start only at the title's submit (or when it
+/// is full), not once half of it is enqueued (`VICTORY_DSTORAGE_AT_SUBMIT=1`;
+/// off: at half, as before). Origin's eddde73 and avatarmanz's 68e10e5: the
+/// title fills in the page lists of a batch (its physical-page
+/// destinations) in its own submit path, right before our `submit`; its
+/// batches (up to 4,095 requests) pass half of its queues (2,079 of 4,159)
+/// three or four times a load, and the reads started at half found page 0
+/// (failed or retried, see `into_destination`) or the page numbers an
+/// earlier batch left there: somebody else's memory, written silently
+/// (origin: 33 failed page writes a run before, 0 after).
+fn at_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_AT_SUBMIT").is_some_and(|v| v == "1");
+        tracing::info!(on, "dstorage: requests start at the title's submit (VICTORY_DSTORAGE_AT_SUBMIT=1), not at half a queue");
+        on
+    })
 }
 
 extern "system" fn submit(this: QueueRef) {
@@ -1021,16 +1205,16 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
+    let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
-        .file;
+        .files;
     let started = std::time::Instant::now();
     let mut done = 0;
     let result = loop {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match files.read_at(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
@@ -1430,6 +1614,39 @@ mod tests {
     }
 
     /// Lanes without workers: what `start` picks, and when statuses land.
+    /// Every way of reading a file gives its bytes, also past its end, from
+    /// threads that share the file.
+    #[test]
+    fn every_way_of_reading_gives_the_same_bytes() {
+        let plain = pattern(300_001);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        std::fs::write(&path, &plain).unwrap();
+        for mode in [Io::One, Io::Handles, Io::Overlapped] {
+            let file = Files::new(std::fs::File::open(&path).unwrap(), mode);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        for (at, len) in [(0, 4096), (1, 100), (4095, 2), (8192, 200_000), (12_345, 250_000), (299_990, 11)] {
+                            let mut out = vec![0u8; len];
+                            let mut done = 0;
+                            while done < len {
+                                let n = file.read_at(&mut out[done..], (at + done) as u64).unwrap();
+                                assert_ne!(n, 0, "{mode:?} {at} {len}");
+                                done += n;
+                            }
+                            assert!(out == plain[at..at + len], "{mode:?} {at} {len}");
+                        }
+                        let mut out = [0u8; 16];
+                        assert_eq!(file.read_at(&mut out, 299_999).unwrap(), 2, "{mode:?}");
+                        assert_eq!(file.read_at(&mut out, 300_001).unwrap(), 0, "{mode:?}");
+                        assert_eq!(file.read_at(&mut out, 400_000).unwrap(), 0, "{mode:?}");
+                    });
+                }
+            });
+        }
+    }
+
     fn lanes(staging: u64) -> Lanes {
         Lanes {
             lanes: HashMap::new(),
