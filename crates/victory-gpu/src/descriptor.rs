@@ -246,9 +246,16 @@ pub(crate) fn sync_heaps() {
         return;
     }
     let started = std::time::Instant::now();
-    let (mut pages, mut looked, mut mirrored) = (0u64, 0u64, 0u64);
+    let (mut pages, mut looked, mut mirrored, mut later) = (0u64, 0u64, 0u64, 0u64);
     let mut page_bytes: Vec<u8> = Vec::new();
     let batch = heap_sync_batch();
+    // `VICTORY_HEAP_SYNC_DRAWS=1` (`host::heap_sync_draws`): new records of
+    // draws' tables left to the draws, new buffer and placed-texture records
+    // waiting for one first.
+    let draws = host::heap_sync_draws();
+    let frame = crate::frame::current();
+    let mut due: Vec<(u32, u64, std::ops::Range<usize>)> = Vec::new();
+    let mut wait: Vec<u32> = Vec::new();
     // A page's slots, for `HostHeap::mirror_copied_page`: index, handle,
     // where the record is in `page_bytes`.
     let mut page_slots: Vec<(u32, u64, std::ops::Range<usize>)> = Vec::new();
@@ -265,6 +272,25 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
+        // The new records of some frames ago that no draw read through a
+        // table since: a shader may pick them by index.
+        if draws {
+            for index in host.copied_before(frame) {
+                if host.copied_left(index, frame) {
+                    host::COPIED_TABLED.fetch_add(1, Relaxed);
+                    continue;
+                }
+                let handle = start + u64::from(index) * step;
+                // `mirror` reads the record in place: not on a page the
+                // title unmapped since (read through the kernel first).
+                let mut probe = [0u8; 12];
+                if !crate::host::read_into_unless_failed(handle as *const u8, &mut probe) {
+                    continue;
+                }
+                host.mirror(index, handle, false);
+                mirrored += 1;
+            }
+        }
         for (range_from, range_end) in written.take(start as usize, end as usize) {
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
@@ -295,6 +321,12 @@ pub(crate) fn sync_heaps() {
                             page_slots.push((index as u32, handle, at..at + step as usize));
                             continue;
                         }
+                        if draws {
+                            if host.copied_new(index as u32, record) {
+                                due.push((index as u32, handle, at..at + step as usize));
+                            }
+                            continue;
+                        }
                         // Only a record that is not the one last seen there
                         // (`HostHeap::mirror_copied`).
                         if host.mirror_copied(index as u32, handle, record) {
@@ -302,41 +334,70 @@ pub(crate) fn sync_heaps() {
                         }
                     }
                     // The page's slots together (`VICTORY_HEAP_SYNC_BATCH`).
-                    if batch {
+                    if batch && draws {
+                        host.copied_new_page(&page_slots, &page_bytes, &mut due);
+                    } else if batch {
                         mirrored += host.mirror_copied_page(&page_slots, &page_bytes);
+                    }
+                    for (index, handle, at) in due.drain(..) {
+                        let word = |n: usize| {
+                            page_bytes
+                                .get(at.start + 4 * n..at.start + 4 * n + 4)
+                                .and_then(|b| b.try_into().ok())
+                                .map_or(0, u32::from_le_bytes)
+                        };
+                        // Buffer views and placed textures get no host slot
+                        // from this anyway, they wait for a draw or a pass:
+                        // noted some frames on, unless a draw's table turns
+                        // out to hold them (`HostHeap::copied_wait`).
+                        if !heap.samplers() && word(0) == VIEW_TAG && matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) {
+                            wait.push(index);
+                            later += 1;
+                            continue;
+                        }
+                        host.mirror(index, handle, false);
+                        mirrored += 1;
                     }
                 }
                 page += crate::watch::PAGE;
             }
         }
+        if !wait.is_empty() {
+            host.copied_wait(frame, std::mem::take(&mut wait));
+        }
     }
     drop(heaps);
-    for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, started.elapsed().as_micros() as u64]) {
+    let micros = started.elapsed().as_micros() as u64;
+    for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, micros, later]) {
         count.fetch_add(n, Relaxed);
     }
 }
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was
-/// not the one last seen (mirrored), and the microseconds it took.
+/// not the one last seen (mirrored), the microseconds it took, and new
+/// records that waited for a draw first (`VICTORY_HEAP_SYNC_DRAWS=1`).
 #[cfg(windows)]
-pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// With the frame line: what [`sync_heaps`] did per frame over `frames`.
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
-    let [pages, looked, mirrored, micros] = [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [pages, looked, mirrored, micros, later] =
+        [0, 1, 2, 3, 4].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if pages == 0 {
         return;
     }
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
-         {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.0} left to the \n         draws that read them through tables (VICTORY_HEAP_SYNC_TABLES=1 mirrors those too), {:.2} ms",
+         {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.0} left to the \n         draws that read them through tables (VICTORY_HEAP_SYNC_TABLES=1 mirrors those too), {:.1} that waited for a \
+         draw first (VICTORY_HEAP_SYNC_DRAWS=1), {:.2} ms",
         pages as f64 / frames,
         looked as f64 / frames,
         mirrored as f64 / frames,
         host::COPIED_TABLED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames,
+        later as f64 / frames,
         micros as f64 / 1000.0 / frames
     );
 }

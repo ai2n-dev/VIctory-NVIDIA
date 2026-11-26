@@ -46,11 +46,20 @@ pub(crate) struct HostHeap {
     /// records copied in as bytes last looked at it
     /// ([`HostHeap::mirror_copied`]; 0: never looked at). Made on first use.
     copied: Mutex<Vec<u64>>,
+    /// New records copied in as bytes that wait for a draw that may read
+    /// them through a table, by the frame they were found in
+    /// ([`HostHeap::copied_wait`]; `VICTORY_HEAP_SYNC_DRAWS=1`).
+    waiting: Mutex<std::collections::VecDeque<(u64, Vec<u32>)>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Mutex<Vec<Option<ID3D12Resource>>>,
+    ///
+    /// A lock for each slot: one for the heap was what the recording threads
+    /// waited for most (5.6 % of their time on avatarmanz's profile waits-1:
+    /// each descriptor made for a draw takes it, and lets go of what the slot
+    /// held under it). From avatarmanz a1bdba4.
+    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -501,6 +510,39 @@ const TABLED_GRACE: u64 = 8;
 
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
+
+/// Frames for which a record copied into a slot a draw read through a
+/// table is left to such a draw ([`HostHeap::copied_tabled`]).
+const COPIED_FRAMES: u32 = 8;
+
+/// Frames a new buffer or placed-texture record copied into any other slot
+/// waits for such a draw, before it is taken for one shaders pick by index
+/// ([`HostHeap::copied_wait`]).
+const COPIED_GRACE: u64 = 4;
+
+/// Whether the pass over records copied in as bytes leaves the records of
+/// draws' tables to the draws (`VICTORY_HEAP_SYNC_DRAWS=1`; off by
+/// default; `VICTORY_HEAP_SYNC=all` keeps it off). From avatarmanz 1f1a433,
+/// their biggest single gain (280 to ~124 ms a frame on a 7900 XTX).
+///
+/// The title builds each draw's tables in its heap by copying records
+/// there as bytes: 60,000 to 210,000 a frame in its world (their session
+/// play-1125-0127), 0.9 microseconds each on the submitting thread and 1.4
+/// more in the buffer pass they were all handed to, and the draws make what
+/// they read of them anyway (`draw.rs` `tables`). With it: every slot of a
+/// table a draw binds counts as the table's, not only its texture views
+/// ([`HostHeap::slot_tabled`]); new buffer and placed-texture records wait
+/// [`COPIED_GRACE`] frames for such a draw before they are mirrored as
+/// slots shaders pick by index; and the pass over buffer views leaves
+/// tables' slots alone. Not exact: a shader that picks such a slot by index
+/// sees it a few frames late.
+pub(crate) fn heap_sync_draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_HEAP_SYNC_DRAWS").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "all")
+    })
+}
 
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
@@ -993,7 +1035,8 @@ impl HostHeap {
             made: Mutex::new(vec![0; count as usize]),
             published: fast.then(|| (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()),
             copied: Mutex::new(Vec::new()),
-            kept: Mutex::new(vec![None; (count + extra) as usize]),
+            waiting: Mutex::default(),
+            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; DYNAMIC as usize])),
             free: std::sync::atomic::AtomicU32::new(DYNAMIC),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -1341,13 +1384,7 @@ impl HostHeap {
         // made anew here, with the card full. `made` first, then `kept`,
         // as `mirror` takes them.
         let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        made.get(index as usize).is_some_and(|&made| made != 0 && made == key)
-            && self
-                .kept
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(index as usize)
-                .is_some_and(Option::is_some)
+        made.get(index as usize).is_some_and(|&made| made != 0 && made == key) && self.kept_in(index).is_some()
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -1486,6 +1523,52 @@ impl HostHeap {
     /// pass would have, for a shader that picks it by index all the same.
     pub(crate) fn texture_slot_tabled(&self, index: u32, read: bool) {
         self.tabled_in(index, read, crate::frame::current());
+    }
+
+    /// Title slot `index` lies in a table a draw reads or had made afresh:
+    /// what it holds is the draw's to make ([`HostHeap::copied_tabled`];
+    /// [`heap_sync_draws`]).
+    pub(crate) fn slot_tabled(&self, index: u32) {
+        self.tabled_in(index, false, crate::frame::current());
+    }
+
+    /// Whether a draw read title slot `index` through a table within the
+    /// last [`COPIED_FRAMES`] frames before `frame`: what it holds is such
+    /// a draw's to make (never without [`heap_sync_draws`]).
+    pub(crate) fn copied_tabled(&self, index: u32, frame: u64) -> bool {
+        if !heap_sync_draws() {
+            return false;
+        }
+        let stamp = self.tabled_stamp(index) & !TABLED_READ;
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        stamp != 0 && now.wrapping_sub(stamp) & !TABLED_READ <= COPIED_FRAMES
+    }
+
+    /// Whether the pass over records copied in as bytes leaves title slot
+    /// `index` to its draws at `frame` (as [`HostHeap::mirror_copied`]
+    /// does, or [`HostHeap::copied_tabled`]).
+    pub(crate) fn copied_left(&self, index: u32, frame: u64) -> bool {
+        (!sync_tables() && self.tabled_lately(index, frame)) || self.copied_tabled(index, frame)
+    }
+
+    /// New records the title copied into slots `slots` in `frame` wait for
+    /// a draw that may read them through a table ([`heap_sync_draws`]).
+    pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, slots));
+    }
+
+    /// The slots that have waited [`COPIED_GRACE`] frames at `frame`
+    /// ([`HostHeap::copied_wait`]), each once, in order.
+    pub(crate) fn copied_before(&self, frame: u64) -> Vec<u32> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
+            out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
+        }
+        drop(waiting);
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
@@ -1705,24 +1788,31 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = kept.get_mut(index as usize) else {
+        let Some(slot) = self.kept.get(index as usize) else {
             return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            // The same again: nothing to retire.
+            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
-        // this slot.
-        let Some(old) = std::mem::replace(slot, resource) else {
-            return;
-        };
-        // `VICTORY_RECORD_FAST`: retired after the lock (which every made
-        // slot takes; a retirement may release the resource there and
-        // then, or take the list of retired objects): retired a little
-        // later, so held for the submissions running then, which are as
-        // many or more.
-        if crate::descriptor::record_fast() {
-            drop(kept);
+        // this slot. Retired after the slot's lock (a retirement may release
+        // the resource there and then, or take the list of retired
+        // objects): a little later, so held for the submissions running
+        // then, which are as many or more (as `VICTORY_RECORD_FAST` did it).
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
         }
-        crate::host::retire(old);
+    }
+
+    /// What slot `index` views.
+    fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -1865,6 +1955,17 @@ impl HostHeap {
     /// kernel, which fails on a page the title unmapped meanwhile where a
     /// read in place would fault: the title unmaps heap pages too).
     pub(crate) fn mirror_copied(&self, index: u32, handle: u64, record: &[u8]) -> bool {
+        if !self.copied_new(index, record) {
+            return false;
+        }
+        self.mirror(index, handle, false);
+        true
+    }
+
+    /// [`HostHeap::mirror_copied`] without the mirroring: whether the
+    /// record is to be mirrored (not left to its draws, and not the one
+    /// last seen there, which it now is).
+    pub(crate) fn copied_new(&self, index: u32, record: &[u8]) -> bool {
         if index >= self.count {
             return false;
         }
@@ -1878,7 +1979,9 @@ impl HostHeap {
         // made and brought up to date once more by the pass over buffer
         // views (some 50 ms a frame). `VICTORY_HEAP_SYNC_TABLES=1`: they
         // are mirrored too, as in run 200.
-        if !sync_tables() && self.tabled_lately(index, crate::frame::current()) {
+        // (`copied_left`: also the slots of any table a draw read lately,
+        // with `VICTORY_HEAP_SYNC_DRAWS=1`.)
+        if self.copied_left(index, crate::frame::current()) {
             COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
@@ -1902,7 +2005,6 @@ impl HostHeap {
             }
             *last = print;
         }
-        self.mirror(index, handle, false);
         true
     }
 
@@ -1914,15 +2016,32 @@ impl HostHeap {
     /// touches no fingerprint and no table stamp, so each slot is judged as
     /// one by one. Returns how many were mirrored.
     pub(crate) fn mirror_copied_page(&self, slots: &[(u32, u64, std::ops::Range<usize>)], bytes: &[u8]) -> u64 {
+        let mut due = Vec::new();
+        self.copied_new_page(slots, bytes, &mut due);
+        for &(index, handle, _) in &due {
+            self.mirror(index, handle, false);
+        }
+        due.len() as u64
+    }
+
+    /// [`HostHeap::mirror_copied_page`] without the mirroring: the slots to
+    /// be mirrored, in order, go to `due` (as [`HostHeap::copied_new`]).
+    pub(crate) fn copied_new_page(
+        &self,
+        slots: &[(u32, u64, std::ops::Range<usize>)],
+        bytes: &[u8],
+        due: &mut Vec<(u32, u64, std::ops::Range<usize>)>,
+    ) {
         // The slots left to their draws first (as `mirror_copied` leaves
         // them), outside the lock.
+        let frame = crate::frame::current();
         let looked: Vec<&(u32, u64, std::ops::Range<usize>)> = slots
             .iter()
             .filter(|(index, _, _)| {
                 if *index >= self.count {
                     return false;
                 }
-                if !sync_tables() && self.tabled_lately(*index, crate::frame::current()) {
+                if self.copied_left(*index, frame) {
                     COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return false;
                 }
@@ -1930,9 +2049,8 @@ impl HostHeap {
             })
             .collect();
         if looked.is_empty() {
-            return 0;
+            return;
         }
-        let mut due: Vec<(u32, u64)> = Vec::with_capacity(looked.len());
         {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             if copied.is_empty() {
@@ -1950,13 +2068,9 @@ impl HostHeap {
                     continue;
                 }
                 *last = print;
-                due.push((*index, *handle));
+                due.push((*index, *handle, at.clone()));
             }
         }
-        for &(index, handle) in &due {
-            self.mirror(index, handle, false);
-        }
-        due.len() as u64
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -2116,9 +2230,8 @@ impl HostHeap {
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        let shown = kept.get(index as usize)?.as_ref()?;
-        Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
+        let shown = self.kept_in(index)?;
+        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
     }
 
     /// What the queue of textures picked by index knows of title slot
@@ -2541,8 +2654,7 @@ fn buffer_srv(
     }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    let width = shadow.width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -2644,8 +2756,7 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null, runs 15 and 16.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    let width = shadow.width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
