@@ -3,12 +3,23 @@
 //!
 //! One export is put between the title and the library ([`interpose`]):
 //! `BinkOpenWithOptions`, which opens a video. Each open is logged with the
-//! video's size, frames and length. With `VICTORY_SKIP_INTRO=1` a video
-//! opened in the first seconds after the title starts (the start-up
-//! logos and videos: `VICTORY_SKIP_INTRO_SECS`, 90 by default) is made one
-//! frame long, so the title takes it as over after its first frame and
-//! goes straight on. The prologue's cinematic is drawn by the engine (3D),
-//! not by this library, and is not touched; nor is any video opened later.
+//! video's size, frames and length. With `VICTORY_SKIP_INTRO=1` a whole
+//! screen video (1920x1080 or more) opened in the first seconds after the
+//! title starts (`VICTORY_SKIP_INTRO_SECS`, 20 by default: the four
+//! 3840x2160 start-up logos, 450 frames at 30 a second, open at 7-9 s) is
+//! made one frame long: the title copies the frame count at the open
+//! (title+0x442ec44: `mov eax,[bink+8]; mov [movie+0x208],eax`) and decodes
+//! only while the library's last decoded frame (`bink+0x10`) is below it
+//! (title+0x2ef22c), so the video decodes its first frame and no more.
+//!
+//! That does not bring the world sooner: in runs exp-pl and exp-skip it
+//! came at 63 and 62 s with the logos played or not. How long the start
+//! takes is set elsewhere, by the loading behind the logos (with the
+//! switch the next videos opened at 24 and 46 s instead of 15 and 53 s, so
+//! the order of the screens moved, and the world did not). The small
+//! 512x512 videos opened beside them (interface pieces), the loading
+//! screen's and every later one are not touched; nor is the prologue's
+//! cinematic, which the engine draws (3D).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,7 +47,7 @@ pub fn interpose(dll: &str, symbol: &str, real: usize) -> Option<usize> {
             BOUND.get_or_init(std::time::Instant::now);
             tracing::info!(
                 skip = skip_window().map(|w| w.as_secs()),
-                "the title's video opens go through us (VICTORY_SKIP_INTRO=1: videos opened in the first seconds end after one frame)"
+                "the title's video opens go through us (VICTORY_SKIP_INTRO=1: whole-screen videos opened in the first seconds decode one frame)"
             );
             Some(open_with_options as OpenWithOptions as usize)
         }
@@ -45,21 +56,26 @@ pub fn interpose(dll: &str, symbol: &str, real: usize) -> Option<usize> {
 }
 
 /// With `VICTORY_SKIP_INTRO=1`: how long after the start a video opened
-/// counts as a start-up one (`VICTORY_SKIP_INTRO_SECS`, 90 s by default:
-/// the logos and videos end in the first 66 s, and the title's first
-/// video of its own choosing comes minutes later).
+/// counts as a start-up one (`VICTORY_SKIP_INTRO_SECS`, 20 s by default:
+/// the start-up logos open at 7-9 s, the loading screen's videos from
+/// 46 s on).
 fn skip_window() -> Option<std::time::Duration> {
     static WINDOW: OnceLock<Option<std::time::Duration>> = OnceLock::new();
     *WINDOW.get_or_init(|| {
         std::env::var_os("VICTORY_SKIP_INTRO").is_some_and(|v| v == "1").then(|| {
-            let secs = std::env::var("VICTORY_SKIP_INTRO_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(90);
+            let secs = std::env::var("VICTORY_SKIP_INTRO_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20);
             std::time::Duration::from_secs(secs)
         })
     })
 }
 
-/// The start of the library's `BINK` record: width, height, frames,
-/// the frame to be shown (from 1), and the frame rate as a fraction.
+/// Words of the library's `BINK` record read: width, height, frames, the
+/// frame to be shown, the last frame decoded (all ones before the first),
+/// and the frame rate as a fraction (the title reads it at +0x14 and
+/// +0x18: title+0x442ec2d).
+const HEADER_WORDS: usize = 7;
+
+/// The start of the library's `BINK` record ([`HEADER_WORDS`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Header {
     pub width: u32,
@@ -71,9 +87,9 @@ pub(crate) struct Header {
 }
 
 impl Header {
-    /// From the record's first six words; `None` if they are not a video's.
-    pub(crate) fn read(words: [u32; 6]) -> Option<Header> {
-        let [width, height, frames, frame, rate, rate_div] = words;
+    /// From the record's first words; `None` if they are not a video's.
+    pub(crate) fn read(words: [u32; HEADER_WORDS]) -> Option<Header> {
+        let [width, height, frames, frame, _decoded, rate, rate_div] = words;
         let plausible = (1..=16384).contains(&width)
             && (1..=16384).contains(&height)
             && frames >= 1
@@ -96,9 +112,10 @@ impl Header {
     }
 
     /// Whether a video opened `since` the start is made one frame long
-    /// with the window `window` ([`skip_window`]).
+    /// with the window `window` ([`skip_window`]): a whole-screen one
+    /// (1920x1080 or more) of more than one frame, in the window.
     pub(crate) fn skipped(&self, since: std::time::Duration, window: Option<std::time::Duration>) -> bool {
-        window.is_some_and(|w| since <= w) && self.frames > 1
+        window.is_some_and(|w| since <= w) && self.frames > 1 && self.width >= 1920 && self.height >= 1080
     }
 }
 
@@ -139,7 +156,7 @@ unsafe extern "system" fn open_with_options(name_at: *const u8, options: *const 
         tracing::info!(name, flags = format_args!("{flags:#x}"), "a video did not open");
         return bink;
     }
-    // SAFETY: the library's record, which starts with these six words.
+    // SAFETY: the library's record, which starts with these words.
     let words = unsafe { std::array::from_fn(|i| bink.add(i).read()) };
     let since = BOUND.get().map_or(std::time::Duration::ZERO, |at| at.elapsed());
     let Some(header) = Header::read(words) else {
@@ -174,27 +191,34 @@ mod tests {
 
     #[test]
     fn a_videos_record_reads_as_its_size_frames_and_rate() {
-        let header = Header::read([3840, 2160, 1800, 1, 30000, 1001]).expect("a video");
-        assert_eq!((header.width, header.height, header.frames, header.frame), (3840, 2160, 1800, 1));
-        assert!((header.seconds() - 60.06).abs() < 0.01);
+        // A start-up logo as the title opens it: 450 frames, none decoded
+        // yet, 30 a second (run exp-skip).
+        let header = Header::read([3840, 2160, 450, 1, u32::MAX, 30, 1]).expect("a video");
+        assert_eq!((header.width, header.height, header.frames, header.frame), (3840, 2160, 450, 1));
+        assert!((header.seconds() - 15.0).abs() < 0.01);
+        let ntsc = Header::read([1920, 1080, 1800, 1, u32::MAX, 30000, 1001]).expect("a video");
+        assert!((ntsc.seconds() - 60.06).abs() < 0.01);
         // Not a video's record.
-        assert_eq!(Header::read([0, 2160, 1800, 1, 30, 1]), None);
-        assert_eq!(Header::read([3840, 2160, 0, 0, 30, 1]), None);
-        assert_eq!(Header::read([3840, 2160, 10, 11, 30, 1]), None);
-        assert_eq!(Header::read([3840, 2160, 10, 1, 0, 1]), None);
+        assert_eq!(Header::read([0, 2160, 1800, 1, 0, 30, 1]), None);
+        assert_eq!(Header::read([3840, 2160, 0, 0, 0, 30, 1]), None);
+        assert_eq!(Header::read([3840, 2160, 10, 11, 0, 30, 1]), None);
+        assert_eq!(Header::read([3840, 2160, 10, 1, 0, 0, 1]), None);
     }
 
     #[test]
-    fn only_videos_opened_in_the_window_are_made_one_frame_long() {
-        let header = Header::read([1920, 1080, 300, 1, 30, 1]).expect("a video");
-        let window = Some(Duration::from_secs(90));
-        assert!(header.skipped(Duration::from_secs(3), window));
-        assert!(header.skipped(Duration::from_secs(90), window));
-        assert!(!header.skipped(Duration::from_secs(91), window));
+    fn only_whole_screen_videos_opened_in_the_window_are_made_one_frame_long() {
+        let logo = Header::read([3840, 2160, 450, 1, u32::MAX, 30, 1]).expect("a video");
+        let window = Some(Duration::from_secs(20));
+        assert!(logo.skipped(Duration::from_secs(7), window));
+        assert!(logo.skipped(Duration::from_secs(20), window));
+        assert!(!logo.skipped(Duration::from_secs(21), window));
         // The switch off: never.
-        assert!(!header.skipped(Duration::from_secs(3), None));
+        assert!(!logo.skipped(Duration::from_secs(7), None));
+        // An interface piece opened beside the logos: left as it is.
+        let piece = Header::read([512, 512, 150, 1, u32::MAX, 30, 1]).expect("a video");
+        assert!(!piece.skipped(Duration::from_secs(15), window));
         // One frame long already: nothing to do.
-        let still = Header::read([1920, 1080, 1, 1, 30, 1]).expect("a video");
+        let still = Header::read([1920, 1080, 1, 1, u32::MAX, 30, 1]).expect("a video");
         assert!(!still.skipped(Duration::from_secs(3), window));
     }
 
