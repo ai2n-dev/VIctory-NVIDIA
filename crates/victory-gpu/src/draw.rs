@@ -1743,6 +1743,11 @@ impl State {
         HEAP_PASS_PARTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
         for (n, &index) in slots.iter().enumerate() {
             ranges.remove(&index);
+            // A draw's table's: the draw brings what it reads up to date
+            // (`VICTORY_HEAP_SYNC_DRAWS=1`).
+            if host.copied_tabled(index, frame) {
+                continue;
+            }
             let Some(handle) = heap.handle(index) else {
                 continue;
             };
@@ -2775,6 +2780,8 @@ impl State {
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
+            } else if crate::descriptor::host::heap_sync_draws() {
+                host.slot_tabled(index);
             }
         }
     }
@@ -2925,6 +2932,16 @@ impl State {
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            // They are such a table's, whatever they hold. (Of a big one,
+            // which may lie over slots shaders pick by index, only the ones
+            // the shader names.) `VICTORY_HEAP_SYNC_DRAWS=1`.
+            if let Some(title) = title_first
+                && crate::descriptor::host::heap_sync_draws()
+            {
+                for k in (0..n).filter(|&k| n <= 64 || entries.iter().any(|u| u.table_offset_dwords / 8 == k)) {
+                    host.slot_tabled(title + k);
+                }
+            }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
