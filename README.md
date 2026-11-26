@@ -313,6 +313,30 @@ victory config
 Logging: `VICTORY_LOG=victory_loader=trace,info` (a release build logs
 info and above).
 
+## Light where no rays run
+
+`VICTORY_AMBIENT` (on by default; `=off`: the game's own output): the game
+fills its indirect light by tracing rays, which do not run while the
+structure builder is off, so whatever the sun does not reach directly is
+black. A small pass of ours replaces the screen probes' resolved light
+with a stand-in: a level times a warm white, shaded in creases and under
+objects from the scene's depth, which the game's lighting then applies
+with each surface's colours. The reflections, which without rays mirror
+the open sky indoors, are held to half of that light, and the program that
+asks the probes for rays is left out. The value is the level: unset 0.3
+(the level that came within 2 to 4 display-luma steps of console footage
+of the prison, Marvisak/VIctory pull request #2619), a number of its own,
+or `sky` for a level that follows the sky the game draws (night to noon;
+Belobug/VIctory-Belobug-AMD). `VICTORY_AMBIENT_TINT=r,g,b`,
+`VICTORY_AMBIENT_SHADE=strength,radius,near,tan` (strength 0: no shading),
+`VICTORY_AMBIENT_REFLECT=most,least` (parts of the level; `0`: the
+reflections as the game has them) and `VICTORY_AMBIENT_SKY=gain,least,power`
+tune it; `VICTORY_AMBIENT_PROGRAMS=<hash>=resolve,...` names the programs
+for another build of the game. It is off whenever `VICTORY_BVH_BUILDER=1`.
+The log says "ambient light: stands in for the indirect light while no
+rays run" once with the level, then the reflections' and the left-out
+program's lines. Ported from Steenax6/VIctory-NVID 6e133159.
+
 ## Debugging
 
 A release build has no debugging aids. Build them in with
