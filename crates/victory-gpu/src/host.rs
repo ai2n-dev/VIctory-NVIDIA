@@ -1602,6 +1602,112 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// [`CARD_COMPARE`] with one group per piece ([`card_hash64`]): a piece's
+/// 64 threads walk it side by side, each every 64th 16 bytes, and one of
+/// them hashes their 64 hashes: 64 steps after one another, where one
+/// thread walked the piece in 4,096. On avatarmanz's 7900 XTX these passes
+/// took 24.8 ms of a frame's 82 on the card (405 of them), most of it
+/// waiting for those steps; with this the card's time went 79 to 66 ms.
+///
+/// The hash is another function of the piece's bytes, so the hashes stored
+/// after an upload and the ones compared after the lists must all come from
+/// this one (every pass goes through [`card_pass`], every pipeline through
+/// [`card_compare_source`]). Each step is a bijection of the running hash
+/// for a fixed input, and injective in the input for a fixed hash, so one
+/// changed 16 bytes always changes its thread's hash and the piece's, as
+/// before; only several changes at once can collide, as before.
+pub(crate) const CARD_COMPARE_64: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Span : register(b0) {
+    uint first;    // the first piece
+    uint skew;     // where the copy starts in its piece 0
+    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
+    uint pieces;
+    uint out_at;   // the first piece's dword in `differs`, in bytes
+    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+groupshared uint4 parts[64];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint piece = first + id.x;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    [loop]
+    for (uint at = lo + thread * 16u; at < hi; at += 1024u) {
+        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    parts[thread] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread != 0u) return;
+    h = parts[0];
+    [loop]
+    for (uint i = 1u; i < 64u; ++i) {
+        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    if (compare != 0u) {
+        differs.Store(out_at + id.x * 4u, any(h != hashes.Load4(piece * 16u)) ? 1u : 0u);
+        if (compare == 2u) hashes.Store4(piece * 16u, h);
+    } else {
+        hashes.Store4(piece * 16u, h);
+    }
+}
+"#;
+
+/// Whether our hash and compare passes over copies in the card's memory
+/// walk a piece with 64 threads ([`CARD_COMPARE_64`]) and the passes after
+/// an upload run behind every copy of it and one barrier call
+/// (`VICTORY_CARD_HASH64=0` goes back to [`CARD_COMPARE`], a pass behind
+/// each copy's own barrier). On by default: from avatarmanz f669746, where
+/// it is always on, and exact (see [`CARD_COMPARE_64`]).
+pub(crate) fn card_hash64() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_HASH64").is_none_or(|v| v != "0"))
+}
+
+/// The compare's source, as [`card_hash64`] says: every pass of a session
+/// hashes with the same one.
+pub(crate) fn card_compare_source() -> &'static str {
+    if card_hash64() { CARD_COMPARE_64 } else { CARD_COMPARE }
+}
+
+/// The groups a pass of [`card_compare_source`] over `pieces` pieces takes.
+pub(crate) fn card_compare_groups(pieces: u32) -> u32 {
+    if card_hash64() { pieces } else { pieces.div_ceil(64) }
+}
+
+/// One pass of [`card_compare_source`] over a span's pieces, into
+/// `differs` from dword `at` on (`mode` as the shader's `compare`), in
+/// parts a dispatch can hold.
+///
+/// # Safety
+/// The list is open with the compare's root signature, pipeline and buffers
+/// set, and the pieces lie in the buffer.
+unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+    // In pieces: a group each with [`card_hash64`], 64 to a group without.
+    let most = if card_hash64() { D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION } else { u32::MAX };
+    let mut done = 0;
+    while done < span.pieces {
+        let n = (span.pieces - done).min(most);
+        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
+        // SAFETY: the caller's.
+        unsafe {
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.Dispatch(card_compare_groups(n), 1, 1);
+        }
+        done += n;
+    }
+}
+
 /// Whether the pieces a flight's compare flags come down to the PC inside
 /// the flight itself (`VICTORY_CARD_FETCH_INFLIGHT=1`; off by default, and
 /// only with [`relay`]).
@@ -3954,8 +4060,8 @@ impl Host {
         // pointer is ours.
         unsafe {
             D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
+                card_compare_source().as_ptr().cast(),
+                card_compare_source().len(),
                 windows::core::s!("card compare"),
                 None,
                 None,
@@ -4226,6 +4332,30 @@ impl Host {
                     list.Reset(allocator, None)?;
                     // Where the next range lies in the landing buffer.
                     let mut at = 0u64;
+                    // The hash passes over what was just sent up
+                    // (`card_pass`): the pieces of each range, or of its
+                    // runs (`rehash_runs`), all of them the first time.
+                    let rehash = |shadow: &Arc<crate::shadow::Shadow>, ranges: &[(usize, usize)], before: &ID3D12Resource, size: u64| {
+                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            vec![shadow.card_run(0, usize::MAX)]
+                        } else {
+                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+                        };
+                        // The same pieces in fewer passes (`rehash_runs`).
+                        let runs = if rehash_runs() { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                        for run in runs {
+                            card_pass(list, &run, size as u32, 0, 0);
+                        }
+                    };
+                    // With `card_hash64`: every copy first, then one barrier
+                    // call, then every pass (a wait between each copy and
+                    // its pass had the card do them one after the other).
+                    let joined = card_hash64();
+                    let mut sent = Vec::new();
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
@@ -4249,30 +4379,37 @@ impl Host {
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
                         if !ranges.is_empty() {
-                            list.ResourceBarrier(&[transition(
+                            let barrier = transition(
                                 &shadow.buffer,
                                 D3D12_RESOURCE_STATE_COPY_DEST,
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            )]);
+                            );
+                            if joined {
+                                sent.push(barrier);
+                                continue;
+                            }
+                            list.ResourceBarrier(&[barrier]);
+                        }
+                        if joined {
+                            continue;
                         }
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if rehash_runs() { crate::shadow::joined_piece_runs(runs) } else { runs };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
-                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            list.Dispatch(run.pieces.div_ceil(64), 1, 1);
+                        rehash(shadow, ranges, &before, size);
+                    }
+                    if joined {
+                        if !sent.is_empty() {
+                            list.ResourceBarrier(&sent);
+                        }
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for (shadow, ranges) in &dirty {
+                            let Some((_, Some(before), size)) = shadow.card_sides() else {
+                                continue;
+                            };
+                            rehash(shadow, ranges, &before, size);
                         }
                     }
                     list.Close()?;
@@ -4357,11 +4494,9 @@ impl Host {
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
                         };
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if flown { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces.div_ceil(64), 1, 1);
+                        card_pass(list, &r.span, size as u32, r.at, if flown { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
