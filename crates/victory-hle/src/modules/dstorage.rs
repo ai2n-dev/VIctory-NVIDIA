@@ -676,6 +676,10 @@ impl Lanes {
             static TOTAL: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
             let total_requests = TOTAL[0].fetch_add(*requests, Ordering::Relaxed) + *requests;
             let total_mb = (TOTAL[1].fetch_add(*bytes, Ordering::Relaxed) + *bytes) / 1_000_000;
+            let [page_map, page_fill, page_unmap, page_tell] =
+                [0, 1, 2, 3].map(|i| PAGE_TIME[i].swap(0, Ordering::Relaxed) as f64 / 1e9 / elapsed.as_secs_f64());
+            let [plain_open, plain_fill] =
+                [0, 1].map(|i| PLAIN_TIME[i].swap(0, Ordering::Relaxed) as f64 / 1e9 / elapsed.as_secs_f64());
             // Once every 5 s that something was read: info, not debug.
             tracing::info!(
                 requests = *requests,
@@ -686,6 +690,10 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                page_workers = format_args!(
+                    "map {page_map:.2} fill {page_fill:.2} unmap {page_unmap:.2} tell {page_tell:.2}"
+                ),
+                plain_workers = format_args!("open {plain_open:.2} fill {plain_fill:.2}"),
                 total_requests,
                 total_mb,
                 "dstorage: last {:.1} s",
@@ -1197,6 +1205,15 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
 
+/// Nanoseconds workers spent on requests into physical pages written in
+/// place, for the 5-s line: opening the view on the pages (map and
+/// commit), filling it (reading, inflating, unpacking), closing it
+/// (unmap), and telling the GPU side of the bytes.
+static PAGE_TIME: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The same of requests into plain addresses: opening the guarded blocks
+/// (`kernel_will_write`) and filling.
+static PLAIN_TIME: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
@@ -1239,11 +1256,15 @@ fn into_destination(
         // there changes. `fill` writes from user mode (a file read is read
         // beside first, see `execute`), so a block guarded again meanwhile
         // faults into the guard instead of failing the write.
+        let began = std::time::Instant::now();
         victory_gpu::kernel_will_write(request.destination as usize, len);
+        let opened = std::time::Instant::now();
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
+        PLAIN_TIME[0].fetch_add((opened - began).as_nanos() as u64, Ordering::Relaxed);
+        PLAIN_TIME[1].fetch_add(opened.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // Said again now that the bytes are there (upstream's c75fdba holds
         // the blocks open over the read and marks them once more at its
         // end): a copy or a texture pass that took the memory while the
@@ -1263,15 +1284,26 @@ fn into_destination(
     };
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
+    let began = std::time::Instant::now();
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+        let mapped = std::time::Instant::now();
         let filled = fill(window.bytes()).map(drop);
+        let filled_at = std::time::Instant::now();
         drop(window);
+        let unmapped = std::time::Instant::now();
         // The title maps pages where the card reads them and has them
         // filled afterwards: the GPU side's copies of those addresses
         // learn of the bytes only from this (upstream c75fdba, fork PR
         // #571). After a decode that failed part way too: what it wrote
         // is there.
         super::xmem::pages_written(pages, offset, len);
+        for (i, (from, to)) in
+            [(began, mapped), (mapped, filled_at), (filled_at, unmapped), (unmapped, std::time::Instant::now())]
+                .into_iter()
+                .enumerate()
+        {
+            PAGE_TIME[i].fetch_add((to - from).as_nanos() as u64, Ordering::Relaxed);
+        }
         return filled;
     }
     let mut data = vec![0; len];
@@ -1609,11 +1641,13 @@ mod tests {
         let mut out = [0u8; 16];
         enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 8, 16));
         enqueue_status(queue, array, 0); // the second of four: no submit needed
+        if at_submit() {
+            void(queue, 0x30); // VICTORY_DSTORAGE_AT_SUBMIT=1: only the title's submit starts them
+        }
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, pattern(64)[8..24]);
     }
 
-    /// Lanes without workers: what `start` picks, and when statuses land.
     /// Every way of reading a file gives its bytes, also past its end, from
     /// threads that share the file.
     #[test]
@@ -1647,6 +1681,7 @@ mod tests {
         }
     }
 
+    /// Lanes without workers: what `start` picks, and when statuses land.
     fn lanes(staging: u64) -> Lanes {
         Lanes {
             lanes: HashMap::new(),
