@@ -321,6 +321,14 @@ pub(crate) enum Ind {
 
 static INDIRECT_STATS: [AtomicU64; Ind::Count as usize] = [const { AtomicU64::new(0) }; Ind::Count as usize];
 
+/// How many host groups run each of the console's groups of compute
+/// pipeline `p` (`victory_shader::emit::HostShader::group_split`; 1: one):
+/// a console wave64 program of several waves that share nothing, each wave
+/// a host group, so a dispatch runs that many times the groups in x.
+fn group_split(p: &HostPipeline) -> u32 {
+    p.stages.first().map_or(1, |s| s.translated().host.group_split).max(1)
+}
+
 fn ind(i: Ind) {
     INDIRECT_STATS[i as usize].fetch_add(1, Ordering::Relaxed);
 }
@@ -2412,6 +2420,14 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        // A program whose console groups run as several host groups each
+        // (`HostShader::group_split`): that many times the groups in x.
+        let split = group_split(p);
+        let Some(x) = x.checked_mul(split).filter(|&n| n <= 65_535 || split == 1) else {
+            once!(groups = x, split, "a dispatch of split groups past 65,535 in x dropped");
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -3497,7 +3513,9 @@ impl State {
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    // (a program of split groups: the clamp multiplies the groups in x)
+                    let split = if kind == DISPATCH { group_split(p) } else { 1 };
+                    crate::indirect::bound_split(list, (&args.buffer, offset), count_arg, (kind, step, records), split)
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;

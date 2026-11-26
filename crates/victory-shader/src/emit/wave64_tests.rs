@@ -132,6 +132,7 @@ fn lowered_on(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        group_split: 1,
     })
 }
 
@@ -734,6 +735,138 @@ fn lds_shared_in_a_lane_branch_runs_on_two_host_waves() {
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     lds_in_a_lane_branch_on_the_card(&shader);
+}
+
+/// The cascade shadows' refusal (`cascadeshadows_rendering:CS_ShadowRenderTiledCascadesAlphaCBPPPC`,
+/// f133e35efed2a48a at 0x1eb4, "a lane mask exchanged where not every lane runs") in a small
+/// program: [`the_wait`] (whose lane mask the halves exchange inside the branch the wave
+/// enters together) in a group of two console waves (128 threads) with no LDS and no
+/// barrier, as f133e35e's group of 8 x 16. Thread t of group g stores its wave's tries at
+/// dword 128 g + t: wave w enters when s0 + 64 w is not 0, is busy when 64 w < s1, and then
+/// makes max(s2, 1) tries, else one.
+fn the_wait_in_a_group_of_two_waves() -> NativeProgram {
+    let words = [
+        0xBE98_0305, // s_mov_b32 s24, s5: the group id in x (TGID_X_EN, after s0..s4)
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001,
+        0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x4C04_0300, // v_sub_nc_u32 v2, v0, v1: the wave's first thread (0 or 64)
+        0x4A04_0400, // v_add_nc_u32 v2, s0, v2
+        0x7DAA_0480, // v_cmpx_ne_u32 exec, 0, v2
+        0xBF88_0010, // s_cbranch_execz to the end
+        0xBE90_0380, // s_mov_b32 s16, 0
+        0x7D88_0001, // head: v_cmp_gt_u32 vcc, s1, v0 (busy)
+        0x8794_7E6A, // s_and_b64 s[20:21], vcc, exec
+        0x8594_80C1, // s_cselect_b64 s[20:21], -1, 0
+        0x8010_8110, // s_add_u32 s16, s16, 1
+        0xBF09_0210, // s_cmp_ge_u32 s16, s2
+        0x8596_80C1, // s_cselect_b64 s[22:23], -1, 0
+        0x8B94_1416, // s_orn2_b64 s[20:21], s[22:23], s[20:21]
+        0xBF84_FFF8, // s_cbranch_scc0 head
+        0x7E08_0210, // v_mov_b32 v4, s16
+        0x7E0C_0218, // v_mov_b32 v6, s24
+        0x340C_0C87, // v_lshlrev_b32 v6, 7, v6
+        0x4A0A_0D00, // v_add_nc_u32 v5, v0, v6
+        0x340A_0A82, // v_lshlrev_b32 v5, 2, v5
+        0xE070_1000,
+        0x8002_0405, // buffer_store_dword v4, v5, s[8:11], 0 offen
+        S_ENDPGM,
+    ];
+    let mut native = native_of(&[], true, 128);
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 7; // TGID_X_EN
+    }
+    native
+}
+
+/// [`the_wait_in_a_group_of_two_waves`]: refused per lane as f133e35e is, and its wave-wide
+/// form ([`super::widen`]) refused in a group of two console waves (a barrier inside the
+/// branch would wait for the other wave); with each console wave a host group of its own
+/// (`lower::with_split_groups`, `HostShader::group_split` 2) the wave-wide form translates,
+/// and on a card of 32-lane waves two console groups (four host groups) store the console's
+/// tries in every thread: group and thread ids, and each wave's own decision, as the console's.
+/// (This small program `emit` also takes without its early-outs; f133e35e needs the split.)
+#[test]
+fn a_group_of_two_console_waves_that_share_nothing_runs_as_two_host_groups() {
+    let native = the_wait_in_a_group_of_two_waves();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert_eq!(lower::split_groups_fit(&p, [128, 1, 1], 0), Some(2));
+    assert_eq!(lower::split_groups_fit(&p, [64, 1, 1], 0), None, "one wave: nothing to split");
+    assert_eq!(lower::split_groups_fit(&p, [128, 1, 1], 512), None, "LDS: refused");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let per_lane = lowered_on(&native, &p, &HashSet::new(), 32);
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).expect("container");
+    // the wave-wide form in the group as it is, and with each console wave a group of its own
+    let whole = super::widen(&c, &native, &p, false);
+    let split = lower::with_split_groups(2, || super::widen(&c, &native, &p, false));
+    lower::TEST_HOST_WAVE.set(was);
+    assert!(
+        matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == "a lane mask exchanged where not every lane runs"),
+        "{:?}",
+        per_lane.err()
+    );
+    assert!(
+        matches!(&whole, Err(ShaderError::Unsupported { what, .. }) if what.contains("several console waves")),
+        "{:?}",
+        whole.err()
+    );
+    let (shader, wave) = split.expect("translated with split groups");
+    assert_eq!(wave, Some(32));
+    assert_eq!(shader.group_split, 2);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("a pipeline of 32-lane waves");
+    // (s0: wave 0 enters unless 0; s1: threads below it busy; s2: the limit of tries)
+    for s in [[1u32, 0, 9], [1, 10, 5], [1, 64, 3], [1, 65, 7], [1, 128, 4], [0, 10, 5], [0, 100, 6]] {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if let (RootType::Constants, 0, d @ 0..=2) = (u.root, u.slot, u.dword) {
+                ud[u.index as usize] = s[d as usize];
+            }
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(256)],
+                    samplers: &[],
+                    // two console groups
+                    groups: [2 * shader.group_split, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        let [entry, busy_below, limit] = s;
+        for g in 0..2u32 {
+            for t in 0..128u32 {
+                let w = t >> 6;
+                let want = if entry + 64 * w == 0 {
+                    0
+                } else if 64 * w < busy_below {
+                    limit.max(1)
+                } else {
+                    1
+                };
+                let got = out[0][(128 * g + t) as usize];
+                assert_eq!(got, want, "group {g} thread {t}, s0..s2 {s:?}");
+            }
+        }
+    }
+    eprintln!("ran on the hardware device: each console wave's tries, in both groups");
 }
 
 /// [`lds_in_a_lane_branch`] on a hardware device of 32-lane waves, against the console's

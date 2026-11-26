@@ -337,6 +337,18 @@ The log says "ambient light: stands in for the indirect light while no
 rays run" once with the level, then the reflections' and the left-out
 program's lines. Ported from Steenax6/VIctory-NVID 6e133159.
 
+## Console waves as host groups
+
+`VICTORY_WAVE_SPLIT` (on by default; `=0` off): on a card of 32-lane waves,
+a console wave64 compute program whose group holds several console waves
+that share nothing (no LDS, no `s_barrier`) and whose cross-lane code sits
+in per-lane branches runs each console wave as a host group of its own
+(64 threads), and its dispatches run that many times the groups in x
+(direct ones, and indirect ones through the argument clamp). Its branches
+can then be taken wave-wide as in a group of one console wave. Exact; it
+is how the cascade shadows' `CS_ShadowRenderTiledCascadesAlphaCBPPPC`
+(f133e35efed2a48a, groups of 8 x 16) translates.
+
 ## Debugging
 
 A release build has no debugging aids. Build them in with

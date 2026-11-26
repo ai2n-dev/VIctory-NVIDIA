@@ -253,6 +253,10 @@ struct Lower<'a> {
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
+    /// [`with_split_groups`]: each host group is one console wave of a console group of
+    /// `split` waves (1: the host group is the console's), whose dimensions are `console_dims`.
+    split: u32,
+    console_dims: [u32; 3],
     /// The instruction being lowered may read a lane mask as a number under
     /// `local` (a bit count, a first set bit, `v_mbcnt`).
     local_ok: bool,
@@ -1176,6 +1180,57 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`take_lds_region`].
     static LDS_REGION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_split_groups`].
+    static SPLIT_GROUPS: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+}
+
+/// Runs `f` with each thread group of the program lowered as `k` host groups of one console
+/// wave64 each: the host group has 64 threads, host group `g` is console wave `g.x % k` of
+/// console group `(g.x / k, g.y, g.z)`, and the dispatch runs `k` times as many groups in x
+/// (`HostShader::group_split`). Exact only for a program whose console waves share nothing:
+/// no LDS and no `s_barrier` ([`split_groups_fit`]); then the group of several console waves
+/// that the wave-wide forms refuse ([`super::widen`]) is a group of one.
+pub(super) fn with_split_groups<R>(k: u32, f: impl FnOnce() -> R) -> R {
+    let was = SPLIT_GROUPS.replace(k.max(1));
+    let r = f();
+    SPLIT_GROUPS.set(was);
+    r
+}
+
+/// The groups' split under [`with_split_groups`] (1: none).
+pub(super) fn split_groups() -> u32 {
+    SPLIT_GROUPS.get()
+}
+
+/// `k` for [`with_split_groups`] if `p`, a console wave64 compute program of `threads` (more
+/// than one console wave), may run each console wave as a host group of its own: its waves
+/// share nothing (no LDS allocated or accessed – `ds_swizzle` and `ds_(b)permute` stay inside
+/// a wave – and no `s_barrier`), and the threads are whole console waves.
+pub(super) fn split_groups_fit(p: &crate::ir::Program, threads: [u32; 3], lds_bytes: u32) -> Option<u32> {
+    let group = threads.iter().product::<u32>();
+    if group <= 64 || !group.is_multiple_of(64) || lds_bytes != 0 {
+        return None;
+    }
+    let shares = p.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
+        let n = i.name();
+        n == "s_barrier"
+            || matches!(i.fields, Fields::Ds { .. }) && !(n.starts_with("ds_swizzle") || n.contains("permute"))
+    });
+    (!shares).then_some(group / 64)
+}
+
+/// The split a lowering of `p` on this thread applies ([`with_split_groups`]; 1: none).
+pub(super) fn split_for(native: &NativeProgram, p: &crate::ir::Program) -> u32 {
+    match &native.io {
+        StageIo::Cs(cs)
+            if split_groups() > 1
+                && native.wave64
+                && split_groups_fit(p, cs.threads, cs.lds_bytes()) == Some(split_groups()) =>
+        {
+            split_groups()
+        }
+        _ => 1,
+    }
 }
 
 /// Whether a lowering on this thread since the last call kept 64-lane waves only because an
@@ -1547,9 +1602,17 @@ impl<'a> Lower<'a> {
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         let mut lds_guard: Option<(u32, u32)> = None;
+        // (`with_split_groups`: only for a wave64 compute program it fits)
+        let mut split = 1;
+        let mut console_dims = [1; 3];
         if let StageIo::Cs(cs) = x.native.io {
+            console_dims = cs.threads;
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            split = split_for(x.native, p);
+            if split > 1 {
+                s.threads = Some([64, 1, 1]);
+            }
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -1565,7 +1628,8 @@ impl<'a> Lower<'a> {
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
+            // (split: the host group is one console wave)
+            let group = if split > 1 { 64 } else { cs.threads.iter().product::<u32>() };
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
@@ -1833,6 +1897,8 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_guard,
             local:exchange.is_some() && LOCAL_WAVES.get(),
+            split,
+            console_dims,
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
@@ -2657,6 +2723,14 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
+            Input::GroupId(0) if self.split > 1 => {
+                // (split: host group x is console wave x % k of console group x / k)
+                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+                    unreachable!()
+                };
+                let k = self.s.m.i32(self.split);
+                return Val::I32(self.s.m.bin(self.s.entry, Bin::UDiv, g, k));
+            }
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
@@ -3982,7 +4056,26 @@ impl<'a> Lower<'a> {
 
     /// The console thread index of this thread in the group: `wave_base` plus the host lane
     /// (host waves of 32), else the wave's first thread index rounded down plus the lane.
+    /// Split groups ([`with_split_groups`]): the console wave's place in its console group
+    /// added, from the host group id (`x % k` waves of 64 threads before it).
     fn console_thread(&mut self) -> V {
+        let local = self.group_thread();
+        if self.split <= 1 {
+            return local;
+        }
+        let e = self.s.entry;
+        let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let k = self.s.m.i32(self.split);
+        let w = self.s.m.bin(e, Bin::URem, g, k);
+        let six = self.s.m.i32(6);
+        let before = self.s.m.bin(e, Bin::Shl, w, six);
+        self.s.m.bin(e, Bin::Add, before, local)
+    }
+
+    /// [`Lower::console_thread`] within the host group.
+    fn group_thread(&mut self) -> V {
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         if let Some(base) = self.wave_base() {
@@ -4070,7 +4163,8 @@ impl<'a> Lower<'a> {
             return v;
         }
         let e = self.s.entry;
-        let thread = self.console_thread();
+        // (the host group's own waves: one, with split groups)
+        let thread = self.group_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
         let one = self.s.m.i32(1);
@@ -4409,13 +4503,14 @@ impl<'a> Lower<'a> {
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
     fn thread_id(&mut self, c: u8) -> Val {
-        if !self.console_lanes {
+        if !self.console_lanes && self.split <= 1 {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
-        let [x, y, _] = self.s.threads.expect("compute");
+        // (the console's group, also where each of its waves is a host group of its own)
+        let [x, y, _] = if self.split > 1 { self.console_dims } else { self.s.threads.expect("compute") };
         let e = self.s.entry;
         let i32t = self.s.t.i32;
-        if self.halves.is_some() {
+        if self.halves.is_some() || self.split > 1 {
             let f = self.console_thread();
             self.s.flags |= flags::WAVE_OPS;
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
