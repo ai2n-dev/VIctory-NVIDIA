@@ -25,7 +25,7 @@
 //! garbage records cannot run for seconds either.
 //!
 //! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
-//! groups per dimension and 2^20 per dispatch, one-dimensional mesh
+//! groups per dimension, in x up to [`widest`], and 2^20 per dispatch, one-dimensional mesh
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
@@ -118,9 +118,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
-        uint3 g = min(src_args.Load3(src_at), uint3(65535u, 65535u, 65535u));
-        // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
+        uint3 g = src_args.Load3(src_at);
+        // Up to WIDEST groups in x run as asked (`widest`).
+        g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+        // x * y fits 32 bits where it is looked at; the whole count may not.
+        if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
         }
         cost = g.x * g.y * g.z * 64u;
@@ -248,9 +250,40 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
 }
 
+/// The most groups in x that an indirect dispatch runs as the title asks:
+/// 65,535 is the most D3D12 names for a dispatch, 2^20 (the clamps'
+/// GROUPS) what is bounded here anyway (`VICTORY_INDIRECT_WIDE=0`: 65,535;
+/// a record that asks for more still runs 65,535, or empty in a batch).
+///
+/// The title's tile lists are dispatches of one group per tile; at
+/// 2560x1440 two of them asked for 67,440 and 47,760 (avatarmanz 84eae35:
+/// programs 2dc364df5d3278b8 and 940c2635dc1312f4). Cut to 65,535 the first
+/// list lost its last tiles, the lowest of the picture. The console runs
+/// what it is asked (its dispatch counts are 32 bits); D3D12 does not look
+/// at indirect counts, and AMD and NVIDIA cards run every group of such a
+/// dispatch under its own number (`card_runs_wide_indirect_dispatches`,
+/// on an RX 6700 XT and an RTX 4060). Other cards stay at 65,535.
+fn widest(device: &ID3D12Device) -> u32 {
+    let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
+    if on && matches!(vendor(device), 0x1002 | 0x10DE) { 1 << 20 } else { 65_535 }
+}
+
+/// The PCI vendor of `device`'s adapter (0 if unknown).
+fn vendor(device: &ID3D12Device) -> u32 {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+    // SAFETY: plain queries.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .map_or(0, |d| d.VendorId)
+    }
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let source = &format!("#define WIDEST {}u\n{source}", widest(device));
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -764,7 +797,8 @@ uint4 bounded(uint kind, uint at, out uint cost) {
     }
     uint3 g = src_args.Load3(at);
     if (kind == 2) {
-        if (any(g > 65535u) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+        // Up to WIDEST groups in x run as asked (`widest`).
+        if (g.x > WIDEST || any(g.yz > 65535u) || (g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             return uint4(0, 0, 0, 0);
         }
         cost = g.x * g.y * g.z * 64u;
@@ -1284,13 +1318,22 @@ void main() {
 
     impl WarpHarness {
         fn new() -> Option<Self> {
-            // SAFETY: plain DXGI WARP query and D3D12 test harness setup.
+            Self::on(true)
+        }
+
+        /// The harness on WARP, or on the first hardware adapter.
+        fn on(warp: bool) -> Option<Self> {
+            // SAFETY: plain DXGI adapter query and D3D12 test harness setup.
             unsafe {
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
+                let adapter: IDXGIAdapter = if warp {
+                    factory.EnumWarpAdapter().ok()?
+                } else {
+                    factory.EnumAdapters1(0).ok()?.cast().ok()?
+                };
                 let desc = adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
-                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) != warp {
                     return None;
                 }
                 let mut device: Option<ID3D12Device> = None;
@@ -1447,6 +1490,90 @@ void main() {
         }
     }
 
+    /// The card runs every group of an indirect dispatch of more than
+    /// 65,535 groups in x, each under its own number, when the clamp lets it
+    /// ([`widest`]): the title's tile lists. On WARP and on the first
+    /// hardware adapter; a card [`widest`] keeps at 65,535 is only checked to
+    /// be clamped. Both clamps, one record at a time and batched.
+    #[test]
+    fn card_runs_wide_indirect_dispatches() {
+        const CS: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer seen : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
+    uint was;
+    seen.InterlockedAdd(0, 1, was);
+    seen.InterlockedMax(4, group.x, was);
+    seen.InterlockedMax(8, thread.x, was);
+    seen.InterlockedAdd(16 + group.x * 4, 1, was);
+}
+"#;
+        for warp in [true, false] {
+            let Some(mut gpu) = WarpHarness::on(warp) else {
+                continue;
+            };
+            let wide = widest(&gpu.device);
+            eprintln!("wide dispatches: warp {warp}, vendor {:#x}, widest {wide}", vendor(&gpu.device));
+            let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
+            let sig = gpu.signature(2, 12);
+            for asked in [67_440u32, 115_200, 1 << 20, (1 << 20) + 1] {
+                for batched in [false, true] {
+                    // The plain clamp cuts what it may not run to 65,535; the
+                    // batch runs it empty.
+                    let runs = match () {
+                        _ if asked <= wide => asked,
+                        _ if batched => 0,
+                        _ => 65_535,
+                    };
+                    let (src, src_ptr, src_gpu) = gpu.shared_buffer(1024);
+                    let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+                    let size = 16 + (4 << 20) + 16;
+                    let seen = gpu.default_uav(size);
+                    let (back, back_ptr, _) = gpu.shared_buffer(size);
+                    let dst = gpu.default_uav(64 << 10);
+                    let (_table, table_ptr, table_gpu) = batch_table(&gpu, 64, 2);
+                    // SAFETY: mapped buffers nothing reads yet; an open list
+                    // and live buffers.
+                    unsafe {
+                        std::ptr::write_bytes(budget_ptr, 0, 256);
+                        for (w, word) in [asked, 1, 1].into_iter().enumerate() {
+                            src_ptr.cast::<u32>().add(w).write_volatile(word);
+                        }
+                        let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
+                        let clamp = if batched { &gpu.batch } else { &gpu.clamp };
+                        if batched {
+                            assert!(record_batch_open(clamp, &gpu.list, to, budget_gpu, table_gpu, src_gpu, None, 64));
+                            let job = Job { kind: 2, stride: 12, records: 1, src_offset: 0, count_offset: None, dst_offset: 0 };
+                            write_job(table_ptr, 0, &job);
+                        } else {
+                            assert!(record_clamp_as(clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
+                        }
+                        gpu.list.SetComputeRootSignature(&worker.root);
+                        gpu.list.SetPipelineState(&worker.pso);
+                        gpu.list.SetComputeRootUnorderedAccessView(0, seen.GetGPUVirtualAddress());
+                        gpu.list.ExecuteIndirect(&sig, 1, &dst, 0, None, 0);
+                        gpu.list.ResourceBarrier(&[uav_barrier()]);
+                        gpu.list.ResourceBarrier(&[transition(
+                            &seen,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        gpu.list.CopyBufferRegion(&back, 0, &seen, 0, size);
+                    }
+                    gpu.submit_and_wait();
+                    // SAFETY: the list has run; mapped words.
+                    let word = |i: usize| unsafe { back_ptr.cast::<u32>().add(i).read_volatile() };
+                    let label = format!("warp {warp}, asked for {asked}, batched {batched}, widest {wide}");
+                    let last = runs.saturating_sub(1);
+                    assert_eq!([word(0), word(1), word(2)], [runs, last, last], "{label}");
+                    let wrong = (0..runs as usize).find(|&g| word(4 + g) != 1);
+                    assert_eq!((wrong, word(4 + runs as usize)), (None, 0), "every group once: {label}");
+                }
+            }
+        }
+    }
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: source and entry names outlive `D3DCompile`.
