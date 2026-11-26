@@ -2748,6 +2748,13 @@ struct Line {
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
+    /// Things ever taken out of `line` to be landed or settled, and of
+    /// those, the things whose landing is done (their merges, read-backs,
+    /// writes and signals). `taken + line.len()` is the place in the line
+    /// of the last thing put in: once `done` reaches it, everything that
+    /// was in the line then has landed ([`settle_unlocked`]).
+    taken: u64,
+    done: u64,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -2763,6 +2770,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     poke: false,
     landed: Vec::new(),
     in_hand: Vec::new(),
+    taken: 0,
+    done: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -3387,12 +3396,117 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
-/// [`settle_now`] at a present, and for a fence the title blocks on.
+/// [`settle_now`] at a present, and for a fence the title blocks on
+/// ([`settle_unlocked`] with `VICTORY_SETTLE_UNLOCKED=1`).
 pub(crate) fn settle_for_present() {
-    settle_now(WHY_SYNC);
+    if settle_unlocked_on() { settle_unlocked(WHY_SYNC) } else { settle_now(WHY_SYNC) }
 }
 pub(crate) fn settle_for_fence() {
-    settle_now(WHY_FENCE);
+    if settle_unlocked_on() { settle_unlocked(WHY_FENCE) } else { settle_now(WHY_FENCE) }
+}
+
+/// Whether the settles at a present and for a fence the title blocks on
+/// wait for the card without the submission lock (`VICTORY_SETTLE_UNLOCKED=1`;
+/// off by default: [`settle_now`] holds it while it waits, and the
+/// submitting thread stands behind it). See [`settle_unlocked`].
+fn settle_unlocked_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SETTLE_UNLOCKED").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("settles at a present and for a blocking fence wait wait for the card without the submission lock (VICTORY_SETTLE_UNLOCKED=1)");
+        }
+        on
+    })
+}
+
+/// [`settle_now`] for `why`, with the waiting done outside the submission
+/// lock (`VICTORY_SETTLE_UNLOCKED=1`). It ends where `settle_now` ends for
+/// what was sent before it: everything that was in the line of flights
+/// when it began, and the submission being prepared then, has landed (its
+/// shader writes merged into title memory, its read-backs, bottom-of-pipe
+/// writes and fence signals done). It does not wait for submissions sent
+/// after that; those could not be sent at all while `settle_now` held the
+/// lock, and they reach title memory later in the line's order either way.
+///
+/// What the submission lock keeps, and how this keeps it:
+/// - Its value is the last value signalled on the host's fence, and the
+///   host's `event` is used under it. Not touched here outside the lock:
+///   the wait uses a private event and the line's `target`.
+/// - A submission is prepared and sent under it (refreshes and put-ins
+///   write copies' CPU side, `pending` ranges and snapshots are made,
+///   the line takes the flight). Taking the lock once first waits for a
+///   submission being prepared to be sent, so it is in what is waited for,
+///   as it was when `settle_now` stood behind it. The ticket (the place of
+///   the last thing in the line, and the fence value behind it) is read
+///   then, under both the submission lock and the line's lock.
+/// - With the relay nothing else needs it: the thread that lands flights
+///   never takes it, takes the line in order and counts what it has landed
+///   (`Line::done`), and `Host::settle` only waits. The wait is
+///   [`relay_wait_for`] until `done` reaches the ticket.
+/// - Without the relay `Host::settle` merges the flights' results into the
+///   copies' CPU side and snapshots and frees their ranges: that stays
+///   under the lock, beside a submission's preparing never. Only the wait
+///   for the card moves out: the fence is waited for without the lock up to
+///   the target read, the lock taken, and the line's target looked at
+///   again; if something newer went up meanwhile the card is waited for
+///   again without the lock (as the thread that settles when the card is
+///   done does), at most a few times, then under the lock as before. The
+///   settle under the lock then finds the card done and only merges.
+fn settle_unlocked(why: usize) {
+    if !late() {
+        return;
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    // The ticket, under the submission lock (see above).
+    let ticket = |host: &Host| {
+        let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let line = line();
+        (line.taken + line.line.len() as u64, line.target, line.line.is_empty() && !line.settling)
+    };
+    if relay() {
+        let (place, target, _) = ticket(host);
+        relay_wait_for(why, true, Some(target), |line| line.done >= place);
+        return;
+    }
+    // SAFETY: a plain event of our own, closed below.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        settle_now(why);
+        return;
+    };
+    let (_, mut target, empty) = ticket(host);
+    let mut tries = 0;
+    let waiting = std::time::Instant::now();
+    let was_working = working(false);
+    loop {
+        if !empty || tries > 0 {
+            // SAFETY: the host's fence (free-threaded) and our event.
+            unsafe {
+                if host.fence.SetEventOnCompletion(target, event).is_ok() {
+                    WaitForSingleObject(event, INFINITE);
+                }
+            }
+        }
+        let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let now = line().target;
+        tries += 1;
+        if now == target || tries >= 3 {
+            stood(waiting);
+            working(was_working);
+            let us = waiting.elapsed().as_micros() as u64;
+            LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
+            LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+            host.settle(&mut submitted, why);
+            break;
+        }
+        // Something newer went up meanwhile: waited for again, the lock
+        // let go.
+        target = now;
+    }
+    // SAFETY: our own event.
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -3498,6 +3612,13 @@ fn late_threads() {
 /// its time cut exactly where the card was done. Otherwise the fence is
 /// looked at each millisecond until it is there (the cut is that coarse).
 fn relay_wait(why: usize, whole: bool, done: impl Fn(&Line) -> bool) {
+    relay_wait_for(why, whole, None, done);
+}
+
+/// [`relay_wait`], the card's part ending at the host fence's value `at`
+/// if given (the line's target as it was when a ticket was taken,
+/// [`settle_unlocked`]) and not at the line's target now.
+fn relay_wait_for(why: usize, whole: bool, at: Option<u64>, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
@@ -3507,7 +3628,7 @@ fn relay_wait(why: usize, whole: bool, done: impl Fn(&Line) -> bool) {
     settle_place(why);
     // For the frame line: whether the card is what this waits for, or the
     // relay's landing of what the card has run.
-    let target = line.target;
+    let target = at.unwrap_or(line.target);
     let fence = host().map(|h| &h.fence);
     // SAFETY: a plain query.
     let reached = || fence.is_none_or(|f| unsafe { f.GetCompletedValue() } >= target);
@@ -3610,6 +3731,7 @@ fn relay_worker() {
                     break Err(fences[0].unwrap_or(0));
                 }
                 line.settling = true;
+                line.taken += n as u64;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
                     .iter()
@@ -5341,6 +5463,7 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        let count = items.len() as u64;
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -5430,10 +5553,12 @@ impl Host {
                 poke,
                 landed: kept,
                 in_hand,
+                done,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
+            *done += count;
             // What is still in the air, from the flights that are.
             written.clear();
             *lists = 0;
@@ -5754,8 +5879,10 @@ impl Host {
                 line.settling = true;
                 line.written.clear();
                 line.lists = 0;
+                line.taken += line.line.len() as u64;
                 std::mem::take(&mut line.line)
             };
+            let count = items.len() as u64;
             let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();
             if !counted {
                 counted = true;
@@ -5854,7 +5981,12 @@ impl Host {
                 FINISHED.store(last, Ordering::Release);
                 bury(last);
             }
-            line().landed.extend(landed);
+            {
+                let mut line = line();
+                line.landed.extend(landed);
+                line.done += count;
+            }
+            LINE_LANDED.notify_all();
         }
         if counted {
             self.log_messages();
@@ -10122,6 +10254,190 @@ void main(uint3 id : SV_DispatchThreadID) {
             assert_eq!(scatters_after - scatters_before, 1, "one scatter pass for the copy in B's submission");
         }
         drop((a, b, trial));
+    }
+
+    /// For the settle tests: 4 MB of write-watched "title memory" with a
+    /// copy in the card's memory, [`TWICE`]'s pipeline, and the steps that
+    /// keep the card busy about `seconds`. `None`: skipped (not the
+    /// software adapter, no flights sent ahead, or not in the card).
+    #[allow(clippy::type_complexity)]
+    fn settle_setup(
+        id: usize,
+        seconds: f64,
+    ) -> Option<(&'static Host, *mut u8, std::sync::Arc<crate::shadow::Shadow>, (ID3D12RootSignature, ID3D12PipelineState), u32)> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let host = host()?;
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software || !late() {
+            eprintln!("queue2_tests: skipped, not the software adapter or no flights sent ahead (VICTORY_D3D12_WARP=1, VICTORY_RELAY=2)");
+            return None;
+        }
+        const LEN: usize = 4 << 20;
+        // SAFETY: a plain allocation of our own.
+        let title = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as *mut u8;
+        assert!(!title.is_null());
+        for i in 0..LEN / 4 {
+            // SAFETY: inside the allocation.
+            unsafe { title.add(i * 4).cast::<u32>().write_volatile(0x5A00_0000 | i as u32) };
+        }
+        crate::shadow::register(id, title as u64, LEN as u64);
+        let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
+        if !shadow.carded() {
+            eprintln!("queue2_tests: skipped, the copy is not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)");
+            return None;
+        }
+        let code = compile(TWICE, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the test's shader");
+        // SAFETY: the shader's own root signature; plain creation.
+        let pipeline = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("a root signature");
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            (root, pso)
+        };
+        let setup = (host, title, shadow, pipeline, 0);
+        const TRIAL: u32 = 1 << 20;
+        let trial = settle_list(&setup, 40, 1, 2, TRIAL);
+        let timing = std::time::Instant::now();
+        host.execute(&[&trial]);
+        let took = timing.elapsed().as_secs_f64().max(1e-4);
+        let spin = (f64::from(TRIAL) * seconds / took).clamp(f64::from(TRIAL), 2.0e9) as u32;
+        Some((setup.0, setup.1, setup.2, setup.3, spin))
+    }
+
+    /// A list that refreshes piece `piece` of the settle tests' copy,
+    /// declares it written, and runs [`TWICE`] on its dword 256.
+    #[allow(clippy::type_complexity)]
+    fn settle_list(
+        setup: &(&'static Host, *mut u8, std::sync::Arc<crate::shadow::Shadow>, (ID3D12RootSignature, ID3D12PipelineState), u32),
+        piece: usize,
+        first: u32,
+        last: u32,
+        spin: u32,
+    ) -> HostList {
+        const PIECE: usize = 64 << 10;
+        let (host, title, shadow, (root, pso), _) = setup;
+        let list = host.new_list().expect("a host list");
+        shadow.refresh(&list, (*title as usize + piece * PIECE) as u64, PIECE as u64);
+        shadow.gpu_writes(&list, (*title as usize + piece * PIECE) as u64, PIECE as u64);
+        // SAFETY: an open list; the copy's buffer, with unordered access;
+        // the shader's own root signature.
+        unsafe {
+            list.list.SetComputeRootSignature(root);
+            list.list.SetPipelineState(pso);
+            let constants = [(piece * PIECE + 256) as u32, first, last, spin];
+            list.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.list.SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+        }
+        list.close();
+        list
+    }
+
+    /// `VICTORY_SETTLE_UNLOCKED=1`: flight A keeps the card busy for a
+    /// second or so; a title thread settles for its present; meanwhile the
+    /// submitting thread prepares and sends flight B. With the switch B goes
+    /// to the card while A is still on it (the settle waits without the
+    /// submission lock); either way the present's settle ends only once A
+    /// has landed (it was sent before), and A and B land in their order.
+    #[test]
+    fn warp_a_present_settle_lets_the_next_submission_be_prepared_and_sent() {
+        const PIECE: usize = 64 << 10;
+        const LEFT_A: u32 = 0x600D_000A;
+        const LEFT_B: u32 = 0x600D_000B;
+        let Some(setup) = settle_setup(0x54_5454, 1.0) else {
+            return;
+        };
+        let (host, title, spin) = (setup.0, setup.1 as usize, setup.4);
+        let dword = move |at: usize| unsafe { (title as *const u8).add(at).cast::<u32>().read_volatile() };
+        // SAFETY: a plain query.
+        let completed = || unsafe { host.fence.GetCompletedValue() };
+        let a = settle_list(&setup, 20, 0xDEAD_000A, LEFT_A, spin);
+        let number_a = host.execute_own(&a);
+        let fence_a = *host.submitted.lock().unwrap();
+        // The title thread's present.
+        let present = std::thread::spawn(move || {
+            settle_for_present();
+            (dword(20 * PIECE + 256), completed_value(), FINISHED.load(Ordering::Acquire))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // The submitting thread: B, prepared and sent behind A.
+        let b = settle_list(&setup, 21, 0xDEAD_000B, LEFT_B, 16);
+        let number_b = host.execute_own(&b);
+        let b_beside_a = completed() < fence_a;
+        let (seen_a, done_at_present, finished_at_present) = present.join().expect("the present's thread");
+        eprintln!(
+            "queue2_tests: VICTORY_SETTLE_UNLOCKED {}: B sent while A was on the card: {b_beside_a}; at the present's end A's dword {seen_a:#x}, the fence {done_at_present} (A's {fence_a}), flights landed to {finished_at_present} (A {number_a}, B {number_b})",
+            settle_unlocked_on()
+        );
+        assert_eq!(seen_a, LEFT_A, "the present's settle ended before flight A, sent before it, had landed");
+        assert!(done_at_present >= fence_a && finished_at_present >= number_a, "the present's settle ended before A");
+        if settle_unlocked_on() {
+            assert!(b_beside_a, "flight B waited for A: the present's settle held the submission lock while it waited");
+        }
+        settle_now(WHY_SYNC);
+        assert_eq!(FINISHED.load(Ordering::Acquire), number_b, "B landed last");
+        assert_eq!((dword(20 * PIECE + 256), dword(21 * PIECE + 256)), (LEFT_A, LEFT_B), "what A and B wrote");
+        assert_eq!((dword(20 * PIECE + 260), dword(21 * PIECE + 260)), (0, 0), "a half-way count");
+        drop((a, b));
+    }
+
+    /// The host fence's value now (for a thread of the test's).
+    fn completed_value() -> u64 {
+        // SAFETY: a plain query.
+        host().map_or(0, |h| unsafe { h.fence.GetCompletedValue() })
+    }
+
+    /// The settle when the card is done racing a submission (without the
+    /// relay that is [`late_helper`]'s, with it the relay's landing): flight
+    /// A keeps the card busy; B is sent meanwhile and is not held up by
+    /// the wait for A; both land, in order, with nothing settled by hand.
+    #[test]
+    fn warp_the_card_done_settle_racing_a_submission_lands_both_in_order() {
+        const PIECE: usize = 64 << 10;
+        const LEFT_A: u32 = 0x600D_001A;
+        const LEFT_B: u32 = 0x600D_001B;
+        let Some(setup) = settle_setup(0x55_5555, 0.5) else {
+            return;
+        };
+        let (host, title, spin) = (setup.0, setup.1 as usize, setup.4);
+        let dword = move |at: usize| unsafe { (title as *const u8).add(at).cast::<u32>().read_volatile() };
+        // SAFETY: a plain query.
+        let completed = || unsafe { host.fence.GetCompletedValue() };
+        let a = settle_list(&setup, 22, 0xDEAD_001A, LEFT_A, spin);
+        host.execute_own(&a);
+        let fence_a = *host.submitted.lock().unwrap();
+        // Let the settling thread begin its wait for A.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let b = settle_list(&setup, 23, 0xDEAD_001B, LEFT_B, 16);
+        let number_b = host.execute_own(&b);
+        let b_beside_a = completed() < fence_a;
+        // Landed by the threads of their own, not by a settle here.
+        let waiting = std::time::Instant::now();
+        while FINISHED.load(Ordering::Acquire) < number_b && waiting.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        eprintln!("queue2_tests: relay {}: B sent while A was on the card: {b_beside_a}", relay());
+        assert!(b_beside_a, "flight B waited for A's card-done settle");
+        assert!(FINISHED.load(Ordering::Acquire) >= number_b, "A and B did not land by themselves");
+        settle_now(WHY_SYNC);
+        assert_eq!((dword(22 * PIECE + 256), dword(23 * PIECE + 256)), (LEFT_A, LEFT_B), "what A and B wrote");
+        drop((a, b));
     }
 }
 
