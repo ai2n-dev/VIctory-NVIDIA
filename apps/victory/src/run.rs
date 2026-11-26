@@ -81,10 +81,13 @@ pub fn run(
         Unimplemented::Trap => UnimplementedPolicy::Trap,
         Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
     };
-    let with_dlls = WithTitleDlls {
+    let title_dlls = WithTitleDlls {
         inner: &resolver,
         dlls: &dlls,
     };
+    // A few exports of the title's DLLs go through us (its video opens:
+    // `VICTORY_SKIP_INTRO`).
+    let with_dlls = victory_hle::Interposed { inner: &title_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",

@@ -135,6 +135,11 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// Its hash found it changed while its guard saw no write: the title
+    /// writes it through another view, so it is hashed at every check.
+    behind_guard: bool,
+    /// Checks of it through the guards so far (counted up to a few).
+    checks: u8,
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -1009,7 +1014,16 @@ impl Staging {
         // the hash, which is taken every eighth frame only, by the
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
+        // A texture whose hash found it changed while the guard saw nothing
+        // is hashed at every check from then on (`Last::behind_guard`): the
+        // title's video player decodes into a ring of three plane sets
+        // written through another view, and on its eighth-frame turn each
+        // set was refreshed about every 24 frames, so two presented frames
+        // in three showed video from up to two seconds before (ported from
+        // Steenax6 174dd09e, fxceless/victory-fork pull request #701: 0 of
+        // 318 frames out of order after it, ~4 ms of refresh a frame).
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mut unseen = false;
         if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
@@ -1017,10 +1031,29 @@ impl Staging {
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let turn = crate::frame::current().wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY);
-            if unwritten && !turn {
+            if !hashed_now(unwritten, turn, &mut last.checks, last.behind_guard) {
                 return 0;
             }
+            unseen = unwritten;
         }
+        let hash_before = last.hash;
+        let read = self.refresh_hashed(last, size);
+        if unseen && hash_before.is_some() && last.hash != hash_before && !last.behind_guard {
+            last.behind_guard = true;
+            BEHIND_GUARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::debug!(
+                memory = ?self.memory,
+                bytes = size,
+                "a texture changed with no write its guard saw (written through another view): hashed at every check from now on"
+            );
+        }
+        read
+    }
+
+    /// [`Staging::refresh_timed`] past the write watch and the guards: the
+    /// texture's memory read, hashed and detiled if it changed. Returns the
+    /// bytes of title memory read.
+    fn refresh_hashed(&self, last: &mut Last, size: usize) -> usize {
         // From here on the texture's memory may be read in place. Held until
         // that read is done: the runtime changes what title memory shows
         // only with this taken alone, so what `committed` finds mapped
@@ -1191,6 +1224,22 @@ pub(crate) fn unstage(resource: This) {
     if let Some(map) = map.as_mut() {
         map.remove(&(resource as usize));
     }
+}
+
+/// Textures found changed with no write their guard saw, hashed at every
+/// check since (`Last::behind_guard`), since the start.
+pub(crate) static BEHIND_GUARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a guarded texture's check hashes it: when its guard saw a write
+/// (`unwritten` false), on its eighth-frame `turn`, in its first three
+/// checks (counted in `checks`; so one written behind its guard is found
+/// at its second use: its memory moves from run to run and cannot be
+/// known by address), or always once found written behind its guard.
+fn hashed_now(unwritten: bool, turn: bool, checks: &mut u8, behind_guard: bool) -> bool {
+    const FIRST_CHECKS: u8 = 3;
+    let young = *checks < FIRST_CHECKS;
+    *checks = checks.saturating_add(1);
+    !unwritten || turn || young || behind_guard
 }
 
 /// Where a staged title texture's memory is: address and bytes.
@@ -1493,6 +1542,28 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod guard_turn_tests {
+    use super::hashed_now;
+
+    /// A texture its guard saw unwritten is hashed in its first three
+    /// checks, then on its turn only, unless found written behind the
+    /// guard: then at every check. A write the guard saw always hashes.
+    #[test]
+    fn an_unwritten_texture_is_hashed_young_on_its_turn_or_when_written_behind_its_guard() {
+        let mut checks = 0;
+        let first: Vec<bool> = (0..5).map(|_| hashed_now(true, false, &mut checks, false)).collect();
+        assert_eq!(first, [true, true, true, false, false]);
+        assert!(hashed_now(true, true, &mut checks, false));
+        assert!(hashed_now(false, false, &mut checks, false));
+        assert!(hashed_now(true, false, &mut checks, true));
+        // The count stops growing where it no longer matters.
+        let mut many = u8::MAX;
+        assert!(!hashed_now(true, false, &mut many, false));
+        assert_eq!(many, u8::MAX);
+    }
 }
 
 #[cfg(test)]

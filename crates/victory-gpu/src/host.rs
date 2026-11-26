@@ -7518,10 +7518,12 @@ impl Meter {
             let [own, asking, still, all] =
                 [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
             if all >= 1.0 {
+                let behind = crate::texture::BEHIND_GUARD.load(Ordering::Relaxed);
                 tracing::info!(
                     "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
                      is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
-                     hold still (the runtime remapping it); the rest is reading, hashing and detiling"
+                     hold still (the runtime remapping it); the rest is reading, hashing and detiling; {behind} textures found \
+                     written behind their guards so far, hashed at every check since"
                 );
             }
             let [through, left] = [0, 1].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -7720,11 +7722,291 @@ impl Meter {
     }
 }
 
+/// A plane a present draws over the first one (`crate::queue::Shown`):
+/// the title resource, its host texture, the host state it is in and stays
+/// in, and the rectangle of it to show (none: all of it).
+pub(crate) struct Over<'a> {
+    pub(crate) resource: usize,
+    pub(crate) texture: &'a ID3D12Resource,
+    pub(crate) state: u32,
+    pub(crate) rect: Option<[i32; 4]>,
+}
+
+/// The pass that draws a plane over the back buffer: one triangle over the
+/// whole screen sampling the plane (its source rectangle, scaled to the
+/// screen with a linear filter), blended with premultiplied alpha.
+const OVER_PASS: &str = r#"
+#define RS "RootConstants(num32BitConstants = 4, b0), DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_LINEAR, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP, visibility = SHADER_VISIBILITY_PIXEL)"
+cbuffer place : register(b0) { float4 rect; };
+Texture2D<float4> plane : register(t0);
+SamplerState linear_clamp : register(s0);
+struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V corner(uint i : SV_VertexID) {
+    float2 t = float2(float(i & 1), float(i >> 1)) * 2.0;
+    V v;
+    v.p = float4(t.x * 2.0 - 1.0, 1.0 - t.y * 2.0, 0.0, 1.0);
+    v.uv = rect.xy + t * rect.zw;
+    return v;
+}
+[RootSignature(RS)]
+float4 over(V v) : SV_Target {
+    return plane.SampleLevel(linear_clamp, v.uv, 0);
+}
+"#;
+
+/// Views of the planes the pass reads, in a heap of ours used as a ring
+/// (a present or two in the air, a few planes each).
+const OVER_VIEWS: u32 = 64;
+
+/// What the pass draws with: its heap, and per back-buffer format the root
+/// signature and pipeline, made when first needed (`None`: refused).
+struct OverPass {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+    made: Mutex<Vec<(i32, Option<PlanePipeline>)>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for OverPass {}
+// SAFETY: as above.
+unsafe impl Sync for OverPass {}
+
+fn over_pass() -> Option<&'static OverPass> {
+    static PASS: OnceLock<Option<OverPass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let host = host()?;
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: plain heap creation and queries.
+        unsafe {
+            let views: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: OVER_VIEWS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .ok()?;
+            Some(OverPass {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: host.device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                next: AtomicU32::new(0),
+                made: Mutex::default(),
+            })
+        }
+    })
+    .as_ref()
+}
+
+impl OverPass {
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, pipeline)) = made.iter().find(|m| m.0 == format.0) {
+            return pipeline.clone();
+        }
+        let pipeline = match Self::make(device, format) {
+            Ok(pipeline) => Some(pipeline),
+            Err(e) => {
+                tracing::warn!(error = %e, format = format.0, "no pipeline to draw a present's planes over the first: the first is shown alone");
+                None
+            }
+        };
+        made.push((format.0, pipeline.clone()));
+        pipeline
+    }
+
+    fn make(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
+        use windows::core::s;
+        let vs = compile(OVER_PASS, s!("corner"), s!("vs_5_1"))?;
+        let ps = compile(OVER_PASS, s!("over"), s!("ps_5_1"))?;
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        };
+        let mut blend = D3D12_BLEND_DESC::default();
+        // Premultiplied alpha: the plane's colour plus what is under it
+        // times one less the plane's alpha; the alpha kept as it was.
+        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            LogicOpEnable: false.into(),
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ZERO,
+            DestBlendAlpha: D3D12_BLEND_ONE,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+        formats[0] = format;
+        // SAFETY: the root signature is inside the pixel shader; the
+        // description points at live data and never releases its pointer.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: code(&vs[..]),
+                PS: code(&ps[..]),
+                BlendState: blend,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: formats,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
+            Ok((root, pipeline))
+        }
+    }
+}
+
+/// The format a plane is read as: its own, or for a typeless one the
+/// plain format of its family; `None`: not a colour format the pass reads.
+fn over_view_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(DXGI_FORMAT(match format.0 {
+        27 => 28,
+        23 => 24,
+        9 => 10,
+        90 => 87,
+        24 | 28 | 29 | 10 | 11 | 87 | 91 => format.0,
+        _ => return None,
+    }))
+}
+
+/// The root constants that place source rectangle `rect` of a `width` x
+/// `height` plane over the whole screen: where it starts and how much of
+/// the plane it spans, in texture coordinates (none: all of it).
+pub(crate) fn over_place(rect: Option<[i32; 4]>, width: u64, height: u32) -> [f32; 4] {
+    let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+    match rect {
+        Some([left, top, right, bottom]) if right > left && bottom > top => {
+            [left as f32 / w, top as f32 / h, (right - left) as f32 / w, (bottom - top) as f32 / h]
+        }
+        _ => [0.0, 0.0, 1.0, 1.0],
+    }
+}
+
+/// Records into `list` the draws of `over` onto `back` (in the render
+/// target state, `width` x `height`, of `format`), each plane over the
+/// one before; each plane is put back in its state. How many were drawn.
+fn record_over(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    (width, height, format): (u32, u32, DXGI_FORMAT),
+    over: &[Over<'_>],
+) -> usize {
+    const PIXEL_SHADER_RESOURCE: i32 = 0x80;
+    let Some(pass) = over_pass() else {
+        return 0;
+    };
+    let Some((root, pipeline)) = pass.pipeline(&host.device, format) else {
+        return 0;
+    };
+    let target = host.rtv(Some(back), None);
+    let mut drawn = 0;
+    for plane in over {
+        // SAFETY: a live resource.
+        let desc = unsafe { plane.texture.GetDesc() };
+        let Some(view_format) = over_view_format(desc.Format) else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(format = desc.Format.0, "a present's plane in a format the pass does not read: not drawn"));
+            continue;
+        };
+        let state = D3D12_RESOURCE_STATES(plane.state as i32);
+        let readable = D3D12_RESOURCE_STATES(PIXEL_SHADER_RESOURCE);
+        let slot = pass.next.fetch_add(1, Ordering::Relaxed) % OVER_VIEWS;
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: view_format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        let place = over_place(plane.rect, desc.Width, desc.Height);
+        // SAFETY: an open list; a slot of our heap; live resources and
+        // objects (the pass's own live as long as the process).
+        unsafe {
+            host.device.CreateShaderResourceView(
+                plane.texture,
+                Some(&view),
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: pass.cpu + (slot * pass.step) as usize,
+                },
+            );
+            if state != readable {
+                list.ResourceBarrier(&[transition(plane.texture, state, readable)]);
+            }
+            list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+            list.SetGraphicsRootSignature(&root);
+            list.SetPipelineState(&pipeline);
+            list.SetGraphicsRoot32BitConstants(0, 4, place.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(
+                1,
+                D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: pass.gpu + u64::from(slot * pass.step),
+                },
+            );
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            }]);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.DrawInstanced(3, 1, 0, 0);
+            if state != readable {
+                list.ResourceBarrier(&[transition(plane.texture, readable, state)]);
+            }
+        }
+        drawn += 1;
+    }
+    drawn
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
-    /// as frame `frame` (saved if captures are on). `None` if nothing was
-    /// shown; else, in diagnostics builds, whether the frame was black.
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+    /// with the planes `over` drawn over it in order, as frame `frame`
+    /// (saved if captures are on). `None` if nothing was shown; else, in
+    /// diagnostics builds, whether the frame was black.
+    pub(crate) fn present(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        over: &[Over<'_>],
+        frame: u64,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
@@ -7809,21 +8091,42 @@ impl Host {
                 ),
             ]);
             list.CopyResource(&back, texture);
-            #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
-                .then(|| crate::capture::read_back(&self.device, list, texture))
-                .flatten();
-            #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = frame;
-            list.ResourceBarrier(&[
-                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
-                transition(
+            // The planes over the first: drawn onto the back buffer, which
+            // is then what a capture reads.
+            if !over.is_empty() {
+                list.ResourceBarrier(&[transition(
                     &back,
                     D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                ),
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                let drawn_over = record_over(self, list, &back, (p.width, p.height, p.format), over);
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    tracing::info!(frame, planes = drawn_over, "a present's other planes are drawn over its first (VICTORY_PRESENT_PLANES=1)")
+                });
+            }
+            let read = if over.is_empty() { texture } else { &back };
+            #[cfg(feature = "diagnostics")]
+            let capture = crate::capture::wanted(frame)
+                .then(|| crate::capture::read_back(&self.device, list, read))
+                .flatten();
+            #[cfg(feature = "diagnostics")]
+            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, read) };
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (frame, read);
+            let back_now = if over.is_empty() {
+                D3D12_RESOURCE_STATE_COPY_DEST
+            } else {
+                D3D12_RESOURCE_STATE_COPY_SOURCE
+            };
+            list.ResourceBarrier(&[
+                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                transition(&back, back_now, D3D12_RESOURCE_STATE_PRESENT),
             ]);
             copy.close();
             match slot {
@@ -9114,5 +9417,152 @@ void main() {
             }
         }
         drop((a, b, trial));
+    }
+}
+
+/// The pass that draws a present's other planes over its first
+/// ([`record_over`]): the plain parts, and on the software adapter what it
+/// draws (`VICTORY_D3D12_WARP=1 cargo test --profile diag -p victory-gpu
+/// --features diagnostics warp_ -- --test-threads=1`).
+#[cfg(test)]
+mod over_tests {
+    use super::*;
+
+    #[test]
+    fn a_source_rectangle_places_that_part_of_the_plane_over_the_screen() {
+        assert_eq!(over_place(None, 3840, 2160), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(over_place(Some([0, 0, 1920, 1080]), 3840, 2160), [0.0, 0.0, 0.5, 0.5]);
+        assert_eq!(over_place(Some([960, 540, 3840, 2160]), 3840, 2160), [0.25, 0.25, 0.75, 0.75]);
+        // An empty or turned rectangle: all of it.
+        assert_eq!(over_place(Some([10, 10, 10, 20]), 100, 100), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(over_place(Some([0, 0, 0, 0]), 0, 0), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn planes_are_read_in_their_typed_formats() {
+        assert_eq!(over_view_format(DXGI_FORMAT(27)), Some(DXGI_FORMAT(28)));
+        assert_eq!(over_view_format(DXGI_FORMAT(28)), Some(DXGI_FORMAT(28)));
+        assert_eq!(over_view_format(DXGI_FORMAT(90)), Some(DXGI_FORMAT(87)));
+        assert_eq!(over_view_format(DXGI_FORMAT(9)), Some(DXGI_FORMAT(10)));
+        // A depth format is no plane to draw.
+        assert_eq!(over_view_format(DXGI_FORMAT(40)), None);
+    }
+
+    /// A committed `width` x `height` RGBA8 render target in the render
+    /// target state.
+    fn target(host: &Host, width: u64, height: u32) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut texture,
+                )
+                .expect("a render target");
+        }
+        texture.expect("a render target")
+    }
+
+    /// A half-transparent red plane (premultiplied: 0.5, 0, 0, 0.5) twice
+    /// the size of a blue screen comes out over it as the blend of the
+    /// two; its top-left quarter alone, as that quarter (here the same
+    /// colour, as the plane is all one).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn warp_a_plane_is_blended_over_the_screen_with_premultiplied_alpha() {
+        let Some(host) = host() else {
+            eprintln!("over_tests: skipped, no host device");
+            return;
+        };
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!("over_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1)");
+            return;
+        }
+        let screen = target(host, 4, 2);
+        let plane = target(host, 8, 4);
+        // The plane's left half opaque green, its right half half red.
+        let list = host.new_list().expect("a list");
+        // SAFETY: an open list; live resources in the render target state.
+        unsafe {
+            list.list.ClearRenderTargetView(host.rtv(Some(&screen), None), &[0.0, 0.0, 1.0, 1.0], None);
+            list.list.ClearRenderTargetView(host.rtv(Some(&plane), None), &[0.5, 0.0, 0.0, 0.5], None);
+            let left = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+            list.list.ClearRenderTargetView(host.rtv(Some(&plane), None), &[0.0, 1.0, 0.0, 1.0], Some(&[left]));
+        }
+        let over = [Over {
+            resource: 0,
+            texture: &plane,
+            state: D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+            rect: None,
+        }];
+        let drawn = record_over(host, &list.list, &screen, (4, 2, DXGI_FORMAT_R8G8B8A8_UNORM), &over);
+        assert_eq!(drawn, 1);
+        // SAFETY: an open list; a live resource.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &screen,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        let (buffer, footprint) = crate::capture::read_back(&host.device, &list.list, &screen).expect("a read back");
+        list.close();
+        host.execute(&[&list]);
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the submission was waited for; the buffer holds the rows.
+        let rows: Vec<[u8; 4]> = unsafe {
+            buffer.Map(0, None, Some(&mut data)).expect("mapped");
+            let pitch = footprint.Footprint.RowPitch as usize;
+            let mut px = Vec::new();
+            for y in 0..2 {
+                for x in 0..4 {
+                    let at = data.cast::<u8>().add(footprint.Offset as usize + y * pitch + x * 4);
+                    px.push([*at, *at.add(1), *at.add(2), *at.add(3)]);
+                }
+            }
+            buffer.Unmap(0, None);
+            px
+        };
+        let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(&x, y)| x.abs_diff(y) <= 2);
+        for y in 0..2 {
+            // Left half: opaque green over blue is green; the alpha stays.
+            for x in 0..2 {
+                assert!(near(rows[y * 4 + x], [0, 255, 0, 255]), "pixel {x},{y}: {:?}", rows[y * 4 + x]);
+            }
+            // Right half: 0.5 red + blue * 0.5.
+            for x in 2..4 {
+                assert!(near(rows[y * 4 + x], [128, 0, 128, 255]), "pixel {x},{y}: {:?}", rows[y * 4 + x]);
+            }
+        }
     }
 }
