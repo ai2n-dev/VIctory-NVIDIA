@@ -566,7 +566,7 @@ fn sorted_runs_over(runs: &[(usize, usize)], from: usize, to: usize, out: &mut V
 }
 
 /// Ranges in order, those that overlap or touch as one.
-fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (from, to) in ranges {
@@ -3357,7 +3357,11 @@ impl Shadow {
                     // go up by one table and one pass at the next send,
                     // and are noted for it (`Card::scatter`) inside the
                     // lock of the CPU's side, held from the read above.
-                    if merge_scatter() && let Some(card) = &self.card {
+                    // Only with the relay: its merge is the one that knows
+                    // to leave these runs alone (`card_merge_relay`); the
+                    // settle's merge without it (`card_merge`) takes any
+                    // byte the card holds otherwise for a shader's.
+                    if merge_scatter() && relay() && let Some(card) = &self.card {
                         if !scattering && (copy_runs + runs.len() > merge_scatter_min() || runs.len() > *runs_left) {
                             scattering = true;
                         }

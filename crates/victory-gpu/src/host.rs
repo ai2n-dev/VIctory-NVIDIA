@@ -3694,6 +3694,15 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     fill_check::line();
     fill_ahead::line(frames);
+    if crate::shadow::merge_scatter() {
+        let [passes, words, bytes, table] = crate::shadow::scatter_stats().map(|n| n as f64 / frames);
+        tracing::info!(
+            "scatter merge per frame: {passes:.1} passes, {words:.0} words, {:.1} KB of title bytes put in, {:.1} KB of tables \
+             (VICTORY_MERGE_SCATTER=1)",
+            bytes / 1024.0,
+            table / 1024.0
+        );
+    }
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
@@ -4522,8 +4531,51 @@ impl Host {
             }
         }
         // The upload buffers of this send's scatter tables
-        // ([`crate::shadow::merge_scatter`]), kept by the plan.
+        // ([`crate::shadow::merge_scatter`]), kept by the plan until its
+        // lists have run (`Host::card_done`).
         let mut tables: Vec<(ID3D12Resource, usize, u64)> = Vec::new();
+        // Per copy of `dirty`, in its order: the table its scatter pass
+        // reads and the table's entries. The bytes are the CPU side's now;
+        // the runs were noted in `Card::scatter_sent` with this send's
+        // number by `card_dirty`, so the relay's merge leaves them alone
+        // until a fetch behind this send. Without the pass (it could not
+        // be made, or no upload memory) the runs go up as copies of their
+        // own instead, which is as exact: they are byte-exact runs.
+        let mut scatters: Vec<Option<(ID3D12Resource, u32)>> = Vec::with_capacity(dirty.len());
+        for (shadow, ranges, scattered) in dirty.iter_mut() {
+            if scattered.is_empty() {
+                scatters.push(None);
+                continue;
+            }
+            let table = shadow.card_scatter_table(scattered);
+            let bytes = (table.len() * std::mem::size_of::<crate::shadow::ScatterEntry>()) as u64;
+            let buffer = work.scatter.as_mut().and_then(|scatter| match scatter.spare.iter().position(|s| s.2 >= bytes) {
+                Some(k) => Some(scatter.spare.swap_remove(k)),
+                None => {
+                    let size = bytes.max(64 << 10).next_power_of_two();
+                    let (buffer, data) = self.upload_buffer(size)?;
+                    name(&buffer, || "scatter table of title bytes for a copy in the card's memory".into());
+                    Some((buffer, data as usize, size))
+                }
+            });
+            let Some(buffer) = buffer.filter(|_| !table.is_empty()) else {
+                ranges.extend(scattered.drain(..));
+                *ranges = crate::shadow::joined(std::mem::take(ranges));
+                scatters.push(None);
+                continue;
+            };
+            // SAFETY: the buffer's mapping holds `buffer.2 >= bytes` bytes,
+            // and no list that reads it is on the card (it came back with
+            // its plan, or is new).
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), buffer.1 as *mut u8, bytes as usize) };
+            use crate::shadow::SCATTER_STATS;
+            SCATTER_STATS[0].fetch_add(1, Ordering::Relaxed);
+            SCATTER_STATS[1].fetch_add(table.len() as u64, Ordering::Relaxed);
+            SCATTER_STATS[3].fetch_add(bytes, Ordering::Relaxed);
+            SCATTER_STATS[4].fetch_add(1, Ordering::Relaxed);
+            scatters.push(Some((buffer.0.clone(), table.len() as u32)));
+            tables.push(buffer);
+        }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         // The changed bytes through the copy queue (`VICTORY_QUEUE2` bit
         // 2): the landing buffer they are in, in the order of `dirty`'s
@@ -4589,16 +4641,24 @@ impl Host {
                     // The hash passes over what was just sent up
                     // (`card_pass`): the pieces of each range, or of its
                     // runs (`rehash_runs`), all of them the first time.
-                    let rehash = |shadow: &Arc<crate::shadow::Shadow>, ranges: &[(usize, usize)], before: &ID3D12Resource, size: u64| {
+                    // With the scatter pass: the pieces its runs touch, too
+                    // (thousands of runs of a few bytes: always joined into
+                    // runs of pieces, each piece once).
+                    let rehash = |shadow: &Arc<crate::shadow::Shadow>,
+                                  ranges: &[(usize, usize)],
+                                  scattered: &[(usize, usize)],
+                                  before: &ID3D12Resource,
+                                  size: u64| {
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+                            ranges.iter().chain(scattered).map(|&(a, b)| shadow.card_run(a, b)).collect()
                         };
                         // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if rehash_runs() { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        let runs =
+                            if rehash_runs() || !scattered.is_empty() { crate::shadow::joined_piece_runs(runs) } else { runs };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -4610,7 +4670,7 @@ impl Host {
                     // its pass had the card do them one after the other).
                     let joined = card_hash64();
                     let mut sent = Vec::new();
-                    for (shadow, ranges) in &dirty {
+                    for ((shadow, ranges, scattered), table) in dirty.iter().zip(&scatters) {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
                         };
@@ -4623,6 +4683,33 @@ impl Host {
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        // The scatter pass ([`CARD_SCATTER`]): behind this
+                        // copy's own copies (a byte in both is the CPU
+                        // side's either way), on this queue behind every
+                        // flight sent before and ahead of this submission's
+                        // lists. The copy's buffer comes in as the copies
+                        // left it (or as the start of a list leaves a
+                        // buffer: common) and goes out for unordered access.
+                        let scattered_now = match (table, work.scatter.as_ref()) {
+                            (Some((table, count)), Some(pass)) => {
+                                let from = if ranges.is_empty() { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_COPY_DEST };
+                                list.ResourceBarrier(&[transition(&shadow.buffer, from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                                list.SetComputeRootSignature(&pass.root);
+                                list.SetPipelineState(&pass.pso);
+                                list.SetComputeRootShaderResourceView(1, table.GetGPUVirtualAddress());
+                                list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                                let mut base = 0u32;
+                                while base < *count {
+                                    let n = (*count - base).min(SCATTER_DISPATCH);
+                                    let constants = [base, n];
+                                    list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                                    list.Dispatch(n.div_ceil(64), 1, 1);
+                                    base += n;
+                                }
+                                true
+                            }
+                            _ => false,
+                        };
                         let Some(before) = before else {
                             continue;
                         };
@@ -4632,10 +4719,13 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        if !ranges.is_empty() {
+                        // (The transition out of unordered access also
+                        // has the scatter's stores done before the hash
+                        // reads them.)
+                        if !ranges.is_empty() || scattered_now {
                             let barrier = transition(
                                 &shadow.buffer,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                if scattered_now { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { D3D12_RESOURCE_STATE_COPY_DEST },
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             );
                             if joined {
@@ -4650,7 +4740,7 @@ impl Host {
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        rehash(shadow, ranges, &before, size);
+                        rehash(shadow, ranges, scattered, &before, size);
                     }
                     if joined {
                         if !sent.is_empty() {
@@ -4659,11 +4749,11 @@ impl Host {
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        for (shadow, ranges) in &dirty {
+                        for (shadow, ranges, scattered) in &dirty {
                             let Some((_, Some(before), size)) = shadow.card_sides() else {
                                 continue;
                             };
-                            rehash(shadow, ranges, &before, size);
+                            rehash(shadow, ranges, scattered, &before, size);
                         }
                     }
                     list.Close()?;
@@ -4681,11 +4771,12 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: dirty.into_iter().map(|(shadow, _, _)| shadow).collect(),
             lists: used,
             sent_as,
             inflight: false,
             inflight_landed: 0,
+            tables,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -4823,6 +4914,14 @@ impl Host {
         };
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
+        }
+        // The scatter tables its sync list read: free again (a few kept).
+        if let Some(scatter) = work.scatter.as_mut() {
+            scatter.spare.extend(plan.tables);
+            if scatter.spare.len() > 32 {
+                scatter.spare.sort_unstable_by_key(|s| std::cmp::Reverse(s.2));
+                scatter.spare.truncate(32);
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -9829,6 +9928,198 @@ void main() {
             if let Some(plan) = sent.card.take() {
                 host.card_done(plan);
             }
+        }
+        drop((a, b, trial));
+    }
+
+    /// Flight A: after `spin` steps, byte 1 of the word at `piece + 64 i`
+    /// (masked, as the translator stores a byte) and the whole word at
+    /// `piece + 64 i + 36`, for 64 values of `i`.
+    const SOME_BYTES: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
+cbuffer What : register(b0) { uint piece; uint spin; };
+RWByteAddressBuffer memory : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint h = 0u;
+    [loop]
+    for (uint s = 0u; s < spin; s++) {
+        h = (h ^ memory.Load(piece) ^ s) * 0x01000193u;
+    }
+    // (Never so: it keeps the loop from being taken out.)
+    if (h == 0x89ABCDEFu && spin == 7u) {
+        memory.Store(piece + 60u, h);
+    }
+    [loop]
+    for (uint i = 0u; i < 64u; i++) {
+        uint at = piece + 64u * i;
+        uint old;
+        memory.InterlockedAnd(at, 0xFFFF00FFu, old);
+        memory.InterlockedOr(at, (0xC0u + i) << 8, old);
+        memory.Store(at + 36u, 0xBEEF0000u | i);
+    }
+}
+"#;
+
+    /// Flight B: the 64 KiB at `from` copied to `to` (256 groups of 64).
+    const COPY_PIECE: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
+cbuffer What : register(b0) { uint from; uint to; };
+RWByteAddressBuffer memory : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    memory.Store(to + 4u * id.x, memory.Load(from + 4u * id.x));
+}
+"#;
+
+    /// `VICTORY_MERGE_SCATTER=1` (R1): flight A's shader writes some bytes
+    /// of piece 20 for a second or so; meanwhile the title rewrites 4,000
+    /// separate bytes of the same piece (64 of them in words whose byte 1
+    /// the shader stores). Flight B refreshes the copy and copies piece 20
+    /// to piece 30 on the card. With the switch the title's bytes go up by
+    /// one scatter pass and nothing is settled for them; without it (cap
+    /// of `VICTORY_MERGE_RUNS`) the flights are settled first. Either way
+    /// title memory, the copy's CPU side and what B saw on the card hold
+    /// the shader's bytes and the title's, each where it wrote.
+    #[test]
+    fn warp_title_bytes_under_a_flights_writes_go_up_by_one_scatter() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let Some(host) = host() else {
+            return;
+        };
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!("queue2_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)");
+            return;
+        }
+        if !relay() || !late_exact() {
+            eprintln!("queue2_tests: skipped, title bytes are put in under flights only with the relay (VICTORY_RELAY=2)");
+            return;
+        }
+        const PIECE: usize = 64 << 10;
+        const LEN: usize = 4 << 20;
+        const P: usize = 20 * PIECE;
+        const Q: usize = 30 * PIECE;
+        const TRIAL_AT: usize = 40 * PIECE;
+        const TITLE_BYTES: usize = 4000;
+        // SAFETY: a plain allocation of our own.
+        let title = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as *mut u8;
+        assert!(!title.is_null());
+        let dword = |at: usize| unsafe { title.add(at).cast::<u32>() };
+        let first = |i: usize| 0x5A00_0000 | i as u32;
+        for i in 0..LEN / 4 {
+            // SAFETY: inside the allocation.
+            unsafe { dword(i * 4).write_volatile(first(i)) };
+        }
+        crate::shadow::register(0x53_5353, title as u64, LEN as u64);
+        let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
+        if !shadow.carded() {
+            eprintln!("queue2_tests: skipped, the copy is not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)");
+            return;
+        }
+        let pipeline = |source: &str| -> (ID3D12RootSignature, ID3D12PipelineState) {
+            let code = compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the test's shader");
+            // SAFETY: the shader's own root signature; plain creation.
+            unsafe {
+                let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("a root signature");
+                let pso = host
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .expect("a pipeline");
+                (root, pso)
+            }
+        };
+        let (some, copy) = (pipeline(SOME_BYTES), pipeline(COPY_PIECE));
+        // A list that refreshes the whole copy, declares `declared` written
+        // and runs `what` with `constants`, `groups` groups.
+        let record = |what: &(ID3D12RootSignature, ID3D12PipelineState), declared: usize, constants: [u32; 2], groups: u32| {
+            let list = host.new_list().expect("a host list");
+            shadow.refresh(&list, title as u64, LEN as u64);
+            shadow.gpu_writes(&list, (title as usize + declared) as u64, PIECE as u64);
+            // SAFETY: an open list; the copy's buffer, with unordered
+            // access; the shader's own root signature.
+            unsafe {
+                list.list.SetComputeRootSignature(&what.0);
+                list.list.SetPipelineState(&what.1);
+                list.list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                list.list.SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                list.list.Dispatch(groups, 1, 1);
+            }
+            list.close();
+            list
+        };
+        // How many steps keep the card busy for a second or so.
+        const TRIAL: u32 = 1 << 20;
+        let trial = record(&some, TRIAL_AT, [TRIAL_AT as u32, TRIAL], 1);
+        let timing = std::time::Instant::now();
+        host.execute(&[&trial]);
+        let took = timing.elapsed().as_secs_f64().max(1e-4);
+        let spin = (f64::from(TRIAL) * 1.5 / took).clamp(f64::from(TRIAL), 2.0e9) as u32;
+        let stale = || LATE_STATS[WHY_STALE].load(Ordering::Relaxed);
+        let scatters = || crate::shadow::SCATTER_STATS[4].load(Ordering::Relaxed);
+        let (stale_before, scatters_before) = (stale(), scatters());
+        // Flight A, on the card for a second or so.
+        let a = record(&some, P, [P as u32, spin], 1);
+        host.execute_own(&a);
+        // The title's bytes: one in each 8, byte 2 of its word (so byte 2
+        // of the shader's masked words, never a byte the shader stores).
+        let title_byte = |j: usize| 0x80 | (j & 0x7F) as u8;
+        for j in 0..TITLE_BYTES {
+            // SAFETY: inside the allocation.
+            unsafe { title.add(P + 8 * j + 2).write_volatile(title_byte(j)) };
+        }
+        let a_running = flying();
+        // Flight B: the copy refreshed under A, piece 20 copied to 30.
+        let b = record(&copy, Q, [P as u32, Q as u32], (PIECE / 4 / 64) as u32);
+        host.execute_own(&b);
+        let (stale_after, scatters_after) = (stale(), scatters());
+        settle_now(WHY_SYNC);
+        eprintln!(
+            "queue2_tests: VICTORY_MERGE_SCATTER {}: {} settles for title memory changed under shader writes, {} scatter passes; A in the air at B: {a_running}; {spin} steps",
+            crate::shadow::merge_scatter(),
+            stale_after - stale_before,
+            scatters_after - scatters_before
+        );
+        // What piece 20 must hold: the first bytes, the shader's, the title's.
+        let mut want: Vec<u8> = (P / 4..(P + PIECE) / 4).flat_map(|i| first(i).to_le_bytes()).collect();
+        for i in 0..64 {
+            want[64 * i + 1] = 0xC0 + i as u8;
+            want[64 * i + 36..64 * i + 40].copy_from_slice(&(0xBEEF_0000u32 | i as u32).to_le_bytes());
+        }
+        for j in 0..TITLE_BYTES {
+            want[8 * j + 2] = title_byte(j);
+        }
+        // SAFETY: inside the allocation.
+        let held = |at: usize| unsafe { std::slice::from_raw_parts(title.add(at), PIECE) }.to_vec();
+        let first_wrong = |got: &[u8]| got.iter().zip(&want).position(|(g, w)| g != w);
+        assert_eq!(first_wrong(&held(P)), None, "title memory of piece 20 (offset in it)");
+        assert_eq!(first_wrong(&held(Q)), None, "what flight B found on the card in piece 20 (offset in it)");
+        assert_eq!(first_wrong(&shadow.card_cpu_peek(P, P + PIECE)), None, "the copy's CPU side of piece 20 (offset in it)");
+        assert_eq!(first_wrong(&shadow.card_cpu_peek(Q, Q + PIECE)), None, "the copy's CPU side of piece 30 (offset in it)");
+        // Nothing else moved.
+        for i in (0..LEN / 4).filter(|&i| ![P, Q, TRIAL_AT].contains(&(i * 4 / PIECE * PIECE))) {
+            // SAFETY: inside the allocation.
+            assert_eq!(unsafe { dword(i * 4).read_volatile() }, first(i), "dword {i} of title memory changed");
+        }
+        if crate::shadow::merge_scatter() && a_running {
+            assert_eq!(stale_after, stale_before, "flights settled for title bytes the scatter pass should have taken");
+            assert_eq!(scatters_after - scatters_before, 1, "one scatter pass for the copy in B's submission");
         }
         drop((a, b, trial));
     }
