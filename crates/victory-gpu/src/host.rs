@@ -3386,23 +3386,118 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
+    settle_now_as(why, if why == WHY_VALUE { HOLD_VALUE } else { HOLD_OTHER });
+}
+
+/// [`settle_now`], the submission lock held as `who` (a `HOLD_` kind).
+fn settle_now_as(why: usize, who: usize) {
     if !late() {
         return;
     }
     let Some(host) = host() else {
         return;
     };
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let mut submitted = lock_submitted(host, who);
     host.settle(&mut submitted, why);
 }
 
 /// [`settle_now`] at a present, and for a fence the title blocks on
 /// ([`settle_unlocked`] with `VICTORY_SETTLE_UNLOCKED=1`).
 pub(crate) fn settle_for_present() {
-    if settle_unlocked_on() { settle_unlocked(WHY_SYNC) } else { settle_now(WHY_SYNC) }
+    if settle_unlocked_on() { settle_unlocked(WHY_SYNC, HOLD_PRESENT) } else { settle_now_as(WHY_SYNC, HOLD_PRESENT) }
 }
 pub(crate) fn settle_for_fence() {
-    if settle_unlocked_on() { settle_unlocked(WHY_FENCE) } else { settle_now(WHY_FENCE) }
+    if settle_unlocked_on() { settle_unlocked(WHY_FENCE, HOLD_FENCE) } else { settle_now_as(WHY_FENCE, HOLD_FENCE) }
+}
+
+/// Who takes the submission lock, for counter C3 ([`lock_submitted`]): a
+/// submission (preparation to send), the settle at a present, for a
+/// blocking fence wait, when the card is done ([`late_helper`]), for a wait
+/// for a memory value, any other.
+const HOLD_SUBMIT: usize = 1;
+const HOLD_PRESENT: usize = 2;
+const HOLD_FENCE: usize = 3;
+const HOLD_CARD_DONE: usize = 4;
+const HOLD_VALUE: usize = 5;
+const HOLD_OTHER: usize = 6;
+
+/// The `HOLD_` kind that took the submission lock last (so, while it is
+/// held, who holds it; 0 before anyone took it).
+static HOLDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counter C3, since the last frame line: for submissions that found the
+/// submission lock held, the microseconds they waited for it and the
+/// waits, per `HOLD_` kind of the holder (index `2 * kind`, `2 * kind + 1`).
+static LOCK_WAITS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+
+/// Counter C3, since the last frame line: what a submission did before it
+/// counted as started (the copystat "waiting for the submission lock" is
+/// all of it), microseconds: the lock, settles, `sync_heaps`, the sweep
+/// (with its settle), `make_waiting`; then submissions.
+static BEFORE_START: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The submission lock, taken as `who` (a `HOLD_` kind); a submission that
+/// finds it held counts the wait by who holds it (C3). No other change.
+fn lock_submitted(host: &Host, who: usize) -> std::sync::MutexGuard<'_, u64> {
+    let guard = match host.submitted.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let held_by = HOLDER.load(Ordering::Relaxed).min(HOLD_OTHER);
+            let waiting = std::time::Instant::now();
+            let guard = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            if who == HOLD_SUBMIT {
+                LOCK_WAITS[2 * held_by].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                LOCK_WAITS[2 * held_by + 1].fetch_add(1, Ordering::Relaxed);
+            }
+            guard
+        }
+    };
+    HOLDER.store(who, Ordering::Relaxed);
+    guard
+}
+
+/// For the frame-rate line, with [`late`] (prefix "submission lock per
+/// frame:"): C3 ([`LOCK_WAITS`], [`BEFORE_START`]) and the settles by
+/// cause. Before `late_line` takes its counts.
+fn lock_line(frames: f64) {
+    let w: Vec<f64> = LOCK_WAITS.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let b: Vec<f64> = BEFORE_START.iter().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let s = |why: usize| LATE_STATS[why].load(Ordering::Relaxed) as f64 / frames;
+    let waits: f64 = w.iter().skip(1).step_by(2).sum();
+    let us: f64 = w.iter().step_by(2).sum();
+    let held = |kind: usize| format!("{:.1} ms ({:.1}x)", w[2 * kind] / 1000.0, w[2 * kind + 1]);
+    tracing::info!(
+        "submission lock per frame: submissions found it held {waits:.1} times and waited {:.1} ms for it, held by: another \
+         submission {}, a present settle {}, a blocking fence settle {}, the card-done settle {}, a memory-value settle {}, \
+         another settle {}, not known {}; before a submission counted as started ({:.1} submissions): {:.1} ms for the lock, \
+         {:.1} ms in settles, {:.1} ms syncing heaps, {:.1} ms sweeping, {:.1} ms making waiting slots; settles by cause: \
+         synchronous or present {:.1}, card done {:.1}, memory value {:.1}, title memory changed under shader writes {:.1}, \
+         title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, bottom-of-pipe writes {:.1}, blocking fence {:.1}",
+        us / 1000.0,
+        held(HOLD_SUBMIT),
+        held(HOLD_PRESENT),
+        held(HOLD_FENCE),
+        held(HOLD_CARD_DONE),
+        held(HOLD_VALUE),
+        held(HOLD_OTHER),
+        held(0),
+        b[5],
+        b[0] / 1000.0,
+        b[1] / 1000.0,
+        b[2] / 1000.0,
+        b[3] / 1000.0,
+        b[4] / 1000.0,
+        s(WHY_SYNC),
+        s(WHY_CARD_DONE),
+        s(WHY_VALUE),
+        s(WHY_STALE),
+        s(WHY_READ),
+        s(WHY_RUN),
+        s(WHY_MOST),
+        s(WHY_WRITES),
+        s(WHY_FENCE),
+    );
 }
 
 /// Whether the settles at a present and for a fence the title blocks on
@@ -3453,7 +3548,7 @@ fn settle_unlocked_on() -> bool {
 ///   again without the lock (as the thread that settles when the card is
 ///   done does), at most a few times, then under the lock as before. The
 ///   settle under the lock then finds the card done and only merges.
-fn settle_unlocked(why: usize) {
+fn settle_unlocked(why: usize, who: usize) {
     if !late() {
         return;
     }
@@ -3462,7 +3557,7 @@ fn settle_unlocked(why: usize) {
     };
     // The ticket, under the submission lock (see above).
     let ticket = |host: &Host| {
-        let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let _submitted = lock_submitted(host, who);
         let line = line();
         (line.taken + line.line.len() as u64, line.target, line.line.is_empty() && !line.settling)
     };
@@ -3473,7 +3568,7 @@ fn settle_unlocked(why: usize) {
     }
     // SAFETY: a plain event of our own, closed below.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
-        settle_now(why);
+        settle_now_as(why, who);
         return;
     };
     let (_, mut target, empty) = ticket(host);
@@ -3489,7 +3584,7 @@ fn settle_unlocked(why: usize) {
                 }
             }
         }
-        let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = lock_submitted(host, who);
         let now = line().target;
         tries += 1;
         if now == target || tries >= 3 {
@@ -3561,7 +3656,7 @@ fn late_helper() {
             }
         }
         {
-            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let mut submitted = lock_submitted(host, HOLD_CARD_DONE);
             // Something newer went up meanwhile: the card is waited for
             // again, the submitting thread is not held up for it.
             if line().target != target {
@@ -3825,6 +3920,7 @@ fn late_line(frames: f64) {
             table / 1024.0
         );
     }
+    lock_line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
@@ -6014,7 +6110,10 @@ impl Host {
         crate::profile::seen(crate::profile::Seen::Submit);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // C3: where the time before `started` goes.
+        let asked = std::time::Instant::now();
+        let mut submitted = lock_submitted(self, HOLD_SUBMIT);
+        let locked = std::time::Instant::now();
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
@@ -6031,9 +6130,11 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        let settled_first = std::time::Instant::now();
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
         crate::descriptor::sync_heaps();
+        let synced = std::time::Instant::now();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -6050,6 +6151,7 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
+        let swept = std::time::Instant::now();
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -6058,6 +6160,13 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        for (i, (from, to)) in [(asked, locked), (locked, settled_first), (settled_first, synced), (synced, swept), (swept, started)]
+            .into_iter()
+            .enumerate()
+        {
+            BEFORE_START[i].fetch_add(to.saturating_duration_since(from).as_micros() as u64, Ordering::Relaxed);
+        }
+        BEFORE_START[5].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let lock = (started - called).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
