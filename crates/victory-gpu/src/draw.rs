@@ -321,6 +321,14 @@ pub(crate) enum Ind {
 
 static INDIRECT_STATS: [AtomicU64; Ind::Count as usize] = [const { AtomicU64::new(0) }; Ind::Count as usize];
 
+/// How many host groups run each of the console's groups of compute
+/// pipeline `p` (`victory_shader::emit::HostShader::group_split`; 1: one):
+/// a console wave64 program of several waves that share nothing, each wave
+/// a host group, so a dispatch runs that many times the groups in x.
+fn group_split(p: &HostPipeline) -> u32 {
+    p.stages.first().map_or(1, |s| s.translated().host.group_split).max(1)
+}
+
 fn ind(i: Ind) {
     INDIRECT_STATS[i as usize].fetch_add(1, Ordering::Relaxed);
 }
@@ -1177,6 +1185,12 @@ impl State {
         }
         if !self.bind(list, p, false) {
             return false;
+        }
+        // The sky the stand-in for the indirect light may follow.
+        if let Some(&sky) = self.targets.first()
+            && p.stages.iter().any(|s| s.shader.ambient == Some(crate::ambient::Role::Sky))
+        {
+            crate::ambient::sky_drawn(sky);
         }
         let l = &list.list;
         // Vertex buffers the input layout reads.
@@ -2375,6 +2389,9 @@ impl State {
             }
             return;
         }
+        if self.idle_without_rays() {
+            return;
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
@@ -2403,9 +2420,89 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        // A program whose console groups run as several host groups each
+        // (`HostShader::group_split`): that many times the groups in x.
+        let split = group_split(p);
+        let Some(x) = x.checked_mul(split).filter(|&n| n <= 65_535 || split == 1) else {
+            once!(groups = x, split, "a dispatch of split groups past 65,535 in x dropped");
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.ambient(list, p);
+    }
+
+    /// Whether the bound program only serves rays that do not run and is
+    /// left out while the stand-in for their light is on
+    /// ([`crate::ambient::Role::ActivateRays`]).
+    fn idle_without_rays(&self) -> bool {
+        let idle = crate::ambient::on()
+            && crate::pipeline::has_ambient_role(self.pipeline as This, crate::ambient::Role::ActivateRays);
+        if idle {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!("ambient light: the program that activates the screen probes' rays is left out (no rays run)");
+            });
+        }
+        idle
+    }
+
+    /// After a dispatch of `p`: the stand-in for the indirect light, if `p`
+    /// is the program that resolves it or the reflections' last
+    /// ([`crate::ambient`]). Its pass binds a pipeline, root signature and
+    /// heap of its own: the next draw or dispatch sets the title's again.
+    fn ambient(&mut self, list: &HostList, p: &HostPipeline) {
+        use crate::ambient::Role;
+        let Some((stage, role)) = p
+            .stages
+            .first()
+            .and_then(|s| Some((s, s.shader.ambient.filter(|r| matches!(r, Role::Resolve | Role::Reflections))?)))
+        else {
+            return;
+        };
+        if !crate::ambient::on() {
+            return;
+        }
+        let view = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            let u = stage.translated().used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                return None;
+            };
+            crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+        };
+        let done = if role == Role::Reflections {
+            match view(ResourceType::Uav, crate::ambient::REFLECTIONS) {
+                Some(View::Unordered(r, ..)) if r != 0 => crate::ambient::hold(list, r as This),
+                _ => {
+                    once!("ambient light: the reflections' program has no image where it was seen");
+                    false
+                }
+            }
+        } else {
+            match view(ResourceType::Uav, crate::ambient::LIGHT) {
+                Some(View::Unordered(r, ..)) if r != 0 => {
+                    let depth = match view(ResourceType::Srv, crate::ambient::DEPTH) {
+                        Some(View::Shader(d, _)) if d != 0 => Some(d as This),
+                        _ => None,
+                    };
+                    crate::ambient::replace(list, r as This, depth)
+                }
+                _ => {
+                    once!("ambient light: the resolve has no light image where it was seen");
+                    false
+                }
+            }
+        };
+        if done {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+        }
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -3256,6 +3353,9 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
         }
+        if self.idle_without_rays() {
+            return false;
+        }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -3413,7 +3513,9 @@ impl State {
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    // (a program of split groups: the clamp multiplies the groups in x)
+                    let split = if kind == DISPATCH { group_split(p) } else { 1 };
+                    crate::indirect::bound_split(list, (&args.buffer, offset), count_arg, (kind, step, records), split)
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
@@ -3471,6 +3573,7 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.ambient(list, p);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

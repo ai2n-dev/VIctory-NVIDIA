@@ -268,6 +268,11 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Compute: how many host thread groups run each of the console's (1: one). More than 1 for
+    /// a console wave64 program of several waves that share nothing, run with each console wave
+    /// as a host group of its own (`lower::with_split_groups`): a dispatch runs this many times
+    /// as many groups in x.
+    pub group_split: u32,
 }
 
 impl HostShader {
@@ -453,13 +458,31 @@ pub fn emit(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
+                let bases = [
+                    deep.as_ref().map(|f| &f.0),
+                    forms[1].1.as_ref().map(|f| &f.0),
+                    forms[0].1.as_ref().map(|f| &f.0),
+                    Some(p),
+                ];
+                // A group of several console waves that share nothing (no LDS, no `s_barrier`):
+                // each console wave as a host group of its own (`lower::with_split_groups`; the
+                // dispatch runs `HostShader::group_split` times the groups), where the branches
+                // around its cross-lane code can be taken wave-wide as in a group of one wave.
+                // `VICTORY_WAVE_SPLIT=0` turns it off.
+                let split_on = std::env::var_os("VICTORY_WAVE_SPLIT").is_none_or(|v| v != "0");
+                if split_on && let crate::native::StageIo::Cs(cs) = &native.io {
+                    for base in bases.into_iter().flatten() {
+                        let Some(k) = lower::split_groups_fit(base, cs.threads, cs.lds_bytes()) else {
+                            continue;
+                        };
+                        let again = lower::with_split_groups(k, || widen(c, native, base, why));
+                        report(&format!("split into {k} groups of one console wave, wave-wide branches"), &again);
+                        if done(&again) {
+                            return again.map(|(shader, _)| shader);
+                        }
+                    }
+                }
                 if wide_on {
-                    let bases = [
-                        deep.as_ref().map(|f| &f.0),
-                        forms[1].1.as_ref().map(|f| &f.0),
-                        forms[0].1.as_ref().map(|f| &f.0),
-                        Some(p),
-                    ];
                     // (each form in turn: `widen` refuses one where a barrier could hang, and
                     // another form of the same program may have no such loop)
                     for base in bases.into_iter().flatten() {
@@ -571,6 +594,8 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        // (split groups: each host group is one console wave)
+        crate::native::StageIo::Cs(_) if lower::split_for(native, p) > 1 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -739,6 +764,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        group_split: lower::split_for(native, p),
     };
     Ok((shader, wave_size))
 }
@@ -1114,6 +1140,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            group_split: 1,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1126,6 +1153,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                group_split: 1,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -1622,6 +1650,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                group_split: 1,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [

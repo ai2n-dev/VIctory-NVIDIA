@@ -119,8 +119,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
         uint3 g = src_args.Load3(src_at);
+        // A program whose console groups each run as `split` host groups
+        // (flags bits 8-15): that many times the groups in x; a count that
+        // would not fit 32 bits is bounded below like any other.
+        uint split = (has_count >> 8) & 0xffu;
+        if (split > 1u) {
+            g.x = g.x > 0xffffffffu / split ? 0xffffffffu : g.x * split;
+        }
         // Up to WIDEST groups in x run as asked (`widest`).
         g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+        if (split > 1u) {
+            // (whole console groups only, where the bound cut some)
+            g.x -= g.x % split;
+        }
         // x * y fits 32 bits where it is looked at; the whole count may not.
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
@@ -374,9 +385,26 @@ pub(crate) fn bound(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
+    bound_split(list, src, count, spec, 1)
+}
+
+/// [`bound`] for dispatches of a program whose console groups each run as
+/// `split` host groups (`victory_shader::emit::HostShader::group_split`):
+/// the clamp multiplies each record's groups in x by `split` (1..=255)
+/// before bounding them.
+pub(crate) fn bound_split(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    split: u32,
+) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if !(1..=255).contains(&split) || split > 1 && spec.0 != 2 {
+        return None;
+    }
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, count, spec, false, split).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -396,7 +424,7 @@ pub(crate) fn bound_ahead(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, None, spec, true, 1).then_some(dst)
 }
 
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
@@ -412,9 +440,10 @@ fn clamp_into(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     ahead: bool,
+    split: u32,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp_split(c, &list.list, (dst, before), budget, src, count, spec, ahead, split);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -430,13 +459,33 @@ fn clamp_into(
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp_split(c, l, dst, budget, src, count, spec, ahead, 1)
+}
+
+/// [`record_clamp_as`], each dispatch record's groups in x multiplied by
+/// `split` (1..=255) first ([`bound_split`]).
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_split(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
+    split: u32,
 ) -> bool {
+    if !(1..=255).contains(&split) {
+        return false;
+    }
     let Some(bytes) = validate_layout(
         (kind, stride, records),
         src_offset,
@@ -480,7 +529,9 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
+    // (bits 8-15 of the flags: the split's factor, read for dispatches only; 0 and 1: none)
+    let flags = has_count | (u32::from(ahead) << 1) | if split > 1 { split << 8 } else { 0 };
+    let constants = [kind, stride, records, args_offset, flags, count_offset];
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -1488,6 +1539,73 @@ void main() {
                 self.list.Reset(&self.allocator, None).unwrap();
             }
         }
+    }
+
+    /// A dispatch of a program whose console groups run as two host groups
+    /// each (`HostShader::group_split`, [`bound_split`]): the clamp doubles
+    /// each record's groups in x, keeps y and z and the words after, and a
+    /// count it must bound stays whole console groups (even).
+    #[test]
+    fn warp_split_groups_double_the_groups_in_x() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const STRIDE: u32 = 16;
+        let records: [[u32; 4]; 4] = [[3, 2, 1, 0x1234_5678], [0, 1, 1, 7], [0xFFFF_FFFF, 1, 1, 8], [65_535, 1, 1, 9]];
+        let bytes = (STRIDE as usize) * records.len();
+        let (src, src_ptr, _) = warp.shared_buffer(bytes as u64);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(bytes as u64);
+        let dst = warp.default_uav(bytes as u64);
+        // SAFETY: mapped buffers nothing reads yet; an open list and live buffers.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            for (r, words) in records.iter().enumerate() {
+                for (w, &word) in words.iter().enumerate() {
+                    src_ptr.cast::<u32>().add(r * 4 + w).write_volatile(word);
+                }
+            }
+            assert!(record_clamp_split(
+                &warp.clamp,
+                &warp.list,
+                (&dst, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                (&src, 0),
+                None,
+                (2, STRIDE, records.len() as u32),
+                false,
+                2,
+            ));
+            warp.list.ResourceBarrier(&[transition(
+                &dst,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, bytes as u64);
+        }
+        warp.submit_and_wait();
+        // SAFETY: the copy finished; the mapping covers `bytes`.
+        let got: Vec<u32> = (0..records.len() * 4).map(|i| unsafe { back_ptr.cast::<u32>().add(i).read_volatile() }).collect();
+        assert_eq!(&got[0..4], &[6, 2, 1, 0x1234_5678], "3 groups: 6 host groups");
+        assert_eq!(&got[4..8], &[0, 1, 1, 7], "none: none");
+        let wide = widest(&warp.device).max(65_535);
+        for r in [2usize, 3] {
+            let x = got[r * 4];
+            // (all ones may be run empty by the bound on a whole dispatch)
+            assert!((x > 0 || r == 2) && x <= wide && x % 2 == 0, "record {r}: {x} groups in x, bounded and whole");
+            assert_eq!(&got[r * 4 + 1..r * 4 + 4], &[1, 1, records[r][3]]);
+        }
+        assert!(!record_clamp_split(
+            &warp.clamp,
+            &warp.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src, 0),
+            None,
+            (2, STRIDE, 1),
+            false,
+            256,
+        ));
     }
 
     /// The card runs every group of an indirect dispatch of more than
