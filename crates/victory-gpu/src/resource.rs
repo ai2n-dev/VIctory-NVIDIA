@@ -1444,7 +1444,7 @@ pub(crate) fn room() -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used + crate::shadow::card_room_kept() + targets_room_kept() < budget / 100 * room_percent()
+            used + crate::shadow::card_room_kept() + targets_room_kept(budget) < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1452,8 +1452,11 @@ pub(crate) fn room() -> bool {
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (unset: 3,072 or a
+/// fifth of the card's `budget`, whichever is less; 0: none) less what such
+/// copies hold now. (The fifth: on an 8 GB card, budget 7,189 MB, the
+/// Series S profile's targets held 1,355 MB, and 3,072 kept 1,717 MB more
+/// free, so textures were refused with the card at 70 % of its budget.)
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
 /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
@@ -1468,15 +1471,17 @@ pub(crate) fn room() -> bool {
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
 #[cfg(windows)]
-pub(crate) fn targets_room_kept() -> u64 {
+pub(crate) fn targets_room_kept(budget: u64) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
-    });
+    static MOST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let most = MOST
+        .get_or_init(|| {
+            std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|mb| mb.min(8192) << 20)
+        })
+        .unwrap_or_else(|| (3072u64 << 20).min(budget / 5));
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     most.saturating_sub(targets)
@@ -1498,6 +1503,23 @@ pub(crate) fn room_lately() -> bool {
     let room = room();
     LAST.store((tenth << 1) | u64::from(room), Relaxed);
     room
+}
+
+/// How long a host copy of a texture the title fills may stand idle before
+/// [`let_go_idle`] lets it go while the texture queue still has room
+/// ([`room`]): `VICTORY_TEXTURE_KEEP_S` seconds (60 unless set; 0: off, the
+/// pressure-scaled 1 to 5 s of `vram_idle_ms` always, as before). On an
+/// 8 GB card (run luz, 26/11) 24,386 copies (5.4 GB) were let go after
+/// those few seconds with the card at 70 % of its budget, so turning back
+/// showed black surfaces until they were made again. Once the queue has no
+/// room the short timeouts apply as before.
+#[cfg(windows)]
+fn keep_idle_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let s = std::env::var("VICTORY_TEXTURE_KEEP_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60);
+        (s > 0).then_some(s * 1000)
+    })
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
@@ -1766,7 +1788,9 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    let idle_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    let idle_ms = keep_idle_ms()
+        .filter(|_| room_lately())
+        .unwrap_or_else(|| crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory())));
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
