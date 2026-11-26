@@ -1265,8 +1265,8 @@ fn plane_stride(read: Reader, params: usize, table: usize) -> Option<usize> {
 }
 
 /// Whether a present shows every plane it is given, each over the one
-/// before (`VICTORY_PRESENT_PLANES=1`), rather than the first plane's first
-/// resource alone. With the Series S profile the title draws its logos,
+/// before (the default; `VICTORY_PRESENT_PLANES=0` turns it off), rather
+/// than the first plane's first resource alone. With the Series S profile the title draws its logos,
 /// start-up videos, loading screen and HUD into a 3840x2160 plane of their
 /// own (two textures, one a frame) over the 1920x1080 plane of the 3D
 /// picture: shown alone, that one is black until the world draws into it
@@ -1275,7 +1275,7 @@ fn plane_stride(read: Reader, params: usize, table: usize) -> Option<usize> {
 /// placement is not read).
 pub(crate) fn present_planes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_PLANES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_PRESENT_PLANES").is_some_and(|v| v == "0"))
 }
 
 /// The resources present `planes` of `plane_parameters` shows ([`Shown`]);
@@ -1402,7 +1402,7 @@ fn note_planes(planes: u32, plane_parameters: *const Plane) {
     tracing::info!(
         planes,
         stride = ?stride,
-        shown = if present_planes() { "every plane, each over the one before" } else { "the first plane's first resource alone (VICTORY_PRESENT_PLANES=1: every plane)" },
+        shown = if present_planes() { "every plane, each over the one before" } else { "the first plane's first resource alone (VICTORY_PRESENT_PLANES=0)" },
         words = %words.join(" "),
         "a present of a new shape: {text}"
     );
