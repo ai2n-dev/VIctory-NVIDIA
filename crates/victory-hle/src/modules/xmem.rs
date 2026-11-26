@@ -356,7 +356,84 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-struct Section(HANDLE);
+struct Section {
+    handle: HANDLE,
+    /// Bytes.
+    size: usize,
+    /// With [`page_views`]: a view of our own on the whole section, made on
+    /// the first DirectStorage write into it (0: the host refused one), and
+    /// which of its pages are committed through it, a bit each.
+    whole: std::sync::OnceLock<usize>,
+    committed: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+impl Section {
+    fn new(handle: HANDLE, size: usize) -> Section {
+        let words = if page_views() { (size / PAGE).div_ceil(64) } else { 0 };
+        Section {
+            handle,
+            size,
+            whole: std::sync::OnceLock::new(),
+            committed: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Pages `[index, index + n)` through the whole-section view, committed;
+    /// `None` without that view (then a view of their own is mapped).
+    fn shown(&self, index: usize, n: usize) -> Option<usize> {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        if self.committed.is_empty() || (index + n) * PAGE > self.size {
+            return None;
+        }
+        let base = *self.whole.get_or_init(|| {
+            // SAFETY: a section we own, mapped whole; the view lives as long
+            // as the section (unmapped in `drop`). Reserved, not committed.
+            let at = unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.size) };
+            if at.Value.is_null() {
+                tracing::warn!(size = self.size, error = %std::io::Error::last_os_error(), "a whole view of physical pages refused (VICTORY_PAGE_VIEWS)");
+            }
+            at.Value as usize
+        });
+        if base == 0 {
+            return None;
+        }
+        let at = base + index * PAGE;
+        let bit = |p: usize| (&self.committed[p / 64], 1u64 << (p % 64));
+        let done = (index..index + n).all(|p| {
+            let (word, bit) = bit(p);
+            word.load(Ordering::Acquire) & bit != 0
+        });
+        if !done {
+            // Committed through one view is committed for every view.
+            if !commit(at, n * PAGE) {
+                return None;
+            }
+            for p in index..index + n {
+                let (word, bit) = bit(p);
+                word.fetch_or(bit, Ordering::AcqRel);
+            }
+        }
+        Some(at)
+    }
+}
+
+/// Whether DirectStorage writes into physical pages go through one view of
+/// each section kept for the section's life (`VICTORY_PAGE_VIEWS=1`), its
+/// pages committed once, instead of a view mapped, committed and unmapped
+/// for every request (off: as before). Each of those is a call that waits
+/// for the process's address-space lock (behind the guards' thousands of
+/// protection changes a frame and the title's own mapping calls), and the
+/// unmap flushes every processor's translation cache: in the loading
+/// behind the world's first frame the workers were busy 10-14 at a time
+/// while reading only 0.3-0.9 at a time (run b-base1).
+fn page_views() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("VICTORY_PAGE_VIEWS").is_some_and(|v| v == "1");
+        tracing::info!(on, "DirectStorage writes physical pages through a kept view of each section (VICTORY_PAGE_VIEWS=1)");
+        on
+    });
+    *ON
+}
 
 // SAFETY: a section handle may be used from any thread.
 unsafe impl Send for Section {}
@@ -365,8 +442,16 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        if let Some(&at) = self.whole.get()
+            && at != 0
+        {
+            // SAFETY: our whole view; nothing borrows it any more (views
+            // of ours hold the section).
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }) };
+        }
         // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.0) };
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -458,7 +543,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section(handle));
+    let section = Arc::new(Section::new(handle, size));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -498,6 +583,9 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
 struct View {
     at: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
+    /// A piece of the section's whole view ([`page_views`]), held alive by
+    /// the section: not unmapped when dropped.
+    kept: Option<Arc<Section>>,
 }
 
 impl View {
@@ -505,10 +593,14 @@ impl View {
     fn map(slice: &Slice, n: usize) -> Option<View> {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
+        if let Some(at) = slice.section.shown(slice.index, n) {
+            let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void };
+            return Some(View { at, len, kept: Some(slice.section.clone()) });
+        }
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
             MapViewOfFile(
-                slice.section.0,
+                slice.section.handle,
                 FILE_MAP_WRITE,
                 (offset >> 32) as u32,
                 offset as u32,
@@ -518,7 +610,7 @@ impl View {
         if at.Value.is_null() {
             return None;
         }
-        let view = View { at, len };
+        let view = View { at, len, kept: None };
         commit(at.Value as usize, len).then_some(view)
     }
 
@@ -533,6 +625,9 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        if self.kept.is_some() {
+            return; // a piece of the section's whole view
+        }
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(self.at) };
     }
@@ -796,7 +891,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
         );
         MapViewOfFile3(
-            slice.section.0,
+            slice.section.handle,
             GetCurrentProcess(),
             base as *const c_void,
             (slice.index * PAGE) as u64,
@@ -824,7 +919,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
-    victory_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     for k in 0..len.div_ceil(PAGE) {
         physical.shown.entry(slice.key(k)).or_default().push(base + k * PAGE);
     }
@@ -1347,6 +1442,43 @@ mod tests {
     fn page_bytes(page: usize) -> Vec<u8> {
         let slice = physical().pages.get(&page).cloned().expect("known page");
         View::map(&slice, 1).expect("mapped").bytes().to_vec()
+    }
+
+    /// Writes through a section's whole view (`VICTORY_PAGE_VIEWS=1`) are
+    /// what a view of the pages' own reads, and the pieces stay usable
+    /// after earlier ones are dropped.
+    #[test]
+    fn a_whole_section_view_writes_what_page_views_read() {
+        let size = 4 * PAGE;
+        // SAFETY: plain section creation, as `XMemAllocatePhysicalPages`.
+        let handle = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, size as u32, std::ptr::null())
+        };
+        assert!(!handle.is_null());
+        let mut section = Section::new(handle, size);
+        section.committed = (0..1).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        let section = Arc::new(section);
+        for round in 0..3u8 {
+            for (index, n) in [(0, 1), (1, 2), (3, 1), (0, 4)] {
+                let slice = Slice { section: section.clone(), index };
+                let mut view = View::map(&slice, n).expect("a piece of the whole view");
+                assert!(view.kept.is_some());
+                view.bytes().iter_mut().enumerate().for_each(|(i, b)| *b = (i as u8) ^ round ^ index as u8);
+                drop(view);
+                section.whole.get().expect("made");
+                // A view of its own (not the whole one) reads the bytes.
+                let own = {
+                    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+                    // SAFETY: as in `View::map`.
+                    let at = unsafe { MapViewOfFile(section.handle, FILE_MAP_WRITE, 0, (index * PAGE) as u32, n * PAGE) };
+                    View { at, len: n * PAGE, kept: None }
+                };
+                // SAFETY: committed above through the whole view.
+                let bytes = unsafe { std::slice::from_raw_parts(own.at.Value.cast::<u8>(), own.len) };
+                assert!(bytes.iter().enumerate().all(|(i, &b)| b == (i as u8) ^ round ^ index as u8), "{round} {index} {n}");
+            }
+        }
+        assert_eq!(section.committed[0].load(Ordering::Relaxed), 0b1111);
     }
 
     #[test]
