@@ -270,11 +270,10 @@ struct File {
 /// and 990 MB/s through one per worker (their 7900 XTX machine, NVMe).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Io {
-    /// `one` (the default): every worker through the handle the title
-    /// opened, as before.
+    /// `one`: every worker through the handle the title opened, as before.
     One,
-    /// `handles`: a handle of its own for each worker, opened again from
-    /// the title's on the worker's first read of the file.
+    /// `handles` (the default): a handle of its own for each worker, opened
+    /// again from the title's on the worker's first read of the file.
     Handles,
     /// `overlapped`: one more handle, opened for overlapped reads, which
     /// the host runs side by side; each worker waits for its own.
@@ -285,10 +284,11 @@ impl Io {
     fn chosen() -> Io {
         static CHOSEN: OnceLock<Io> = OnceLock::new();
         *CHOSEN.get_or_init(|| {
+            // Default `handles` since 26/11 (start-up runs: world ~66 s against ~71 s, never worse).
             let io = match std::env::var("VICTORY_DSTORAGE_IO").as_deref().map(str::trim) {
-                Ok("handles") => Io::Handles,
+                Ok("one") => Io::One,
                 Ok("overlapped") => Io::Overlapped,
-                _ => Io::One,
+                _ => Io::Handles,
             };
             tracing::info!(?io, "dstorage: how files are read (VICTORY_DSTORAGE_IO=one|handles|overlapped)");
             io
@@ -998,7 +998,9 @@ fn queue(this: QueueRef, command: Command) {
 fn at_submit() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_DSTORAGE_AT_SUBMIT").is_some_and(|v| v == "1");
+        // On by default since 26/11: a correctness fix (reads no longer start before the title
+        // filled in the page lists); `VICTORY_DSTORAGE_AT_SUBMIT=0` restores reads at half a queue.
+        let on = !std::env::var_os("VICTORY_DSTORAGE_AT_SUBMIT").is_some_and(|v| v == "0");
         tracing::info!(on, "dstorage: requests start at the title's submit (VICTORY_DSTORAGE_AT_SUBMIT=1), not at half a queue");
         on
     })
