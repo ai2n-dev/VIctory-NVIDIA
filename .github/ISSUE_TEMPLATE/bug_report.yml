@@ -1,0 +1,54 @@
+name: Bug / Crash Report
+description: Report a crash, stutter regression, or rendering issue on VIctory-NVIDIA-LowStutter
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please attach **both logs** from the affected run. Never attach proprietary game files, binaries, or game screenshots (see `docs/asset-policy.md`).
+  - type: dropdown
+    id: launcher-mode
+    attributes:
+      label: Launch Method / Mode
+      options:
+        - "PLAY_FRAMEGEN.cmd - Mode 1 (Series X 1440p + DLSS Quality + FG)"
+        - "PLAY_FRAMEGEN.cmd - Mode 2 (Series X 1440p + DLSS Quality, no FG)"
+        - "PLAY_FRAMEGEN.cmd - Mode 3 (Series S + DLSS Quality + FG)"
+        - "PLAY_FRAMEGEN.cmd - Mode 4 (Series X 1440p + DLSS Performance + FG)"
+        - "PLAY_FRAMEGEN.cmd - Mode 5 (EXTREME Series S)"
+        - "PLAY_FRAMEGEN.cmd - Mode 6 (EXTREME Series X)"
+        - "Direct victory.exe"
+        - "Custom CLI / environment switches"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Release Version or Commit Hash
+      placeholder: "e.g. v1.0.0 or 06e3b68"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, Driver, CPU, RAM & Windows Version
+      placeholder: "e.g. RTX 4070 12 GB (driver 572.xx), i7-11700K, 32 GB RAM, Windows 11 24H2"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened & Steps to Reproduce
+      placeholder: "Describe the issue, scene/timing, and whether it also reproduces on upstream VIctory-NVIDIA."
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Play Log & Crash Log Excerpts
+      description: |
+        Paste relevant lines (or attach sanitized text logs) from:
+        1. `%LOCALAPPDATA%\victory\logs\victory-nvidia-*.log`
+        2. `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`
+      render: text

@@ -1,0 +1,40 @@
+name: Fork CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  policy-and-tests:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Asset Policy Check
+        run: cargo xtask policy
+      - name: Shader Unit & WARP Waterfall Tests
+        run: |
+          cargo test --locked -p victory-shader --lib resource::tests
+          cargo test --locked -p victory-shader --lib emit::waterfall_tests
+      - name: GPU Hot-Path & Pipeline Tests
+        run: |
+          cargo test --locked -p victory-gpu --lib descriptor::host::
+          cargo test --locked -p victory-gpu --lib draw::
+          cargo test --locked -p victory-gpu --lib pipeline::make::
+          cargo test --locked -p victory-gpu --lib shadow::
+      - name: Launcher Unit Tests
+        run: cargo test --locked -p victory --bin victory

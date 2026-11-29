@@ -1,0 +1,48 @@
+name: FPS & Stutter Benchmark
+description: Share measured FPS, frame-time, and stutter results on your hardware
+title: "[Benchmark]: "
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share real numbers from the `F3` overlay or `%LOCALAPPDATA%\victory\logs\` to help tune worker pools and VRAM headroom across RTX 20/30/40/50 GPUs. Do not attach game files or game screenshots (`docs/asset-policy.md`).
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware (GPU + VRAM, CPU, RAM, SSD, OS)
+      placeholder: "e.g. RTX 4070 12 GB, i7-11700K (8C/16T), 32 GB DDR4, NVMe SSD, Windows 11"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Launcher Preset Used
+      options:
+        - "Mode 1 - Series X 1440p + DLSS Quality + FG"
+        - "Mode 2 - Series X 1440p + DLSS Quality, no FG"
+        - "Mode 3 - Series S + DLSS Quality + FG"
+        - "Mode 4 - Series X 1440p + DLSS Performance + FG"
+        - "Mode 5 - EXTREME Series S"
+        - "Mode 6 - EXTREME Series X"
+        - "Direct victory.exe / Custom"
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured Results (FPS, FG, Frame Time, Stutter)
+      placeholder: |
+        - Build / version: v1.0.0
+        - Pre-translated shaders + `victory warm` run?: Yes / No
+        - Rendered FPS / FG FPS:
+        - Frame time & stutter behavior (before vs after upstream if tested):
+        - RAM / VRAM usage:
+    validations:
+      required: true
+  - type: textarea
+    id: log-summary
+    attributes:
+      label: Optional Play-Log Summary Lines
+      description: Paste the `preparing per frame` / `card's clock per frame` lines from the end of your play log.
+      render: text

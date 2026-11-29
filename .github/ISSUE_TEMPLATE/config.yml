@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Discussions (Setup, Tuning & Benchmarks)
+    url: https://github.com/tiadiff/VIctory-NVIDIA-LowStutter/discussions
+    about: Ask configuration questions, share launcher presets, or discuss performance findings.
+  - name: Asset Policy (Required Reading)
+    url: https://github.com/tiadiff/VIctory-NVIDIA-LowStutter/blob/main/docs/asset-policy.md
+    about: Never upload or link proprietary game files, binaries, or game screenshots.
