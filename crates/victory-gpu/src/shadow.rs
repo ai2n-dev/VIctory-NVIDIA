@@ -552,6 +552,30 @@ fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
     true
 }
 
+/// Whether `card_room_for` checks critical title-buffer VRAM admission against
+/// the adapter's real DXGI hardware budget (up to 92%) when `VICTORY_VRAM_BUDGET_MB`
+/// artificially caps texture streaming lower (`VICTORY_CARD_REAL_BUDGET=0` reverts
+/// to the capped budget). Prevents 8 GB texture caps (e.g. 5800 MB) from starving
+/// the world-load burst of ~1 GB shader buffers and locking the game to ~6 FPS CPU
+/// snapshotting.
+fn card_real_budget_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REAL_BUDGET").is_none_or(|v| v != "0"))
+}
+
+fn card_buffer_ceiling(
+    capped_budget: u64,
+    real_budget: Option<u64>,
+    hundredths: u64,
+    use_real: bool,
+) -> u64 {
+    let capped_line = capped_budget / 100 * hundredths;
+    if use_real && let Some(real) = real_budget && real > capped_budget {
+        return capped_line.max(real / 100 * 92);
+    }
+    capped_line
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
@@ -575,30 +599,32 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
-    {
-        // Said, with the numbers it was decided by: run 193 made 31 copies
-        // of 95 and no line named the others. The first 64, then every
-        // 32nd.
-        let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
-        let bytes = CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
-        if n <= 64 || n.is_multiple_of(32) {
-            tracing::info!(
-                "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
-                 {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
-                size >> 10,
-                used >> 20,
-                budget >> 20,
-                (budget / 100 * hundredths) >> 20,
-                CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
-                most >> 20,
-                n,
-                bytes >> 20,
-                crate::frame::current()
-            );
+    if let Some([budget, used, ..]) = host.video_memory() {
+        let real_budget = host.video_memory_groups().map(|[own, _]| own[0]);
+        let ceiling = card_buffer_ceiling(budget, real_budget, hundredths, card_real_budget_on());
+        if used + size > ceiling {
+            // Said, with the numbers it was decided by: run 193 made 31 copies
+            // of 95 and no line named the others. The first 64, then every
+            // 32nd.
+            let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
+            let bytes = CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
+            if n <= 64 || n.is_multiple_of(32) {
+                tracing::info!(
+                    "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
+                     {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
+                    size >> 10,
+                    used >> 20,
+                    budget >> 20,
+                    ceiling >> 20,
+                    CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+                    most >> 20,
+                    n,
+                    bytes >> 20,
+                    crate::frame::current()
+                );
+            }
+            return None;
         }
-        return None;
     }
     if !reserve_card_copy_bytes(&CARD_BYTES[0], size, most) {
         return None;
@@ -9368,6 +9394,27 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (512 << 10, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+    }
+
+    #[test]
+    fn card_buffer_ceiling_prevents_8gb_texture_cap_from_starving_shader_buffers() {
+        const MIB: u64 = 1 << 20;
+        let capped = 5800 * MIB;
+        let real = 7200 * MIB;
+        // Without the real-budget guard, 5683 MB in use exceeds 97% of 5800 MB (5626 MB)
+        // and refuses critical title buffers during world load.
+        let old_line = super::card_buffer_ceiling(capped, Some(real), 97, false);
+        assert_eq!(old_line >> 20, 5626);
+        // With the real-budget guard, shader buffers see 92% of the real 7200 MB budget (6624 MB)
+        // while texture streaming keeps its strict 5800 MB ceiling.
+        let new_line = super::card_buffer_ceiling(capped, Some(real), 97, true);
+        assert_eq!(new_line >> 20, 6624);
+        assert!(5683 * MIB < new_line);
+        // When no artificial cap is set (capped == real), upstream 97% rule is unchanged.
+        assert_eq!(
+            super::card_buffer_ceiling(real, Some(real), 97, true),
+            real / 100 * 97
+        );
     }
 
     #[test]
