@@ -1,9 +1,9 @@
 @echo off
-title MoisesVI - 8GB VRAM-Guard Launcher - 720p DLSS 4 Quality Preset K + FG 3x
+title MoisesVI v0.2.1 - 8GB VRAM-Guard + Selective Mip-Drop + FG 3x
 echo ============================================================================
-echo   MoisesVI - 8GB VRAM-Guard Profile (by Moises)
+echo   MoisesVI v0.2.1 - 8GB VRAM-Guard Profile (by Moises)
 echo   720p Internal + DLSS 4 Quality Preset K + FrameGen 3x
-echo   Auto VRAM Guard: VRAM=5800 MB / Tex=2200 MB / Sweep=2500 ms
+echo   Auto 8GB Guard: VRAM=5800 MB / Tex=2000 MB / MipDrop=1024px / CardBuf=1280 MB
 echo   Controls: F1 = Settings Menu / F3 = Live Telemetry Overlay
 echo ============================================================================
 echo.
