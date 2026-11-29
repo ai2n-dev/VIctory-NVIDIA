@@ -50,8 +50,9 @@ All runs executed on **Windows 10 Pro (19045)**, **NVIDIA Driver 621.1.0**, **Re
 | **MoisesVI `F7` (Blackwell 4x)** | **626p DLSS 4 Balanced Preset K + FG 4x + VRAM-Guard** | **`21.35`** | **`23.0`** | **`16.2`** | **`25.5`** | **`38.5`** | **`1.3`** | **`7.2`** | **`6604 MB`** | **`0`** | **`66/0` (100%)** | **`11/102s` (10.8%)** |
 | **MoisesVI `F8` (Ultra-Safe)** | **626p Balanced + `VRAM=5600 / Tex=1800` + FG 3x** | **`21.05`** | **`23.3`** | **`15.9`** | **`25.6`** | **`39.6`** | **`1.3`** | **`7.5`** | **`6228 MB`** | **`0`** | **`68/0` (100%)** | **`8/103s` (7.8%)** |
 | **4.5-Min Endurance (`270s`)** | **Continuous 9-cycle 360° city roam (`F6`)** | **`20.52`** | **`22.5`** | **`14.7`** | **`26.2`** | **`39.5`** | **`1.3`** | **`7.2`** | **`6681 MB`** | **`0`** | **`276/0` (100%)** | **`32/312s` (10.3%)** |
+| **Live Foreground + OBS 1080p60 (`178s`)** | **Interactive city play (`6,961 draws/frame`, `F6` + FG 3x + OBS NVENC)** | **`13.59`** | — | — | **`18.4`** | **`53.2`** | **`6.4`** | — | `<7127 MB` | **`0`** | **100%** | **40.5 avg / 72 max FG 3x** |
 
-> With DLSS Frame Generation `3x` active in foreground Direct-Flip, `21.2–26.2` real Base FPS delivers **`~64–78 FPS` displayed** on screen (`~85 FPS` with Blackwell `4x`) — with **zero VRAM overflows**, **100% DLSS success**, and **all shadows, foliage, and reflections intact**.
+> **Unedited Live Gameplay Proof (1080p60 NVENC, `F3` overlay visible):** [Download / Watch `MoisesVI-RTX5060-8GB-Unedited-1080p60.mp4`](https://github.com/moisessalescarvalho123456-create/MoisesVI/releases/download/v0.1.0-moisesvi/MoisesVI-RTX5060-8GB-Unedited-1080p60.mp4) (`40.5 FPS` avg / `72 FPS` peak displayed with DLSS Frame Generation `3x` over `178s` continuous heavy-draw gameplay while recording 1080p60 simultaneously, **`0` VRAM errors**).
 > Running `victory.exe warm --used --jobs 16` after the explorer pass pre-compiled **3,702 host D3D12 pipelines** (`4,280 s` / `71.3 min` of cumulative single-thread shader compilation saved!).
 
 ---
