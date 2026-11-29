@@ -457,6 +457,7 @@ fn apply_8gb_vram_guard(
         ("VICTORY_SWEEP_EVERY_MS", "2500"),
         ("VICTORY_TEXTURE_KEEP", "0"),
         ("VICTORY_SAMPLED_EVICT", "1"),
+        ("VICTORY_TEXTURE_DROP_MIN_DIM", "1024"),
         ("VICTORY_WATER_LIGHT", "0"),
         ("VICTORY_SKIP_BINK", "1"),
         ("VICTORY_DLSS_PRESET", "k"),
@@ -1310,11 +1311,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     if vram_guard_on {
         if let Some(mb) = vram_mb {
             println!(
-                "MoisesVI 8GB VRAM-Guard active ({mb} MiB GPU): VRAM=5800 MB, Tex=2200 MB, Room=52%, Sweep=2500 ms, DLSS Preset K"
+                "MoisesVI 8GB VRAM-Guard active ({mb} MiB GPU): VRAM=5800 MB, Tex=2200 MB, MipDrop>=1024px, Room=52%, Sweep=2500 ms, DLSS Preset K"
             );
         } else {
             println!(
-                "MoisesVI 8GB VRAM-Guard forced (--vram-8gb): VRAM=5800 MB, Tex=2200 MB, Room=52%, Sweep=2500 ms, DLSS Preset K"
+                "MoisesVI 8GB VRAM-Guard forced (--vram-8gb): VRAM=5800 MB, Tex=2200 MB, MipDrop>=1024px, Room=52%, Sweep=2500 ms, DLSS Preset K"
             );
         }
         if s.get("VICTORY_WC_BAR").is_some_and(|v| v == "1") {
@@ -2080,6 +2081,7 @@ VICTORY_MENU_S_RES=360
         assert_eq!(s8.get("VICTORY_SWEEP_EVERY_MS").map(String::as_str), Some("2500"));
         assert_eq!(s8.get("VICTORY_TEXTURE_KEEP").map(String::as_str), Some("0"));
         assert_eq!(s8.get("VICTORY_SAMPLED_EVICT").map(String::as_str), Some("1"));
+        assert_eq!(s8.get("VICTORY_TEXTURE_DROP_MIN_DIM").map(String::as_str), Some("1024"));
         assert_eq!(s8.get("VICTORY_WATER_LIGHT").map(String::as_str), Some("0"));
         assert_eq!(s8.get("VICTORY_SKIP_BINK").map(String::as_str), Some("1"));
         assert_eq!(s8.get("VICTORY_DLSS_PRESET").map(String::as_str), Some("k"));
@@ -2089,6 +2091,7 @@ VICTORY_MENU_S_RES=360
         let (s16, _, active16) = settings_with_vram(&o, &[], Some(dir), Some(16_384), false);
         assert!(!active16);
         assert!(!s16.contains_key("VICTORY_VRAM_BUDGET_MB"));
+        assert!(!s16.contains_key("VICTORY_TEXTURE_DROP_MIN_DIM"));
         assert_eq!(s16.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("80"));
     }
 

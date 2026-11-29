@@ -353,14 +353,27 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
     if !done {
         let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        // Every blob is read, or nothing moves: the old folder is removed below, so a blob
+        // skipped here would be lost for good. An unreadable one leaves the container where
+        // it is (not listed) and says why. (Upstream: deynesdev/Protonida @ 270bda3a, GPL-3.0.)
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for e in std::fs::read_dir(old).ok()? {
+            let e = match e {
+                Ok(e) => e,
+                Err(error) => {
+                    tracing::warn!(container = name, %error, "game save not moved: its folder could not be listed");
+                    return None;
+                }
+            };
+            let Some(blob) = e.file_name().to_str().and_then(decode) else { continue };
+            match std::fs::read(e.path()) {
+                Ok(data) => blobs.push((blob, data)),
+                Err(error) => {
+                    tracing::warn!(container = name, blob, %error, "game save not moved: a blob could not be read");
+                    return None;
+                }
+            }
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
@@ -1414,6 +1427,23 @@ mod tests {
         );
         let v = current_named(&c.dir, "Player").unwrap().unwrap();
         assert_eq!((v.dir.file_name(), v.display.as_str()), (Some("v1".as_ref()), "Chapter 1"));
+    }
+
+    /// A blob of the old layout that cannot be read stops the move: the old folder and
+    /// every byte in it stay (it was removed with the blob left out).
+    #[test]
+    fn an_unreadable_old_blob_keeps_the_old_folder() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves.path().join(format!("{:016X}", xuser::XUID)).join("scid");
+        let old = root.join("Player");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("Save%20Game%20Header"), b"header").unwrap();
+        // A folder where a blob file should be: reading it fails.
+        std::fs::create_dir_all(old.join("Save%20Game%20Data")).unwrap();
+        let p = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert!(old.exists());
+        assert_eq!(std::fs::read(old.join("Save%20Game%20Header")).unwrap(), b"header");
+        assert!(current_named(&p.container("Player").dir, "Player").unwrap().is_none());
     }
 
     /// An empty configuration id names none. As a folder name it would be

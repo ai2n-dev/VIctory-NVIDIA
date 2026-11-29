@@ -402,14 +402,28 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether title texture `this` already has a lazily allocated colour twin.
+/// Upstream fix: trustno1-coder/VIctory-NVIDIA @ 4ffb47bb (GPL-3.0).
 #[cfg(windows)]
 pub(crate) fn has_twin(this: This) -> bool {
     if this.is_null() {
         return false;
     }
+    if !lazy_twins() {
+        // Made at the first question, so no sync into the twin is skipped
+        // (a twin made later started from stale content: block artifacts).
+        return ensure_twin(this).is_some();
+    }
     let r = resource(this);
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     made.as_ref().is_some_and(|(_, twin)| twin.is_some())
+}
+
+/// `VICTORY_LAZY_TWINS=1`: a depth texture's colour twin is made only when a
+/// view first needs it, and syncs into it are skipped until then.
+#[cfg(windows)]
+fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TWINS").is_some_and(|v| v == "1"))
 }
 
 /// Ensures title texture `this`'s depth-UAV colour twin is allocated if eligible.
@@ -1397,6 +1411,9 @@ struct Hosted {
     slot_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
+    /// Set by exact GPU-to-GPU copy callers (`want_level(..., 0)`) that require
+    /// the host texture to match the full title dimensions with `base == 0`.
+    exact_full: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1467,12 +1484,54 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     base
 }
 
+/// Minimum texture dimension (width or height, in texels) at which MoisesVI's
+/// selective mip-0 drop activates (`VICTORY_TEXTURE_DROP_MIN_DIM`, default `0` = off;
+/// e.g. `1024` drops mip 0 only on `>= 1024px` streamed read-only 2D textures while
+/// preserving full native resolution on all `<= 512px` textures such as faces, eyes,
+/// clothes, weapons, and UI). Cuts giant-texture VRAM and upload traffic by ~75%.
+#[cfg(windows)]
+fn texture_drop_min_dim() -> u64 {
+    static MIN_DIM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN_DIM.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_DROP_MIN_DIM")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Pure helper for [`selective_mip_drop`]: returns `1` when a read-only 2D
+/// texture with at least 3 mips meets or exceeds `min_dim`, else `0`.
+#[cfg(windows)]
+fn selective_mip_drop_for(desc: &ResourceDesc, min_dim: u64) -> u32 {
+    const TEXTURE_2D: u32 = 3;
+    if min_dim == 0
+        || !fills(desc)
+        || desc.dimension != TEXTURE_2D
+        || desc.depth_or_array_size != 1
+        || desc.mip_levels < 3
+        || desc.sample_count > 1
+    {
+        return 0;
+    }
+    if desc.width.max(u64::from(desc.height)) >= min_dim {
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
+fn selective_mip_drop(desc: &ResourceDesc) -> u32 {
+    selective_mip_drop_for(desc, texture_drop_min_dim())
+}
+
 /// The bytes of title memory a placed texture with the resource description
 /// `desc` is read from for a view that starts at level `first`; `None` as
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    if first == 0 || !held_only() {
+    if (first == 0 && texture_drop_min_dim() == 0) || !held_only() {
         return placed_bytes(desc);
     }
     type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
@@ -1484,11 +1543,15 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
             let whole = placed_bytes(desc)?;
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            let effective = first.max(selective_mip_drop(&d));
+            if effective == 0 {
+                return Some(whole);
+            }
             let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
                 return Some(whole);
             };
             let layout = &t.planes[0].layout;
-            Some(layout.bytes_from(read_from(layout, first)).min(whole))
+            Some(layout.bytes_from(read_from(layout, effective)).min(whole))
         })
     })
 }
@@ -1505,12 +1568,25 @@ static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec:
 #[cfg(windows)]
 pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// A view of the placed texture `this` that starts at level `first` is made
-/// or brought up to date: a host copy without that level is replaced by one
-/// with it (made and filled at the next use; the slots that show the old
-/// one go on showing it until that is done).
+/// A view or GPU copy of the placed texture `this` that starts at level `first`
+/// is made or brought up to date. Callers that need exact full-resolution host
+/// dimensions (such as GPU-to-GPU copies) use [`want_level`]; shader SRV views
+/// use [`want_view_level`], which respects [`selective_mip_drop`].
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
+    want_level_inner(this, first, true);
+}
+
+/// Same as [`want_level`] for shader SRV views: respects MoisesVI's selective
+/// mip-0 drop (`VICTORY_TEXTURE_DROP_MIN_DIM`) unless an exact GPU copy pinned
+/// this texture to full resolution.
+#[cfg(windows)]
+pub(crate) fn want_view_level(this: This, first: u32) {
+    want_level_inner(this, first, false);
+}
+
+#[cfg(windows)]
+fn want_level_inner(this: This, first: u32, exact: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() || !held_only() {
         return;
@@ -1519,12 +1595,20 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
+    if exact && first == 0 {
+        r.host.exact_full.store(true, Relaxed);
+    }
+    let effective = if exact || r.host.exact_full.load(Relaxed) {
+        first
+    } else {
+        first.max(selective_mip_drop(&r.desc))
+    };
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
-        r.host.wanted.fetch_min(first, Relaxed);
+        r.host.wanted.fetch_min(effective, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    if host.base == 0 || host.base <= base_level(&r.desc, effective) {
         return;
     }
     // One the host GPU wrote holds what title memory does not: made again
@@ -1535,7 +1619,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     if placed_copied() && crate::texture::host_wrote(this as usize) {
         return;
     }
-    r.host.wanted.store(first, Relaxed);
+    r.host.wanted.store(effective, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
@@ -1921,14 +2005,22 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         // The levels views show ([`held_only`]), those of the slots shaders
-        // pick by index among them.
+        // pick by index among them, plus MoisesVI's selective mip-0 drop for
+        // giant streamed 2D textures (`VICTORY_TEXTURE_DROP_MIN_DIM`).
         let mut base = 0;
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
+            let drop = if r.host.exact_full.load(Relaxed) {
+                0
+            } else {
+                selective_mip_drop(&r.desc)
+            };
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             if first != u32::MAX {
-                base = base_level(&r.desc, first);
+                base = base_level(&r.desc, first.max(drop));
+            } else if drop > 0 {
+                base = base_level(&r.desc, drop);
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
@@ -4391,6 +4483,7 @@ fn hand_out_resource(
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
+            exact_full: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -6790,6 +6883,53 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// MoisesVI selective mip-0 drop: preserves 100% native resolution for
+    /// <= 512px textures (faces, eyes, clothes, weapons, UI), 1-2 mip LUTs/UI,
+    /// render targets/UAVs/depth, and texture arrays, while dropping mip 0
+    /// on >= 1024px streamed read-only 2D textures (-75% VRAM & upload bytes).
+    #[cfg(windows)]
+    #[test]
+    fn selective_mip_drop_keeps_small_textures_and_drops_giant_mip0() {
+        let tex = |w: u64, h: u32, mips: u16, layers: u16, flags: u32| ResourceDesc {
+            dimension: 3, // TEXTURE_2D
+            alignment: 0,
+            width: w,
+            height: h,
+            depth_or_array_size: layers,
+            mip_levels: mips,
+            format: 98, // BC7_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0x105,
+            flags,
+        };
+        // Off (0) drops nothing.
+        assert_eq!(selective_mip_drop_for(&tex(2048, 2048, 12, 1, 0), 0), 0);
+        // Small textures (faces, eyes, UI, weapons <= 512px) stay native.
+        assert_eq!(selective_mip_drop_for(&tex(512, 512, 10, 1, 0), 1024), 0);
+        assert_eq!(selective_mip_drop_for(&tex(256, 512, 10, 1, 0), 1024), 0);
+        // Giant streamed 2D textures (>= 1024px, >= 3 mips) drop mip 0 -> base = 1.
+        let giant_1k = tex(1024, 1024, 11, 1, 0);
+        let giant_2k = tex(2048, 2048, 12, 1, 0);
+        let giant_rect = tex(1024, 512, 11, 1, 0);
+        assert_eq!(selective_mip_drop_for(&giant_1k, 1024), 1);
+        assert_eq!(selective_mip_drop_for(&giant_2k, 1024), 1);
+        assert_eq!(selective_mip_drop_for(&giant_rect, 1024), 1);
+        assert_eq!(base_level(&giant_1k, 1), 1);
+        assert_eq!(base_level(&giant_2k, 1), 1);
+        assert_eq!(base_level(&giant_rect, 1), 1);
+        // Threshold 2048 keeps 1024px native and only drops >= 2048px.
+        assert_eq!(selective_mip_drop_for(&giant_1k, 2048), 0);
+        assert_eq!(selective_mip_drop_for(&giant_2k, 2048), 1);
+        // Safety guards: 1-2 mip atlases/LUTs, RTs/depth/UAVs, and arrays are untouched.
+        assert_eq!(selective_mip_drop_for(&tex(2048, 2048, 1, 1, 0), 1024), 0);
+        assert_eq!(selective_mip_drop_for(&tex(2048, 2048, 2, 1, 0), 1024), 0);
+        assert_eq!(selective_mip_drop_for(&tex(2048, 2048, 12, 1, 1), 1024), 0); // RT
+        assert_eq!(selective_mip_drop_for(&tex(2048, 2048, 12, 1, 2), 1024), 0); // Depth
+        assert_eq!(selective_mip_drop_for(&tex(2048, 2048, 12, 1, 4), 1024), 0); // UAV
+        assert_eq!(selective_mip_drop_for(&tex(2048, 2048, 12, 6, 0), 1024), 0); // Cubemap/array
     }
 
     /// Once render targets settle, their reserve must stop vetoing the first
