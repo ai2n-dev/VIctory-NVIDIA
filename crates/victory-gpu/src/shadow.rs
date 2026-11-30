@@ -90,24 +90,67 @@ impl UnchangedPages {
     }
 
     fn differs(&mut self, address: usize, current: &[u8], before: &[u8]) -> bool {
+        self.differs_with(address, current.len(), || page_equal(current, before))
+    }
+
+    fn known_equal(&self, address: usize) -> bool {
+        self.pages[address / PAGE - self.start / PAGE]
+    }
+
+    fn differs_with(&mut self, address: usize, len: usize, equal: impl FnOnce() -> bool) -> bool {
         let page = address / PAGE;
         let unchanged = &mut self.pages[page - self.start / PAGE];
         if *unchanged {
             return false;
         }
-        if !page_equal(current, before) {
+        if !equal() {
             return true;
         }
         // A later range can touch bytes a partial comparison missed. At
         // the edges, only bytes covered by the snapshot can be compared.
         *unchanged = address == (page * PAGE).max(self.start)
-            && address + current.len() == ((page + 1) * PAGE).min(self.end);
+            && address + len == ((page + 1) * PAGE).min(self.end);
         false
     }
 
     fn clear(&mut self) {
         self.pages.clear();
     }
+}
+
+/// Read-only parallel scan of an already completed dense buffer. Split on
+/// guest page boundaries, including partial first and last pages. Writes
+/// and watch-epoch updates are still performed in the original order.
+fn compare_dense_pages(
+    address: usize,
+    current: &[u8],
+    before: &[u8],
+    unchanged: &UnchangedPages,
+) -> Vec<bool> {
+    assert_eq!(current.len(), before.len());
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    while at < current.len() {
+        let n = (PAGE - (address + at) % PAGE).min(current.len() - at);
+        pieces.push((at, n, std::sync::atomic::AtomicBool::new(false)));
+        at += n;
+    }
+    crate::host::in_parallel(&pieces, 8, |chunk| {
+        for (at, len, same) in chunk {
+            let end = *at + *len;
+            same.store(
+                unchanged.known_equal(address + *at)
+                    || page_equal(&current[*at..end], &before[*at..end]),
+                Ordering::Relaxed,
+            );
+        }
+    });
+    pieces.into_iter().map(|(_, _, same)| same.into_inner()).collect()
+}
+
+fn parallel_dense_compare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_DENSE_COMPARE").is_some_and(|v| v == "1"))
 }
 
 /// Merges overlapping or adjacent byte ranges without covering gaps.
@@ -862,6 +905,16 @@ impl Shadow {
             let mut title: Option<Vec<u8>> = None;
             let mut dirty = Vec::new();
             let mut synced = Vec::new();
+            let parallel_equal = if parallel_dense_compare() && to - from >= 8 * 1024 * 1024 {
+                // SAFETY: the host submission fence has completed, the
+                // snapshot lock is held and no other submission prepares
+                // this mapping until copy-back is done. Workers only read.
+                let current = unsafe { std::slice::from_raw_parts(self.data.add(from), to - from) };
+                Some(compare_dense_pages(start + from, current, before, unchanged))
+            } else {
+                None
+            };
+            let mut piece = 0;
             let mut at = from;
             while at < to {
                 let n = (PAGE - (start + at) % PAGE).min(to - at);
@@ -869,7 +922,12 @@ impl Shadow {
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
-                if unchanged.differs(start + at, host, old) {
+                let differs = match &parallel_equal {
+                    Some(equal) => unchanged.differs_with(start + at, n, || equal[piece]),
+                    None => unchanged.differs(start + at, host, old),
+                };
+                piece += 1;
+                if differs {
                     let buf = title.get_or_insert_with(|| {
                         let mut v = pooled(PAGE);
                         v.resize(PAGE, 0);
@@ -3246,6 +3304,33 @@ mod tests {
         assert!(!unchanged.pages[0]);
         assert!(unchanged.differs(PAGE, &host, &before));
         assert!(!unchanged.pages[0]);
+    }
+
+    #[test]
+    fn parallel_dense_scan_matches_serial_on_unaligned_ranges() {
+        for offset in [0usize, 1, 31, PAGE - 1] {
+            let len = 19 * PAGE + 37;
+            let before = vec![0x52; len];
+            let mut current = before.clone();
+            for at in [0, PAGE - 1, PAGE + 1, 7 * PAGE, len - 1] {
+                current[at] ^= 1;
+            }
+            let mut known = UnchangedPages::default();
+            known.begin(offset, offset + len);
+            // Cache one fully unchanged interior page as a prior scan can.
+            let full_page = 3 * PAGE;
+            let pos = full_page - offset;
+            assert!(!known.differs(full_page, &current[pos..pos + PAGE], &before[pos..pos + PAGE]));
+            let parallel = compare_dense_pages(offset, &current, &before, &known);
+            let mut at = 0;
+            let mut expected = Vec::new();
+            while at < len {
+                let n = (PAGE - (offset + at) % PAGE).min(len - at);
+                expected.push(!known.differs(offset + at, &current[at..at + n], &before[at..at + n]));
+                at += n;
+            }
+            assert_eq!(parallel, expected, "offset={offset}");
+        }
     }
 
     #[test]
