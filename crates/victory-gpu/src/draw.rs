@@ -1516,6 +1516,17 @@ impl State {
         }
     }
 
+    /// Encodes a host-allocated dynamic descriptor table offset for shader `user_data`,
+    /// tagging CBV/SRV/UAV heaps when view indices are capped so shaders preserve them.
+    fn dynamic_table_offset(first: u32, sampler: bool) -> u32 {
+        let base = first * 32;
+        if !sampler && victory_shader::emit::uses_host_index_flag() {
+            base | victory_shader::emit::HOST_INDEX_BYTES
+        } else {
+            base
+        }
+    }
+
     /// Gives tables with shader resources or constants slots owned by the
     /// command list. Later title descriptor writes cannot change what a
     /// recorded draw samples. Constants also get 256-byte-aligned storage,
@@ -1617,7 +1628,7 @@ impl State {
                         None => self.null_uav |= u.kind == ResourceType::Uav,
                     }
                 }
-                made.push((slot, first * 32));
+                made.push((slot, Self::dynamic_table_offset(first, heap.samplers())));
                 continue;
             }
             // The table and what its entries hold (record words).
@@ -1639,7 +1650,7 @@ impl State {
                         None => self.null_uav |= u.kind == ResourceType::Uav,
                     }
                 }
-                made.push((slot, first * 32));
+                made.push((slot, Self::dynamic_table_offset(first, heap.samplers())));
                 continue;
             }
             let Some(first) = host.dynamic(n) else {
@@ -1731,7 +1742,7 @@ impl State {
                     }
                 }
             }
-            made.push((slot, first * 32));
+            made.push((slot, Self::dynamic_table_offset(first, heap.samplers())));
         }
         self.made = made;
         true

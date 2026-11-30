@@ -6852,7 +6852,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let table = self.s.stride_table_handle();
         // A root view has no bounds: a wild index would read past the table.
-        let slot = if super::limits_indices() || from != 0 {
+        let slot = if super::limits_indices() {
+            self.s.resolve_view_index(c, slot, super::heap_clamp())
+        } else if from != 0 {
             let (i32t, last) = (self.s.t.i32, self.s.m.i32(super::OWN_SLOTS - 1));
             self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last])
         } else {
@@ -11432,7 +11434,7 @@ mod tests {
 
     #[test]
     fn a_missing_value_on_a_path_no_lane_takes_is_dead() {
-        let refusal = |code: &[u32]| match lowers(code, 1 << 7) {
+        let refusal = |code: &[u32]| match lowers_rsrc2(code, 1 << 7) {
             Ok(()) => None,
             Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
             Err(error) => panic!("{error}"),

@@ -212,6 +212,14 @@ pub const VIEW_SLOTS: u32 = 2_294_784;
 /// such views stay below.
 pub const OWN_SLOTS: u32 = VIEW_SLOTS - 1024;
 
+/// Tag bit in descriptor heap slot indices identifying a host-allocated
+/// dynamic view table when the view heap is capped below [`OWN_SLOTS`].
+pub const HOST_INDEX: u32 = 1 << 26;
+
+/// Byte-offset representation (`HOST_INDEX * 32`) placed in `user_data` for
+/// host-allocated dynamic view tables so shaders preserve them across the title clamp.
+pub const HOST_INDEX_BYTES: u32 = HOST_INDEX << 5;
+
 /// The last heap slot a title's view index may name in translated shaders:
 /// a larger index is cut to it. A host whose view heaps hold fewer than
 /// [`VIEW_SLOTS`] slots (NVIDIA's hold 1,000,000) keeps this slot null
@@ -223,6 +231,11 @@ static HEAP_CLAMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// translated shaders include it.
 pub fn heap_clamp() -> u32 {
     HEAP_CLAMP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether translated shaders expect [`HOST_INDEX_BYTES`] on host dynamic view tables.
+pub fn uses_host_index_flag() -> bool {
+    heap_clamp() < OWN_SLOTS - 1
 }
 
 /// Sets the clamp of shaders translated from now on; the host calls it

@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -526,6 +526,31 @@ impl Shader {
         )
     }
 
+    /// Bounds a CBV/SRV/UAV heap slot index to `clamp` for title slots while
+    /// unwrapping host-allocated dynamic table indices tagged with [`super::HOST_INDEX`].
+    pub fn resolve_view_index(&mut self, block: usize, index: V, clamp: u32) -> V {
+        let i32t = self.t.i32;
+        if clamp >= super::OWN_SLOTS - 1 {
+            let last = self.m.i32(clamp);
+            return self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        }
+        let k_clamp = self.m.i32(clamp);
+        let clamped = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, k_clamp]);
+        let (k26, one, k_flag, k_own_last) = (
+            self.m.i32(26),
+            self.m.i32(1),
+            self.m.i32(super::HOST_INDEX),
+            self.m.i32(super::OWN_SLOTS - 1),
+        );
+        let high = self.m.bin(block, Bin::LShr, index, k26);
+        let is_host = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[high, one]);
+        let own = self.m.bin(block, Bin::Sub, index, k_flag);
+        let own = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[own, k_own_last]);
+        let delta = self.m.bin(block, Bin::Sub, own, clamped);
+        let shift = self.m.bin(block, Bin::Mul, is_host, delta);
+        self.m.bin(block, Bin::Add, clamped, shift)
+    }
+
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when
     /// the index may differ between lanes (`NonUniformResourceIndex`).
     pub fn heap_handle(
@@ -538,9 +563,7 @@ impl Shader {
     ) -> V {
         // An index past the heap is a fault that stops the host GPU.
         let index = if !sampler && super::limits_indices() {
-            let last = self.m.i32(super::heap_clamp());
-            let i32t = self.t.i32;
-            self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last])
+            self.resolve_view_index(block, index, super::heap_clamp())
         } else {
             index
         };
@@ -1162,6 +1185,27 @@ mod tests {
         if let Some(v) = validator.as_mut() {
             v.validate(&mut dead)
                 .unwrap_or_else(|err| panic!("ordered PS dead ROV failed validation: {err}"));
+        }
+    }
+
+    #[test]
+    fn capped_resolve_view_index_passes_dxil_validation() {
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let idx = s.m.i32(super::super::HOST_INDEX + 933_441);
+        let resolved = s.resolve_view_index(b, idx, 933_440);
+        let h = s.handle_at(b, resolved, false, false, (11 | 0x1000, 0));
+        let (or, zero, one) = (s.m.i32(2), s.m.i32(0), s.m.i32(1));
+        let iu = s.m.undef(s.t.i32);
+        let i32t = s.t.i32;
+        s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, or, zero, iu, iu, one]);
+        s.m.terminate(b, Term::Ret);
+        let mut dxil = s.finish();
+        if let Some(v) = validator.as_mut() {
+            v.validate(&mut dxil)
+                .unwrap_or_else(|err| panic!("capped resolve_view_index failed validation: {err}"));
         }
     }
 }
