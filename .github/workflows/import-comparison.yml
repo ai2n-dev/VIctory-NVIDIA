@@ -1,0 +1,64 @@
+name: Import pinned comparison sources
+on:
+  push:
+    branches: [cto/import-comparison]
+    paths: ['.github/workflows/import-comparison.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: cto-import-comparison
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch and publish pinned source refs without checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init --bare "$RUNNER_TEMP/comparison.git"
+          cd "$RUNNER_TEMP/comparison.git"
+          target="https://github.com/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          failed=0
+          while read -r name repo sha; do
+            [[ -n "$name" ]] || continue
+            ref="refs/heads/dev/$name"
+            echo "::group::$name"
+            existing="$(git -c http.extraHeader="AUTHORIZATION: basic $auth" ls-remote "$target" "$ref")"
+            if [[ -n "$existing" ]]; then
+              if [[ "${existing%%$'\t'*}" == "$sha" ]]; then
+                echo "Already imported: $sha"
+              else
+                echo "::error::Existing branch has a different head; no overwrite: $name"
+                failed=1
+              fi
+              echo "::endgroup::"
+              continue
+            fi
+            if git fetch --no-tags "https://github.com/$repo.git" "$sha" &&
+               [[ "$(git rev-parse FETCH_HEAD)" == "$sha" ]] &&
+               git -c http.extraHeader="AUTHORIZATION: basic $auth" push "$target" "$sha:$ref"; then
+              git -c http.extraHeader="AUTHORIZATION: basic $auth" ls-remote "$target" "$ref"
+            else
+              echo "::error::Import failed: $name"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done <<'PINNED'
+          broadside-rt Kemerd/Broadside-RT 3c6961ebd1cf1f1f2685e250b47400de5e8b7fea
+          moisesvi moisessalescarvalho123456-create/MoisesVI 67b57151904d4df79ca11e6847242e6096afb7df
+          anyxboxx LooperSalty/AnyXboxX 66b92fbe48c82ecbb334eba19c872f0c538ff1fb
+          victory-lap ReZOnGithub/VIctory-lap 80a18ab224cce84f2d59054f80508f11e0117810
+          cool-fox DoubleGhosty/cool_fox 4ad7ecca71d35b8b6e6d096e6a7e9813aa69e7ae
+          vice-tay TaynanGT/Vice-Tay fe7c6e52198f2070805ffafc4e55a7163291bad0
+          kelvaroq stellarr-studio/kelvaroq 6fdf85a5f99d09cf4eb9e5ac6e9fe2f41e178817
+          dexnom DexNom/VIctory 4ad869278a348826516e9c3255ff3fd5a947c7c7
+          mandy bolado-dev/mandy-port b60310b06323a7630585d11a8d8836a5607b7908
+          PINNED
+          exit "$failed"
