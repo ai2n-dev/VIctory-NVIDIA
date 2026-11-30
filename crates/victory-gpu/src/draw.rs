@@ -235,17 +235,13 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 const MAX_GROUPS: u32 = 65_535;
 
 /// Whether dispatches that write through a null unordered access view are
-/// dropped (the default; `VICTORY_NULL_UAV_DISPATCH=1` runs them). Reads of
-/// a null view give zeros and its atomics return zero, so a compute pass
-/// that loops on a counter or flag kept there (work queues, spin waits)
-/// never sees it move and runs to the translator's loop limit in every
-/// lane: seconds of GPU time, and the host resets the display driver
-/// (DXGI_ERROR_DEVICE_HUNG, 2026-11-24, in the world on an RX 7600; the
-/// device-removed data named a dispatch with two null views in its table).
-/// shortcut: what such a pass writes to its other views is lost too.
+/// dropped (off by default so world compute passes with optional/null UAVs
+/// still run; `VICTORY_NULL_UAV_DISPATCH=0` opts into dropping them). Reads of
+/// a null view give zeros and its atomics return zero, so if a pass loops on a
+/// spin-wait counter kept there, `VICTORY_NULL_UAV_DISPATCH=0` drops it.
 fn skip_null_uav_dispatches() -> bool {
     static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SKIP.get_or_init(|| std::env::var_os("VICTORY_NULL_UAV_DISPATCH").is_none_or(|v| v != "1"))
+    *SKIP.get_or_init(|| std::env::var_os("VICTORY_NULL_UAV_DISPATCH").is_some_and(|v| v == "0"))
 }
 
 /// Logs, once per pipeline, a dispatch dropped for a null unordered access
@@ -1591,10 +1587,10 @@ impl State {
                 continue;
             };
             let n = group.count;
-            let last = table + u64::from(n - 1) * 32;
             // Shaders read such a table to many lengths, and a copy for each
             // ran out of slots: the longest seen serves all.
             let n = if n >= LARGE { longest(heap, table, n) } else { n };
+            let last = table + u64::from(n - 1) * 32;
             if heap.index(last).is_none() {
                 for u in entries() {
                     self.table_entry(list, u, compute);

@@ -654,9 +654,12 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// subsurface resolve, tree imposters). `victory_shader::emit::VIEW_SLOTS`
 /// is the title's 1,245,184 slots, these and those of [`crate::memory`].
 const DYNAMIC: u32 = 1 << 20;
-/// Smaller dynamic reserve when the host caps the whole view heap at
-/// [`PORTABLE_VIEWS`].
-const DYNAMIC_CAPPED: u32 = 1 << 16;
+/// Minimum configurable dynamic reserve on a capped view heap.
+const DYNAMIC_CAPPED_MIN: u32 = 1 << 16;
+/// Default dynamic reserve when the host caps the whole view heap at
+/// [`PORTABLE_VIEWS`]: 393,216 dynamic slots (matching trustno1 `d7c2d8a7` so
+/// streaming into the open world does not exhaust table slots or drop draws).
+const DYNAMIC_CAPPED: u32 = 393_216;
 
 /// The title slots a capped view heap mirrors at most, and the heap slot
 /// that follows them (the first dynamic one of the title's own heap):
@@ -666,14 +669,15 @@ const DYNAMIC_CAPPED: u32 = 1 << 16;
 /// all) read the host's dynamic slots, or memory past the heap.
 const CAPPED_ROOM: u32 = PORTABLE_VIEWS - crate::memory::SLOTS;
 
-/// A larger reserve trades directly mirrored guest indices for transient
-/// descriptor tables. Keep the previous layout unless explicitly requested.
-/// Inspired by trustno1-coder/VIctory-NVIDIA a9632bc8 (GPL-3.0).
+/// A larger or smaller reserve trades directly mirrored guest indices for
+/// transient descriptor tables (`VICTORY_DYNAMIC_SLOTS`, clamped to
+/// [`DYNAMIC_CAPPED_MIN`]..=[`CAPPED_ROOM`] / 2).
+/// Inspired by trustno1-coder/VIctory-NVIDIA a9632bc8 / d7c2d8a7 (GPL-3.0).
 fn choose_capped_reserve(value: Option<&str>) -> u32 {
     value
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(DYNAMIC_CAPPED)
-        .clamp(DYNAMIC_CAPPED, CAPPED_ROOM / 2)
+        .clamp(DYNAMIC_CAPPED_MIN, CAPPED_ROOM / 2)
 }
 
 fn capped_dynamic_slots() -> u32 {
@@ -3562,10 +3566,10 @@ mod tests {
     fn configurable_capped_layout_preserves_bounds_for_every_reserve() {
         assert_eq!(choose_capped_reserve(None), DYNAMIC_CAPPED);
         assert_eq!(choose_capped_reserve(Some("invalid")), DYNAMIC_CAPPED);
-        assert_eq!(choose_capped_reserve(Some("0")), DYNAMIC_CAPPED);
+        assert_eq!(choose_capped_reserve(Some("0")), DYNAMIC_CAPPED_MIN);
         assert_eq!(choose_capped_reserve(Some("262144")), 262144);
         assert_eq!(choose_capped_reserve(Some("524288")), CAPPED_ROOM / 2);
-        for reserve in [DYNAMIC_CAPPED, 262144, CAPPED_ROOM / 2] {
+        for reserve in [DYNAMIC_CAPPED_MIN, 262144, DYNAMIC_CAPPED, CAPPED_ROOM / 2] {
             let null = CAPPED_ROOM - reserve;
             for count in [0, 4, null - 1, null, null + 1, 1_245_184, u32::MAX] {
                 let (kept, spare) = capped_layout_for(count, reserve);
