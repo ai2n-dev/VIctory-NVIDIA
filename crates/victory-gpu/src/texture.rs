@@ -194,16 +194,40 @@ pub(crate) fn trim_idle_staging() {
     }
 }
 
+/// Remove only entries owned exclusively by the cache. Unlike ordinary
+/// budget eviction, an allocation failure may require reclamation even when
+/// the cache is below its configured limit.
+fn release_idle<T>(
+    map: &mut HashMap<usize, Arc<T>>,
+    size: impl Fn(&T) -> u64,
+) -> u64 {
+    let mut freed = 0;
+    map.retain(|_, entry| {
+        if Arc::strong_count(entry) != 1 {
+            return true;
+        }
+        freed += size(entry.as_ref());
+        false
+    });
+    freed
+}
+
 /// Non-blocking trim for OOM recovery when `STAGING` may already be locked
-/// by `staging()` on the current thread.
+/// by `staging()` on the current thread. Keep in-flight references and the
+/// existing Staging::drop fence retirement path; do not wait on the GPU here.
 pub(crate) fn reclaim_idle_staging() -> u64 {
     let Ok(mut guard) = STAGING.try_lock() else {
         return 0;
     };
-    match guard.as_mut() {
-        Some(map) => evict(map, 0),
-        None => 0,
+    let Some(map) = guard.as_mut() else {
+        return 0;
+    };
+    let freed = release_idle(map, |entry| entry.size);
+    STAGED.fetch_sub(freed, Ordering::Relaxed);
+    if freed != 0 {
+        tracing::debug!(freed_mib = freed >> 20, "idle texture staging released after OOM");
     }
+    freed
 }
 
 thread_local! {
@@ -852,6 +876,23 @@ mod tests {
         release_large_read(&mut read, 0);
         assert!(read.is_empty());
         assert_eq!(read.capacity(), 0);
+    }
+
+    #[test]
+    fn oom_reclaims_idle_cache_below_budget_but_keeps_live_references() {
+        let live = Arc::new(32u64);
+        let mut map = HashMap::from([
+            (1usize, Arc::new(16u64)),
+            (2usize, Arc::clone(&live)),
+            (3usize, Arc::new(8u64)),
+        ]);
+        assert_eq!(release_idle(&mut map, |size| *size), 24);
+        assert_eq!(map.len(), 1);
+        assert!(Arc::ptr_eq(map.get(&2).unwrap(), &live));
+        assert_eq!(release_idle(&mut map, |size| *size), 0);
+        drop(live);
+        assert_eq!(release_idle(&mut map, |size| *size), 32);
+        assert!(map.is_empty());
     }
 
     #[test]
