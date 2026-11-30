@@ -911,10 +911,31 @@ impl Drop for WarpSerial {
 /// cannot be armed is polled instead of being taken for reached (it was, and
 /// the resources of the submission were released under the running GPU). A
 /// wait of ten seconds and more is logged every ten seconds.
+fn completed_value(value: u64) -> Option<u64> {
+    (value != u64::MAX).then_some(value)
+}
+
+/// D3D12 reports UINT64_MAX after device removal. Never interpret that
+/// sentinel as a completed submission or use it to retire live resources.
+fn checked_completed(fence: &ID3D12Fence) -> u64 {
+    // SAFETY: read-only query on a live COM fence.
+    let value = unsafe { fence.GetCompletedValue() };
+    completed_value(value).unwrap_or_else(|| fail(format_args!("host fence reports device removal")))
+}
+
+#[cfg(test)]
+#[test]
+fn host_fence_completion_rejects_device_removed_sentinel() {
+    assert_eq!(completed_value(0), Some(0));
+    assert_eq!(completed_value(7), Some(7));
+    assert_eq!(completed_value(u64::MAX - 1), Some(u64::MAX - 1));
+    assert_eq!(completed_value(u64::MAX), None);
+}
+
 fn wait_for_value(fence: &ID3D12Fence, event: Option<HANDLE>, value: u64) {
     // SAFETY: plain fence and device queries; the event is the caller's.
     unsafe {
-        if fence.GetCompletedValue() >= value {
+        if checked_completed(fence) >= value {
             return;
         }
         let removed = || {
@@ -936,14 +957,14 @@ fn wait_for_value(fence: &ID3D12Fence, event: Option<HANDLE>, value: u64) {
         );
         let began = std::time::Instant::now();
         let mut logged = 0;
-        while fence.GetCompletedValue() < value {
+        while checked_completed(fence) < value {
             if removed() {
-                return;
+                fail(format_args!("host device removed while waiting for fence {value}"));
             }
             if let Some(limit) = timeout_ms
                 && began.elapsed().as_millis() >= u128::from(limit)
             {
-                let completed = fence.GetCompletedValue();
+                let completed = checked_completed(fence);
                 fail(format_args!(
                     "fence wait timed out after {limit} ms (target={value}, completed={completed})"
                 ));
@@ -956,7 +977,7 @@ fn wait_for_value(fence: &ID3D12Fence, event: Option<HANDLE>, value: u64) {
                 logged = tens;
                 tracing::warn!(
                     value,
-                    completed = fence.GetCompletedValue(),
+                    completed = checked_completed(fence),
                     seconds = began.elapsed().as_secs(),
                     "still waiting for the host GPU"
                 );
@@ -2288,7 +2309,7 @@ impl Host {
     /// finishing puts back what shaders wrote, as a submission does.
     fn reap_completed(&self, submitted: &mut u64) {
         // SAFETY: a plain fence query.
-        let completed = unsafe { self.fence.GetCompletedValue() };
+        let completed = checked_completed(&self.fence);
         let mut last_sub = 0u64;
         loop {
             // The entry stays queued until it is finished: a thread that
@@ -2345,7 +2366,7 @@ impl Host {
         // Each waiter owns its event; the submission event remains reserved
         // for the serial drain and for synchronous work under submitted.
         // SAFETY: plain query on the live host fence.
-        if unsafe { self.fence.GetCompletedValue() } < target {
+        if checked_completed(&self.fence) < target {
             // SAFETY: CreateEventW returns a newly owned handle on success.
             let event = unsafe {
                 match CreateEventW(None, false, false, None) {
@@ -2398,7 +2419,7 @@ impl Host {
             return;
         }
         // SAFETY: a plain fence query.
-        if unsafe { self.fence.GetCompletedValue() } < target {
+        if checked_completed(&self.fence) < target {
             let waited = std::time::Instant::now();
             // The fence and event are ours; the caller holds `submitted`.
             wait_for_value(&self.fence, Some(HANDLE(self.event.as_raw_handle())), target);
@@ -2519,7 +2540,7 @@ impl Host {
             // Do not refresh twice when the preceding GPU work has already
             // completed: landing it first leaves only the normal prepare.
             // SAFETY: a plain query on the live fence.
-            let completed = unsafe { self.fence.GetCompletedValue() };
+            let completed = checked_completed(&self.fence);
             let pending = self.in_flight.lock().unwrap_or_else(|e| e.into_inner())
                 .back().is_some_and(|flight| flight.fence > completed);
             if pending {
@@ -2533,7 +2554,7 @@ impl Host {
             use windows::core::Interface;
             let host_fence = self.fence.as_raw() as usize;
             // SAFETY: plain completed-value query on live host fence.
-            let completed_fence = unsafe { self.fence.GetCompletedValue() };
+            let completed_fence = checked_completed(&self.fence);
             let batch_meta: Vec<crate::preflight::ListExecMeta> = runs
                 .iter()
                 .map(|list| crate::preflight::ListExecMeta {
