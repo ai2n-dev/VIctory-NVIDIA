@@ -278,32 +278,36 @@ impl Bools {
         if self.overflow {
             return true;
         }
+        // The budget limits work, not recursion depth. A long chain of
+        // ordered BDD nodes can otherwise exhaust a compiler worker's stack
+        // before reaching the budget. Keep the pending branches on the heap.
         let mut budget = 1 << 16;
-        self.meet_in(all.to_vec(), &mut budget)
-    }
-
-    fn meet_in(&self, mut all: Vec<(Bool, bool)>, budget: &mut usize) -> bool {
-        let fails = |&(b, holds): &(Bool, bool)| b == if holds { Bool::FALSE } else { Bool::TRUE };
-        if all.iter().any(fails) {
-            return false;
+        let mut pending = vec![all.to_vec()];
+        while let Some(mut all) = pending.pop() {
+            let fails = |&(b, holds): &(Bool, bool)| {
+                b == if holds { Bool::FALSE } else { Bool::TRUE }
+            };
+            if all.iter().any(fails) {
+                continue;
+            }
+            all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
+            if all.is_empty() || budget == 0 {
+                return true;
+            }
+            budget -= 1;
+            let top = |b: Bool| self.nodes[b.0 as usize].0;
+            let v = all.iter().map(|&(b, _)| top(b)).min().expect("not empty");
+            let mut high = all.clone();
+            for (low, high) in all.iter_mut().zip(high.iter_mut()) {
+                let (lo, hi) = self.split(low.0, v);
+                low.0 = lo;
+                high.0 = hi;
+            }
+            // LIFO preserves the old false-then-true search and budget.
+            pending.push(high);
+            pending.push(all);
         }
-        all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
-        if all.is_empty() || *budget == 0 {
-            return true;
-        }
-        *budget -= 1;
-        let top = |b: Bool| self.nodes[b.0 as usize].0;
-        let v = all.iter().map(|&(b, _)| top(b)).min().expect("not empty");
-        [false, true].into_iter().any(|value| {
-            let next = all
-                .iter()
-                .map(|&(b, holds)| {
-                    let (lo, hi) = self.split(b, v);
-                    (if value { hi } else { lo }, holds)
-                })
-                .collect();
-            self.meet_in(next, budget)
-        })
+        false
     }
 
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
@@ -1464,6 +1468,35 @@ mod tests {
                 _ => {
                     let (v, lo, hi) = b.nodes[f.0 as usize];
                     f = if bits >> v & 1 == 1 { hi } else { lo };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn meet_handles_deep_ordered_bdd_without_recursive_stack() {
+        let (mut b, _) = atoms(8192);
+        let mut chain = Bool::TRUE;
+        for v in (0..8192u32).rev() {
+            chain = b.mk(v, chain, Bool::FALSE);
+        }
+        assert!(b.meet(&[(chain, true)]));
+        assert!(!b.meet(&[(chain, true), (chain, false)]));
+    }
+
+    #[test]
+    fn meet_matches_exhaustive_assignments() {
+        let (mut b, xs) = atoms(6);
+        for seed in 0..64 {
+            let f = mixed(&mut b, &xs, seed, 20);
+            let g = mixed(&mut b, &xs, seed + 64, 20);
+            for a in [false, true] {
+                for c in [false, true] {
+                    let all = [(f, a), (g, c), (xs[0], true)];
+                    let expected = (0..64).any(|bits| {
+                        all.iter().all(|&(v, holds)| value_at(&b, v, bits) == holds)
+                    });
+                    assert_eq!(b.meet(&all), expected);
                 }
             }
         }
