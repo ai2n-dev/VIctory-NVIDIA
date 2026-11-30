@@ -4239,7 +4239,56 @@ impl HostList {
         let mut refresh_count = 0u64;
         #[cfg(feature = "diagnostics")]
         let mut refresh_bytes = 0u64;
-        for step in &deferred.copies {
+        let parallel_fills = parallel_upload_fills();
+        let mut handled_until = 0;
+        for (index, step) in deferred.copies.iter().enumerate() {
+            if index < handled_until {
+                continue;
+            }
+            if parallel_fills && matches!(step, Step::Fill(..)) {
+                // Never cross a Copy/Run/Host/Refresh/Texture/GpuWrite.
+                // The previous submission has been drained and these lists
+                // have not been sent to the GPU yet.
+                let end = index + deferred.copies[index..].iter()
+                    .take_while(|s| matches!(s, Step::Fill(..))).count();
+                let count = end - index;
+                if count >= 32 {
+                    let fills: Vec<UploadFill> = deferred.copies[index..end].iter()
+                        .filter_map(|s| match *s {
+                            Step::Fill(dst, src, len) => Some((dst, src, len)),
+                            _ => None,
+                        }).collect();
+                    let bytes = fills.iter().map(|&(_, _, len)| len as u64).sum::<u64>();
+                    if bytes >= 64 * 1024 && independent_upload_fills(&fills) {
+                        let started = std::time::Instant::now();
+                        in_parallel(&fills, 16, |chunk| {
+                            for &(dst, src, len) in chunk {
+                                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                            }
+                        });
+                        copy_us += started.elapsed().as_micros() as u64;
+                        copy_bytes += bytes;
+                        #[cfg(feature = "diagnostics")]
+                        { copy_count += count as u64; }
+                        handled_until = end;
+                        continue;
+                    }
+                }
+                // A rejected run is processed serially in the original
+                // order without repeatedly planning its shrinking suffix.
+                for fill in &deferred.copies[index..end] {
+                    if let &Step::Fill(dst, src, len) = fill {
+                        let started = std::time::Instant::now();
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                        copy_us += started.elapsed().as_micros() as u64;
+                        copy_bytes += len as u64;
+                        #[cfg(feature = "diagnostics")]
+                        { copy_count += 1; }
+                    }
+                }
+                handled_until = end;
+                continue;
+            }
             match step {
                 &Step::Copy(dst, src, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -4317,6 +4366,81 @@ impl HostList {
             add(C::RefreshBytes, refresh_bytes);
         }
         uploads
+    }
+}
+
+/// One upload fill, in destination/source/length order.
+type UploadFill = (usize, usize, usize);
+
+/// A batch can run in parallel only if destinations do not alias one
+/// another or any source. A malformed range fails closed. Read/read
+/// overlap is harmless. The caller still owns the list's upload memory.
+fn independent_upload_fills(fills: &[UploadFill]) -> bool {
+    let mut destinations = Vec::with_capacity(fills.len());
+    let mut sources = Vec::with_capacity(fills.len());
+    for &(dst, src, len) in fills {
+        if len == 0 {
+            continue;
+        }
+        let (Some(de), Some(se)) = (dst.checked_add(len), src.checked_add(len)) else {
+            return false;
+        };
+        destinations.push((dst, de));
+        sources.push((src, se));
+    }
+    destinations.sort_unstable();
+    if destinations.windows(2).any(|w| w[0].1 > w[1].0) {
+        return false;
+    }
+    sources.sort_unstable();
+    let mut i = 0;
+    for (from, to) in destinations {
+        while i < sources.len() && sources[i].1 <= from {
+            i += 1;
+        }
+        if i < sources.len() && sources[i].0 < to {
+            return false;
+        }
+    }
+    true
+}
+
+fn parallel_upload_fills() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_FILLS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+mod upload_fill_tests {
+    use super::independent_upload_fills;
+
+    #[test]
+    fn independent_fills_match_pairwise_dependency_oracle() {
+        let mut seed = 0x9234_5678u32;
+        for count in 0..100 {
+            let mut fills = Vec::new();
+            for _ in 0..count {
+                let mut next = || {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 16) as usize
+                };
+                fills.push((next() % 4096, next() % 4096, next() % 64));
+            }
+            let overlaps = |a: usize, n: usize, b: usize, m: usize| {
+                n != 0 && m != 0 && a < b + m && b < a + n
+            };
+            let expected = fills.iter().enumerate().all(|(i, &(d, _, n))| {
+                fills.iter().enumerate().all(|(j, &(other_d, src, m))| {
+                    (i == j || !overlaps(d, n, other_d, m)) && !overlaps(d, n, src, m)
+                })
+            });
+            assert_eq!(independent_upload_fills(&fills), expected, "count={count}");
+        }
+        assert!(independent_upload_fills(&[(100, 1000, 32), (132, 1000, 32)]));
+        assert!(!independent_upload_fills(&[(100, 1000, 32), (131, 2000, 32)]));
+        assert!(!independent_upload_fills(&[(100, 1000, 32), (200, 120, 32)]));
+        assert!(!independent_upload_fills(&[(usize::MAX, 100, 2)]));
+        assert!(independent_upload_fills(&[(usize::MAX, usize::MAX, 0)]));
     }
 }
 
