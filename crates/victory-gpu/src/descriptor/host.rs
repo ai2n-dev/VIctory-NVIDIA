@@ -2921,6 +2921,32 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
+/// Select a typed shader view for an explicit typeless/unknown request.
+/// Two-plane depth/stencil resources require an explicit plane format.
+/// Based on Xvania7/VIctory b7a0a8c (#876, GPL-3.0).
+fn concrete_texture_view(own: u32, view: u32, depth: bool) -> Option<u32> {
+    use crate::resource::family;
+    let typeless = |f: u32| f.checked_add(1)
+        .is_some_and(|next| family(f) == f && family(next) == f);
+    if view != 0 && family(view) != family(own) {
+        return None;
+    }
+    if !typeless(own) {
+        return Some(own);
+    }
+    if view != 0 && !typeless(view) {
+        return Some(view);
+    }
+    Some(match own {
+        19 | 44 => return None, // depth/stencil aspect not specified
+        39 => 41, // R32_FLOAT, not D32_FLOAT
+        53 if depth => 56, // R16_UNORM
+        90 => 87, // BGRA8_UNORM
+        92 => 88, // BGRX8_UNORM
+        _ => own + 1,
+    })
+}
+
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -2941,7 +2967,7 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         return false;
     }
     // Every family has more than one format, its typeless one first.
-    let typeless = family(own) == own && family(own + 1) == own;
+    let typeless = own.checked_add(1).is_some_and(|next| family(own) == own && family(next) == own);
     if let Some(format) = format.as_deref_mut()
         && unordered
         && let Some(&(_, linear)) = crate::resource::SRGB
@@ -2951,7 +2977,7 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
-    if view == 0 {
+    if format.is_none() {
         return !typeless && (!unordered || typed_store(own));
     }
     // A 32-bit texture shaders write, read as shared-exponent colors.
@@ -2969,18 +2995,17 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         }
         return !unordered || typed_store(own);
     }
-    if family(view) != family(own) {
-        once!(view, own, "view format of another family");
+    let depth = d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
+    let Some(concrete) = concrete_texture_view(own, view, depth) else {
+        once!(view, own, "view format of another family or ambiguous depth/stencil plane");
         return false;
-    }
-    if let Some(format) = format
-        && !typeless
-    {
-        *format = d.Format;
+    };
+    if let Some(format) = format {
+        *format = DXGI_FORMAT(concrete as i32);
     }
     // Check the format actually passed to D3D12, not the requested one:
     // unsupported typed texture UAVs can remove an NVIDIA device.
-    !unordered || typed_store(if typeless { view } else { own })
+    !unordered || typed_store(concrete)
 }
 
 /// Whether the runtime's D3D12 device can create a typed unordered view.
@@ -3496,6 +3521,24 @@ mod tests {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::core::s;
+
+    #[test]
+    fn typeless_texture_views_resolve_to_legal_concrete_formats() {
+        for (own, concrete) in [(27, 28), (39, 41), (90, 87), (92, 88), (70, 71)] {
+            assert_eq!(concrete_texture_view(own, own, false), Some(concrete));
+            assert_eq!(concrete_texture_view(own, 0, false), Some(concrete));
+        }
+        assert_eq!(concrete_texture_view(27, 29, false), Some(29));
+        assert_eq!(concrete_texture_view(28, 29, false), Some(28));
+        assert_eq!(concrete_texture_view(28, 0, false), Some(28));
+        assert_eq!(concrete_texture_view(53, 53, true), Some(56));
+        assert_eq!(concrete_texture_view(44, 46, true), Some(46));
+        assert_eq!(concrete_texture_view(44, 47, true), Some(47));
+        assert_eq!(concrete_texture_view(19, 21, true), Some(21));
+        assert_eq!(concrete_texture_view(44, 44, true), None);
+        assert_eq!(concrete_texture_view(19, 0, true), None);
+        assert_eq!(concrete_texture_view(27, 41, false), None);
+    }
 
     #[test]
     fn stride_metadata_planes_cover_every_shader_count_index() {
