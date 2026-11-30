@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void};
 
 use super::xasync::{self, AsyncBlock};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put, text, token,
+    Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put, text, token, with_spare,
 };
 
 pub const PROVIDER: Guid = Guid::new(
@@ -18,7 +18,7 @@ pub const PROVIDER: Guid = Guid::new(
     [0xb7, 0x2f, 0x36, 0xed, 0xb1, 0x85, 0x33, 0x1a],
 );
 
-/// As Grand Theft Auto VI (2026) asks for it; the slots it calls (0x18-0x88)
+/// As the title (2026) asks for it; the slots it calls (0x18-0x88)
 /// take the same arguments as under the provider's own id (older titles).
 pub const IID_2026: Guid = Guid::new(
     0xbf23_46b2,
@@ -79,6 +79,14 @@ extern "system" fn udp_port_result(_: This, block: *mut AsyncBlock, out: *mut u1
 
 static SECURITY: u8 = 0;
 
+fn wide(text: *const u16) -> Option<String> {
+    // SAFETY: the title passes a NUL-terminated UTF-16 string or null.
+    (!text.is_null()).then(|| unsafe {
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+    })
+}
+
 /// The allow list comes from the service: unreachable offline.
 extern "system" fn security_info_async(
     _: This,
@@ -88,6 +96,17 @@ extern "system" fn security_info_async(
     tracing::debug!(
         url = text(url).unwrap_or_default(),
         "security information: offline"
+    );
+    xasync::finished(block, (&raw const SECURITY).cast(), UNREACHABLE)
+}
+extern "system" fn security_info_utf16_async(
+    _: This,
+    url: *const u16,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    tracing::debug!(
+        url = wide(url).unwrap_or_default(),
+        "security information (utf16): offline"
     );
     xasync::finished(block, (&raw const SECURITY).cast(), UNREACHABLE)
 }
@@ -124,7 +143,7 @@ extern "system" fn connectivity_hint(_: This, out: *mut ConnectivityHint) -> HRE
     put(out, OFFLINE)
 }
 
-/// The hint never changes offline, so the callback never runs.
+/// The hint and preferred port never change offline, so callbacks never run.
 extern "system" fn register(
     _: This,
     _queue: *const c_void,
@@ -138,31 +157,82 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-static VTABLE: Methods<18> = Methods([
+/// `XNetworkingConfigurationSetting`: the largest TCP receive queues of
+/// the title, the system and the tools. What the title sets is kept and
+/// read back; 0 until it sets one (the console's defaults are not known).
+static SETTINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+extern "system" fn query_setting(_: This, setting: u32, out: *mut u64) -> HRESULT {
+    match SETTINGS.get(setting as usize) {
+        Some(value) => put(out, value.load(std::sync::atomic::Ordering::Relaxed)),
+        None => xasync::E_INVALIDARG,
+    }
+}
+
+extern "system" fn set_setting(_: This, setting: u32, value: u64) -> HRESULT {
+    match SETTINGS.get(setting as usize) {
+        Some(kept) => {
+            kept.store(value, std::sync::atomic::Ordering::Relaxed);
+            super::xgameruntime::S_OK
+        }
+        None => xasync::E_INVALIDARG,
+    }
+}
+
+/// `XNetworkingTcpQueuedReceivedBufferUsageStatistics` (the statistics
+/// buffer's one member).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpQueueStatistics {
+    pub queued: u64,
+    pub peak: u64,
+    pub total: u64,
+    pub dropped_over_max: u64,
+    pub dropped_on_failure: u64,
+}
+
+/// Nothing arrives offline: every count is zero, for the title, the system
+/// and the tools alike.
+extern "system" fn query_statistics(_: This, kind: u32, out: *mut TcpQueueStatistics) -> HRESULT {
+    if kind > 2 {
+        return xasync::E_INVALIDARG;
+    }
+    put(out, TcpQueueStatistics::default())
+}
+
+static VTABLE: Methods<29> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    udp_port as *const (),             // 0x18
-    udp_port_async as *const (),       // 0x20
-    udp_port_result as *const (),      // 0x28
-    missing::<6> as *const (),         // 0x30 port changed
-    missing::<7> as *const (),         // 0x38
-    security_info_async as *const (),  // 0x40
-    security_info_size as *const (),   // 0x48
-    security_info_result as *const (), // 0x50
-    missing::<11> as *const (),        // 0x58 the same for UTF-16 URLs
-    missing::<12> as *const (),        // 0x60
-    missing::<13> as *const (),        // 0x68
-    verify_certificate as *const (),   // 0x70
-    connectivity_hint as *const (),    // 0x78
-    register as *const (),             // 0x80 hint changed (never)
-    unregister as *const (),           // 0x88
+    udp_port as *const (),                  // 0x18
+    udp_port_async as *const (),            // 0x20
+    udp_port_result as *const (),           // 0x28
+    register as *const (),                  // 0x30 port changed (never)
+    unregister as *const (),                // 0x38
+    security_info_async as *const (),       // 0x40
+    security_info_size as *const (),        // 0x48
+    security_info_result as *const (),      // 0x50
+    security_info_utf16_async as *const (), // 0x58
+    security_info_size as *const (),        // 0x60
+    security_info_result as *const (),      // 0x68
+    verify_certificate as *const (),        // 0x70
+    connectivity_hint as *const (),         // 0x78
+    register as *const (),                  // 0x80 hint changed (never)
+    unregister as *const (),                // 0x88
+    query_setting as *const (),             // 0x90 XNetworkingQueryConfigurationSetting
+    set_setting as *const (),               // 0x98 XNetworkingSetConfigurationSetting
+    query_statistics as *const (),          // 0xa0 XNetworkingQueryStatistics
 ]);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::{S_OK, method};
+
+    #[test]
+    fn the_networking_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::VTABLE, 21);
+    }
 
     fn block() -> AsyncBlock {
         AsyncBlock {
@@ -171,6 +241,26 @@ mod tests {
             callback: None,
             internal: [0; 4],
         }
+    }
+
+    #[test]
+    fn settings_are_kept_and_statistics_are_zero() {
+        let this: This = &OBJECT;
+        type Query = extern "system" fn(This, u32, *mut u64) -> HRESULT;
+        type Set = extern "system" fn(This, u32, u64) -> HRESULT;
+        type Stats = extern "system" fn(This, u32, *mut TcpQueueStatistics) -> HRESULT;
+        let (query, set) = (method::<Query>(&OBJECT, 0x90), method::<Set>(&OBJECT, 0x98));
+        assert_eq!(set(this, 2, 1 << 20), S_OK);
+        let mut value = 0;
+        assert_eq!(query(this, 2, &mut value), S_OK);
+        assert_eq!(value, 1 << 20);
+        assert_eq!(query(this, 3, &mut value), xasync::E_INVALIDARG);
+        assert_eq!(set(this, 3, 1), xasync::E_INVALIDARG);
+        let mut stats = TcpQueueStatistics { queued: 9, ..Default::default() };
+        assert_eq!(method::<Stats>(&OBJECT, 0xa0)(this, 0, &mut stats), S_OK);
+        assert_eq!(stats, TcpQueueStatistics::default());
+        assert_eq!(method::<Stats>(&OBJECT, 0xa0)(this, 3, &mut stats), xasync::E_INVALIDARG);
+        assert_eq!(size_of::<TcpQueueStatistics>(), 40);
     }
 
     #[test]
@@ -192,6 +282,28 @@ mod tests {
         assert_eq!(method::<Port>(&OBJECT, 0x28)(this, &mut b, &mut port), S_OK);
         assert_eq!(port, 3074);
 
+        type Register = extern "system" fn(
+            This,
+            *const c_void,
+            *mut c_void,
+            *const c_void,
+            *mut u64,
+        ) -> HRESULT;
+        type Unregister = extern "system" fn(This, u64, bool) -> bool;
+        let mut token = 0;
+        assert_eq!(
+            method::<Register>(&OBJECT, 0x30)(
+                this,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut token,
+            ),
+            S_OK
+        );
+        assert_ne!(token, 0);
+        assert!(method::<Unregister>(&OBJECT, 0x38)(this, token, false));
+
         type Url = extern "system" fn(This, *const c_char, *mut AsyncBlock) -> HRESULT;
         type Size = extern "system" fn(This, *mut AsyncBlock, *mut usize) -> HRESULT;
         let mut b = block();
@@ -206,5 +318,48 @@ mod tests {
             method::<Size>(&OBJECT, 0x48)(this, &mut b, &mut size),
             UNREACHABLE
         );
+
+        type UrlUtf16 = extern "system" fn(This, *const u16, *mut AsyncBlock) -> HRESULT;
+        let mut b = block();
+        let url_utf16: Vec<u16> = "https://example.invalid/\0".encode_utf16().collect();
+        assert_eq!(
+            method::<UrlUtf16>(&OBJECT, 0x58)(this, url_utf16.as_ptr(), &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), UNREACHABLE);
+        let mut size = 0;
+        assert_eq!(
+            method::<Size>(&OBJECT, 0x60)(this, &mut b, &mut size),
+            UNREACHABLE
+        );
+
+        token = 0;
+        assert_eq!(
+            method::<Register>(&OBJECT, 0x80)(
+                this,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut token,
+            ),
+            S_OK
+        );
+        assert_ne!(token, 0);
+        assert!(method::<Unregister>(&OBJECT, 0x88)(this, token, false));
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(ConnectivityHint, 16, {
+            level: 0, cost: 4, interface_type: 8, initialized: 12,
+            approaching_data_limit: 13, over_data_limit: 14, roaming: 15,
+        });
     }
 }

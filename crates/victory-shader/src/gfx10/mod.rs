@@ -15,7 +15,7 @@
 //! ```
 
 mod fields;
-mod opcodes;
+pub(crate) mod opcodes;
 mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
@@ -56,12 +56,25 @@ pub struct Instruction {
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
     pub words: Vec<u32>,
+    /// Added to the VGPR numbers [`Instruction::fields`] gives: (destinations,
+    /// sources). Machine words hold VGPRs 0-255; a rewritten program
+    /// (`crate::fold`) names VGPRs past those through a base.
+    pub vgpr_base: (u16, u16),
+    /// [`name`] of `encoding` and `opcode`, resolved once at decode time.
+    /// The translator asks about every instruction eight times; the table is
+    /// a binary search.
+    name: Option<&'static str>,
 }
 
 impl Instruction {
+    /// An instruction of these words, its name resolved.
+    pub fn new(offset: usize, encoding: Encoding, opcode: u16, words: Vec<u32>) -> Self {
+        Self { offset, encoding, opcode, words, vgpr_base: (0, 0), name: name(encoding, opcode) }
+    }
+
     /// AMD's name for the opcode, if it is in our table.
     pub fn name(&self) -> Option<&'static str> {
-        name(self.encoding, self.opcode)
+        self.name
     }
 }
 
@@ -282,51 +295,79 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
+    let opcode = opcode as u16;
     Ok(Instruction {
         offset,
         encoding,
-        opcode: opcode as u16,
+        opcode,
         words: (0..len).map(word).collect::<Result<_, _>>()?,
+        vgpr_base: (0, 0),
+        name: name(encoding, opcode),
     })
 }
 
-impl Encoding {
-    fn table(self) -> &'static [(u16, &'static str)] {
-        use opcodes as t;
-        match self {
-            Self::Sop2 => t::SOP2,
-            Self::Sopk => t::SOPK,
-            Self::Sop1 => t::SOP1,
-            Self::Sopc => t::SOPC,
-            Self::Sopp => t::SOPP,
-            Self::Smem => t::SMEM,
-            Self::Vop2 => t::VOP2,
-            Self::Vop1 => t::VOP1,
-            Self::Vopc => t::VOPC,
-            Self::Vop3 => t::VOP3,
-            Self::Vop3p => t::VOP3P,
-            Self::Vintrp => t::VINTRP,
-            Self::Ds => t::DS,
-            Self::Mubuf => t::MUBUF,
-            Self::Mtbuf => t::MTBUF,
-            Self::Mimg => t::MIMG,
-            Self::Exp => &[(0, "exp")],
-            Self::Flat => t::FLAT,
-            Self::Global => t::GLOBAL,
-            Self::Scratch => t::SCRATCH,
-        }
+/// The opcode `name` has in `encoding` (VOP3: also the VOPC, VOP2 and VOP1
+/// opcodes at their bases), the inverse of [`Instruction::name`].
+pub(crate) fn opcode(encoding: Encoding, name: &str) -> Option<u16> {
+    use opcodes as t;
+    let find = |table: &[(u16, &str)]| table.iter().find(|e| e.1 == name).map(|e| e.0);
+    match encoding {
+        Encoding::Sop2 => find(t::SOP2),
+        Encoding::Sopk => find(t::SOPK),
+        Encoding::Sop1 => find(t::SOP1),
+        Encoding::Sopc => find(t::SOPC),
+        Encoding::Sopp => find(t::SOPP),
+        Encoding::Smem => find(t::SMEM),
+        Encoding::Vop2 => find(t::VOP2),
+        Encoding::Vop1 => find(t::VOP1),
+        Encoding::Vopc => find(t::VOPC),
+        Encoding::Vop3 => find(t::VOP3)
+            .or_else(|| find(t::VOPC))
+            .or_else(|| find(t::VOP2).map(|o| o + 0x100))
+            .or_else(|| find(t::VOP1).map(|o| o + 0x180)),
+        Encoding::Vop3p => find(t::VOP3P),
+        Encoding::Vintrp => find(t::VINTRP),
+        Encoding::Ds => find(t::DS),
+        Encoding::Mubuf => find(t::MUBUF),
+        Encoding::Mtbuf => find(t::MTBUF),
+        Encoding::Mimg => find(t::MIMG),
+        Encoding::Exp => None,
+        Encoding::Flat => find(t::FLAT),
+        Encoding::Global => find(t::GLOBAL),
+        Encoding::Scratch => find(t::SCRATCH),
     }
 }
 
-pub(crate) fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
-    // VOP3 also encodes the VOPC, VOP2 and VOP1 opcodes at fixed bases.
-    let (encoding, op) = match (encoding, opcode) {
-        (Encoding::Vop3, 0x000..0x100) => (Encoding::Vopc, opcode),
-        (Encoding::Vop3, 0x100..0x140) => (Encoding::Vop2, opcode - 0x100),
-        (Encoding::Vop3, 0x180..0x200) => (Encoding::Vop1, opcode - 0x180),
-        _ => (encoding, opcode),
+fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
+    use opcodes as t;
+    let (table, op) = match encoding {
+        Encoding::Sop2 => (t::SOP2, opcode),
+        Encoding::Sopk => (t::SOPK, opcode),
+        Encoding::Sop1 => (t::SOP1, opcode),
+        Encoding::Sopc => (t::SOPC, opcode),
+        Encoding::Sopp => (t::SOPP, opcode),
+        Encoding::Smem => (t::SMEM, opcode),
+        Encoding::Vop2 => (t::VOP2, opcode),
+        Encoding::Vop1 => (t::VOP1, opcode),
+        Encoding::Vopc => (t::VOPC, opcode),
+        // VOP3 also encodes the VOPC, VOP2 and VOP1 opcodes at fixed bases.
+        Encoding::Vop3 => match opcode {
+            0x000..0x100 => (t::VOPC, opcode),
+            0x100..0x140 => (t::VOP2, opcode - 0x100),
+            0x180..0x200 => (t::VOP1, opcode - 0x180),
+            _ => (t::VOP3, opcode),
+        },
+        Encoding::Vop3p => (t::VOP3P, opcode),
+        Encoding::Vintrp => (t::VINTRP, opcode),
+        Encoding::Ds => (t::DS, opcode),
+        Encoding::Mubuf => (t::MUBUF, opcode),
+        Encoding::Mtbuf => (t::MTBUF, opcode),
+        Encoding::Mimg => (t::MIMG, opcode),
+        Encoding::Exp => return Some("exp"),
+        Encoding::Flat => (t::FLAT, opcode),
+        Encoding::Global => (t::GLOBAL, opcode),
+        Encoding::Scratch => (t::SCRATCH, opcode),
     };
-    let table = encoding.table();
     table
         .binary_search_by_key(&op, |&(o, _)| o)
         .ok()
@@ -338,34 +379,18 @@ fn isa(offset: usize, reason: &'static str) -> ShaderError {
 }
 
 #[cfg(test)]
-pub(crate) mod test_asm {
-    use super::Encoding;
+mod tests {
+    use super::*;
 
-    pub const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_ENDPGM: u32 = 0xBF81_0000;
     /// s_branch / s_cbranch_scc0 with a dword offset relative to the next instruction.
-    pub const fn sopp(op: u32, simm16: i16) -> u32 {
+    const fn sopp(op: u32, simm16: i16) -> u32 {
         0xBF80_0000 | op << 16 | simm16 as u16 as u32
     }
 
-    pub fn bytes(words: &[u32]) -> Vec<u8> {
+    fn bytes(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
-
-    pub const ENCODINGS: &[Encoding] = &[
-        Encoding::Sop2, Encoding::Sopk, Encoding::Sop1, Encoding::Sopc, Encoding::Sopp,
-        Encoding::Smem, Encoding::Vop2, Encoding::Vop1, Encoding::Vopc, Encoding::Vop3,
-        Encoding::Vop3p, Encoding::Vintrp, Encoding::Ds, Encoding::Mubuf, Encoding::Mtbuf,
-        Encoding::Mimg, Encoding::Exp, Encoding::Flat, Encoding::Global, Encoding::Scratch,
-    ];
-
-    pub fn opcodes() -> impl Iterator<Item = (Encoding, u16, &'static str)> {
-        ENCODINGS.iter().flat_map(|&e| e.table().iter().map(move |&(op, name)| (e, op, name)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{test_asm::*, *};
 
     fn summary(code: &[u32]) -> Vec<(usize, usize, &'static str)> {
         decode(&bytes(code))
@@ -376,8 +401,43 @@ mod tests {
     }
 
     #[test]
+    fn flat_offsets_ignore_bit_eleven() {
+        let offset = |word0: u32| {
+            let code = bytes(&[word0, 0x0000_0001, S_ENDPGM]);
+            match decode(&code).unwrap()[0].fields(false) {
+                Fields::Flat { offset, .. } => offset,
+                fields => panic!("{fields:?}"),
+            }
+        };
+        // flat_load_dword v0, v[1:2]: the FLAT offset is 11-bit and
+        // unsigned, so bit 11 is ignored (0x800 -> 0, 0xfff -> 0x7ff).
+        assert_eq!(offset(0xDC30_0800), 0);
+        assert_eq!(offset(0xDC30_0FFF), 0x7FF);
+    }
+
+    #[test]
     fn tables_are_sorted() {
-        for t in ENCODINGS.iter().map(|e| e.table()) {
+        for t in [
+            opcodes::SOP2,
+            opcodes::SOPK,
+            opcodes::SOP1,
+            opcodes::SOPC,
+            opcodes::SOPP,
+            opcodes::SMEM,
+            opcodes::VOP2,
+            opcodes::VOP1,
+            opcodes::VOPC,
+            opcodes::VOP3,
+            opcodes::VOP3P,
+            opcodes::VINTRP,
+            opcodes::DS,
+            opcodes::MUBUF,
+            opcodes::MTBUF,
+            opcodes::MIMG,
+            opcodes::FLAT,
+            opcodes::GLOBAL,
+            opcodes::SCRATCH,
+        ] {
             assert!(t.windows(2).all(|w| w[0].0 < w[1].0));
         }
     }
@@ -409,30 +469,6 @@ mod tests {
                 (44, 1, "s_endpgm"),
             ]
         );
-    }
-
-    #[test]
-    fn image_address_dwords_by_form() {
-        // 2D: offset, bias and reference a dword each; 16-bit derivatives
-        // (g16 opcodes) two per dword, each direction its own; a16 packs
-        // the coordinates and the level, not the derivatives (the counts
-        // with a16 are those of LLVM's gfx10_asm_mimg.s).
-        for (op, a16, n) in [
-            (0x22u32, false, 6), // image_sample_d
-            (0x22, true, 5),     // image_sample_d, a16
-            (0x23, true, 6),     // image_sample_d_cl, a16
-            (0xA2, false, 4),    // image_sample_d_g16
-            (0xA2, true, 3),     // image_sample_d_g16, a16
-            (0xBB, false, 7),    // image_sample_c_d_cl_o_g16
-            (0x33, true, 7),     // image_sample_d_cl_o, a16
-        ] {
-            let w0 = 0xF000_0000 | (op & 0x7F) << 18 | op >> 7 | 1 << 3 | 1 << 8;
-            let d = decode(&bytes(&[w0, u32::from(a16) << 30, S_ENDPGM])).unwrap();
-            let Fields::Image { addr, .. } = d[0].fields(false) else {
-                panic!("{:?}", d[0].name())
-            };
-            assert_eq!(addr, [Operand::Vector { reg: 0, dwords: n }], "{:?}", d[0].name());
-        }
     }
 
     #[test]
@@ -500,18 +536,6 @@ mod tests {
                 (24, "s_setpc_b64"),
             ]
         );
-    }
-
-    /// RDNA2 (GFX10.3) has the fused legacy multiply-adds at these
-    /// opcodes: LLVM's gfx1030 assembler tests encode
-    /// `v_fma_legacy_f32 v0, v1, v2, v3` and `v_fmac_legacy_f32_e32 v0,
-    /// v1, v2` as these words.
-    #[test]
-    fn legacy_multiply_adds_are_the_fused_ones() {
-        let fma = summary(&[0xD540_0000, 0x040E_0501, S_ENDPGM]);
-        assert_eq!(fma[0].2, "v_fma_legacy_f32");
-        let fmac = summary(&[0x0C00_0501, S_ENDPGM]);
-        assert_eq!(fmac[0].2, "v_fmac_legacy_f32");
     }
 
     #[test]

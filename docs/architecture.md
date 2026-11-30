@@ -31,13 +31,13 @@ Converting them ahead of time from files is only a warm-up.
 |-------|------|
 | `victory-core` | config, asset-policy guard, logging |
 | `victory-pe` | read-only PE32+ and import-library analysis |
-| `victory-loader` | prepare, map, bind and start the title image |
-| `victory-hle` | console API implementations, host pass-through policy |
+| `victory-loader` | prepare, map, bind, inline call/entry hooks (`callhook`), and start the title image |
+| `victory-hle` | console API implementations, host pass-through policy, and native mouse/input hooks (`mousehook`, `gameinput`) |
 | `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
 | `victory-shader` | Xbox shader containers → host shaders |
-| `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), audio codecs; planned: BCPack |
+| `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `victory-pipeline` | converter trait, content-addressed cache |
-| `victory-game` | Grand Theft Auto VI-specific formats, build identities, hooks |
+| `victory-game` | the title-specific formats, build identities, hooks |
 | `apps/victory` | command-line front end |
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
@@ -74,6 +74,10 @@ a folder under `VICTORY_DATA_DIR`. Other paths reach the host unchanged.
 
 An exe's code reaches its static TLS as slot 0; mapped as a DLL it gets
 another slot, so the loader redirects those loads (`victory-loader::tls`).
+`victory-loader::callhook` uses the same `rel32`-reachable trampoline pool for
+verified call-site redirects and entry/return hooks (`victory-hle::mousehook`
+for 1:1 mouse camera injection and vehicle auto-center bypass, coordinated with
+`victory-hle::modules::gameinput` and `lifecycle`).
 `victory run --execute` installs a crash reporter that names faults as
 `module+rva` and unwinds the faulting thread's stack
 (`victory-loader::crash`).
@@ -91,8 +95,9 @@ a lane can reach them with its EXEC bit clear. `victory_shader::resource`
 traces each descriptor and scalar memory address to the root parameter it
 comes from (table, heap, root descriptor or constant). A descriptor a
 waterfall loop reads from the first lane (`v_readfirstlane_b32`) is traced
-to the per-lane load or choice that gives each lane its own (a
-`v_cndmask_b32`, or VGPR phis: per path into their block, a loop's back
-edge included), and accessed with a non-uniform heap index in one pass. `victory translate`
+to the per-lane load or choice that gives each lane its own (a mask's
+`v_cndmask_b32`, or an if/else whose arms each set it: traced on the paths
+the lanes take, from structurisation), and accessed with a non-uniform heap
+index in one pass. `victory translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.

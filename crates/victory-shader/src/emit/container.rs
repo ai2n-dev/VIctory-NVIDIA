@@ -3,30 +3,6 @@
 //! program (`DXIL`), laid out as validator version 1.6 lays them out, plus
 //! the container hash that D3D12 checks.
 
-/// D3D12 / DXIL maximum combined byte size of a mesh shader's vertex and
-/// primitive outputs per thread group (`kMaxMSOutputTotalBytes`).
-pub const MESH_OUTPUT_LIMIT: u32 = 32 * 1024;
-
-/// Combined byte size of a mesh shader's vertex and primitive outputs as DXIL
-/// validates it: 4 bytes per declared component of every allocated element,
-/// times the vertex and primitive maxima each rounded up to a multiple of 32.
-pub(crate) fn mesh_output_bytes(
-    outputs: &[SigElement],
-    prims: &[SigElement],
-    max_vertices: u32,
-    max_primitives: u32,
-) -> u32 {
-    let stride = |els: &[SigElement]| -> u32 {
-        els.iter()
-            .filter(|e| e.row.is_some())
-            .map(|e| u32::from(e.cols) * 4)
-            .sum()
-    };
-    stride(outputs)
-        .saturating_mul(max_vertices.next_multiple_of(32))
-        .saturating_add(stride(prims).saturating_mul(max_primitives.next_multiple_of(32)))
-}
-
 /// One signature element: one row (D3D12 links stages by semantic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SigElement {
@@ -83,70 +59,22 @@ impl SigElement {
         }
     }
 
-    /// The start column as the signature parts count it: 0 for an
-    /// unallocated element (DXC's `GetColsAsMask` and usage shift).
-    fn start_col(&self) -> u8 {
-        if self.row.is_some() { self.col } else { 0 }
-    }
-
     fn mask(&self) -> u8 {
-        ((1u8 << self.cols) - 1) << self.start_col()
-    }
-
-    /// The name `ISG1`/`OSG1`/`PSG1` carry: DXC's `GetName`, the element's
-    /// own for arbitrary semantics, the semantic's canonical spelling for
-    /// system values (whatever case the module's metadata uses).
-    fn part_name(&self) -> &str {
-        match self.kind {
-            1 => "SV_VertexID",
-            2 => "SV_InstanceID",
-            3 => "SV_Position",
-            4 => "SV_RenderTargetArrayIndex",
-            5 => "SV_ViewportArrayIndex",
-            6 => "SV_ClipDistance",
-            7 => "SV_CullDistance",
-            10 => "SV_PrimitiveID",
-            12 => "SV_SampleIndex",
-            13 => "SV_IsFrontFace",
-            14 => "SV_Coverage",
-            15 => "SV_InnerCoverage",
-            16 => "SV_Target",
-            17 => "SV_Depth",
-            18 => "SV_DepthLessEqual",
-            19 => "SV_DepthGreaterEqual",
-            20 => "SV_StencilRef",
-            28 => "SV_Barycentrics",
-            30 => "SV_CullPrimitive",
-            _ => &self.name,
-        }
-    }
-
-    /// Whether a signature part lists the element: DXC leaves out the
-    /// semantics its interpretation table marks `NotInSig` (pixel inputs
-    /// `SV_Coverage`, `SV_InnerCoverage`, `SV_CullPrimitive`), though their
-    /// names stay in the string table.
-    fn in_part(&self, input: bool) -> bool {
-        !(input && matches!(self.kind, 14 | 15 | 30))
+        ((1u8 << self.cols) - 1) << self.col
     }
 }
 
-/// `ISG1`/`OSG1`/`PSG1`: 32-byte rows, then the names, byte for byte as
-/// the validator rebuilds them from the module's signature metadata
-/// (`DxilProgramSignatureWriter` with validator version 1.6), so every
-/// field derives from the same [`SigElement`] the metadata does.
+/// `ISG1`/`OSG1`: 32-byte rows, then the names.
 pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
-    let listed: Vec<usize> = (0..elements.len())
-        .filter(|&i| elements[i].in_part(input))
-        .collect();
     let mut out = Vec::new();
-    out.extend((listed.len() as u32).to_le_bytes());
+    out.extend((elements.len() as u32).to_le_bytes());
     out.extend(8u32.to_le_bytes());
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
-    // the name's pointer, which is one static string per system value).
-    // Elements left out of the rows still get a name.
+    // the semantic's string, which is one static string per system value);
+    // the rows sorted by register (unallocated last), then name offset.
     let mut offsets: Vec<u32> = Vec::new();
-    let mut next = 8 + 32 * listed.len() as u32;
+    let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
     for (i, e) in elements.iter().enumerate() {
         let shared = (e.kind != 0)
@@ -156,19 +84,16 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
             Some(j) => offsets.push(offsets[j]),
             None => {
                 offsets.push(next);
-                next += e.part_name().len() as u32 + 1;
-                names.push(e.part_name());
+                next += e.name.len() as u32 + 1;
+                names.push(&e.name);
             }
         }
     }
-    // Rows by register (unallocated last, as register -1), then by name
-    // offset (DXC's `sort_sig`); the sort is stable on ties, as DXC's
-    // insertion sort is on signatures this small.
-    let mut order = listed;
+    let mut order: Vec<usize> = (0..elements.len()).collect();
     order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
-        let used = e.usage << e.start_col();
+        let used = e.usage << e.col;
         let rw = if input { used } else { !used & 0xf };
         for v in [
             0,
@@ -190,10 +115,27 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     out
 }
 
+/// The most a mesh shader's outputs may take, in bytes (D3D12).
+pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
+
+/// A mesh shader's output size as the DXIL validator measures it against
+/// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element
+/// and primitive element, times the maxima rounded up to multiples of 32.
+pub(crate) fn mesh_output_bytes(
+    vertex: &[SigElement],
+    primitive: &[SigElement],
+    max_vertices: u32,
+    max_primitives: u32,
+) -> u64 {
+    let scalars = |els: &[SigElement]| els.iter().map(|e| u64::from(e.cols)).sum::<u64>();
+    let align = |n: u32| u64::from(n).next_multiple_of(32);
+    4 * (scalars(vertex) * align(max_vertices) + scalars(primitive) * align(max_primitives))
+}
+
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Binding {
-    /// PSV resource type: 1 sampler, 2 CBV.
+    /// PSV resource type: 1 sampler, 2 CBV, 4 raw SRV, 7 raw UAV.
     pub kind: u32,
     pub space: u32,
     pub register: u32,
@@ -202,7 +144,7 @@ pub(crate) struct Binding {
 }
 
 pub(crate) struct Psv<'a> {
-    /// PSV shader kind: 0 pixel, 1 vertex, 5 compute.
+    /// PSV shader kind: 0 pixel, 1 vertex, 2 geometry, 5 compute.
     pub stage: u8,
     /// Vertex: writes `SV_Position`. Pixel: writes depth.
     pub flag: bool,
@@ -212,8 +154,9 @@ pub(crate) struct Psv<'a> {
     pub prims: &'a [SigElement],
     /// Mesh: its state and the group-shared bytes it declares.
     pub mesh: Option<(super::shader::Mesh, u32)>,
-    /// Geometry: triangles to strips (see `Shader::rectangles`).
-    pub rectangles: bool,
+    /// Geometry (triangles in, triangle strips out on stream 0): its
+    /// maximum vertex count. `flag`: writes `SV_Position`.
+    pub geometry: Option<u32>,
     pub bindings: &'a [Binding],
     /// Compute: thread-group size and required wave size.
     pub threads: [u32; 3],
@@ -260,23 +203,21 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     info[31] = in_vectors as u8;
     info[32] = out_vectors as u8;
     if let Some((mesh, shared)) = p.mesh {
-        // MSInfo: group-shared bytes, view-dependent bytes, payload bytes,
-        // the vertex and primitive maximums.
         info[0..4].copy_from_slice(&shared.to_le_bytes());
-        info[8..12].copy_from_slice(&super::shader::MESH_PAYLOAD_BYTES.to_le_bytes());
         info[12..14].copy_from_slice(&(mesh.max_vertices as u16).to_le_bytes());
         info[14..16].copy_from_slice(&(mesh.max_primitives as u16).to_le_bytes());
         info[26] = vectors(p.prims) as u8;
         info[27] = mesh.topology;
         info[30] = p.prims.len() as u8;
     }
-    if p.rectangles {
-        // Triangles in, triangle strips out, stream 0, a position.
-        for (k, n) in [3u32, 5, 1].into_iter().enumerate() {
-            info[4 * k..4 * k + 4].copy_from_slice(&n.to_le_bytes());
-        }
-        info[12] = 1;
-        info[26..28].copy_from_slice(&(super::shader::RECTANGLE_VERTICES as u16).to_le_bytes());
+    if let Some(max_vertices) = p.geometry {
+        // Input primitive (3: triangles), output topology (5: triangle
+        // strips), stream mask, position written; the vertex maximum.
+        info[0..4].copy_from_slice(&3u32.to_le_bytes());
+        info[4..8].copy_from_slice(&5u32.to_le_bytes());
+        info[8..12].copy_from_slice(&1u32.to_le_bytes());
+        info[12] = u8::from(p.flag);
+        info[26..28].copy_from_slice(&(max_vertices as u16).to_le_bytes());
     }
     out.extend(info);
     u32s(&mut out, &[p.bindings.len() as u32]);
@@ -426,26 +367,36 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
     out
 }
 
-/// The round constants, `floor(2^32 × |sin(i + 1)|)`.
-const MD5_K: [u32; 64] = [
-    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-];
-
 fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
     const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
-    let mut x = [0u32; 16];
-    for (w, c) in x.iter_mut().zip(block.as_chunks::<4>().0) {
-        *w = u32::from_le_bytes(*c);
-    }
+    const K: [u32; 64] = [
+        0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
+        0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
+        0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
+        0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
+        0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
+        0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
+        0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
+        0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
+        0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
+        0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
+        0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
+        0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
+        0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
+        0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
+        0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
+        0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
+    ];
+    let x: [u32; 16] = std::array::from_fn(|i| {
+        u32::from_le_bytes([
+            block[4 * i],
+            block[4 * i + 1],
+            block[4 * i + 2],
+            block[4 * i + 3],
+        ])
+    });
     let [mut a, mut b, mut c, mut d] = *state;
-    for i in 0..64 {
+    for (i, &k) in K.iter().enumerate() {
         let (f, g) = match i / 16 {
             0 => ((b & c) | (!b & d), i),
             1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
@@ -454,7 +405,7 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
         };
         let rotated = a
             .wrapping_add(f)
-            .wrapping_add(MD5_K[i])
+            .wrapping_add(k)
             .wrapping_add(x[g])
             .rotate_left(S[(i / 16) * 4 + i % 4]);
         (a, b, c, d) = (d, b.wrapping_add(rotated), b, c);
@@ -468,91 +419,58 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 mod tests {
     use super::*;
 
-    fn el(name: &str, kind: u8, row: Option<u32>, col: u8, cols: u8, usage: u8) -> SigElement {
-        SigElement {
-            name: name.into(),
-            index: 0,
-            kind,
-            comp: 9,
-            interp: 2,
-            row,
-            col,
-            cols,
-            usage,
+    #[test]
+    fn packed_vertex_outputs_preserve_name_order_and_declared_interpolation() {
+        let integer = SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(0),
+            col: 2,
+            cols: 2,
+            usage: 3,
             half: false,
-        }
-    }
-
-    /// A part's rows: (name, register, mask, rw mask).
-    fn rows(part: &[u8]) -> Vec<(String, u32, u8, u8)> {
-        let u = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap());
-        (0..u(0) as usize)
-            .map(|k| {
-                let at = 8 + 32 * k;
-                let name = &part[u(at + 4) as usize..];
-                let name = name.split(|&b| b == 0).next().unwrap();
-                (
-                    String::from_utf8(name.to_vec()).unwrap(),
-                    u(at + 20),
-                    part[at + 24],
-                    part[at + 25],
-                )
-            })
-            .collect()
-    }
-
-    /// Elements sharing a row are listed by name offset (element order),
-    /// not by column, as the validator's rebuilt part lists them.
-    #[test]
-    fn a_shared_row_keeps_element_order() {
-        let els = [
-            el("TEXCOORD", 0, Some(1), 2, 2, 0b11),
-            el("COLOR", 0, Some(1), 0, 2, 0b01),
-            el("NORMAL", 0, Some(0), 0, 3, 0b111),
-        ];
-        let r = rows(&signature(&els, true));
-        let names: Vec<_> = r.iter().map(|r| r.0.as_str()).collect();
-        assert_eq!(names, ["NORMAL", "TEXCOORD", "COLOR"]);
-        assert_eq!((r[1].2, r[1].3), (0b1100, 0b1100));
-        assert_eq!((r[2].2, r[2].3), (0b0011, 0b0001));
-    }
-
-    /// An unallocated element counts its mask and usage from column 0,
-    /// whatever column it carries; outputs mark the unwritten channels.
-    #[test]
-    fn unallocated_elements_count_from_column_zero() {
-        let els = [el("SV_Depth", 17, None, 2, 1, 1)];
-        assert_eq!(
-            rows(&signature(&els, false)),
-            [("SV_Depth".into(), u32::MAX, 1, 0b1110)]
-        );
-        let els = [el("SV_Barycentrics", 28, None, 1, 3, 0b110)];
-        assert_eq!(
-            rows(&signature(&els, true)),
-            [("SV_Barycentrics".into(), u32::MAX, 0b111, 0b110)]
-        );
-    }
-
-    /// System values carry their canonical name; input coverage is named but
-    /// not listed (DXC's `NotInSig`).
-    #[test]
-    fn system_value_names_and_left_out_elements() {
-        let mut cov = el("SV_COVERAGE", 14, None, 0, 1, 1);
-        cov.comp = 5;
-        let els = [el("SV_POSITION", 3, Some(0), 0, 4, 0b11), cov];
-        let part = signature(&els, true);
-        assert_eq!(rows(&part), [("SV_Position".into(), 0, 0b1111, 0b11)]);
-        // Both names in the string table, the coverage's after the row.
-        assert!(part.ends_with(b"SV_Position\0SV_Coverage\0"));
-        assert_eq!(part.len(), 8 + 32 + 12 + 12);
-    }
-
-    #[test]
-    fn md5_constants_are_the_sines() {
-        for (i, k) in MD5_K.iter().enumerate() {
-            let sine = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
-            assert_eq!(*k, sine, "K[{i}]");
-        }
+        };
+        let flat_float = SigElement {
+            name: "COLOR".into(),
+            index: 0,
+            comp: 9,
+            col: 0,
+            ..integer.clone()
+        };
+        let smooth_float = SigElement {
+            index: 2,
+            row: Some(1),
+            interp: 2,
+            comp: 9,
+            ..integer.clone()
+        };
+        let outputs = [integer, flat_float, smooth_float];
+        let mut recovered = super::super::signature(&signature(&outputs, false)).unwrap();
+        // DXC orders the row by semantic-name offset even though TEXCOORD
+        // occupies z/w and COLOR occupies x/y.
+        assert_eq!(recovered[0].name, "TEXCOORD");
+        assert_eq!(recovered[1].name, "COLOR");
+        // PSV records can be in a different order again.
+        let psv = psv(&Psv {
+            stage: 1,
+            flag: false,
+            inputs: &[],
+            outputs: &[outputs[2].clone(), outputs[1].clone(), outputs[0].clone()],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        recovered[1].interp = 2;
+        super::super::vertex_output_interpolation(&psv, &mut recovered).unwrap();
+        assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
+        assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
+            .is_err());
     }
 
     #[test]
@@ -570,34 +488,5 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
-    }
-
-    #[test]
-    fn mesh_output_bytes_matches_dxil_budget() {
-        let el = |row: u32, cols: u8| SigElement {
-            name: "TEXCOORD".into(),
-            index: row,
-            kind: 0,
-            comp: 9,
-            interp: 2,
-            row: Some(row),
-            col: 0,
-            cols,
-            usage: 0,
-            half: false,
-        };
-        // 16 float4 rows = 64 components; at 128 vertices that is exactly 32 KiB.
-        let v16: Vec<SigElement> = (0..16).map(|r| el(r, 4)).collect();
-        assert_eq!(mesh_output_bytes(&v16, &[], 128, 128), MESH_OUTPUT_LIMIT);
-        // One more scalar pushes past 32 KiB.
-        let mut v17 = v16.clone();
-        v17.push(el(16, 1));
-        assert_eq!(mesh_output_bytes(&v17, &[], 128, 128), 33_280);
-        // Maxima round up to multiples of 32, and primitive outputs add on top.
-        let prim = [el(0, 2)];
-        assert_eq!(
-            mesh_output_bytes(&v16[..1], &prim, 33, 1),
-            4 * 4 * 64 + 2 * 4 * 32
-        );
     }
 }

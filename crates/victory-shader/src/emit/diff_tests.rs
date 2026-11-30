@@ -141,7 +141,7 @@ const CASES: &[(&str, &str)] = &[
         }"#,
     ),
     // 16-bit outputs and inputs (one value per dword with the 2020
-    // compiler; Grand Theft Auto VI's two per dword cannot be compiled
+    // compiler; the title's two per dword cannot be compiled
     // here) and the front face.
     (
         "16-bit varyings and front face",
@@ -354,7 +354,7 @@ const CS_CASES: &[(&str, &str)] = &[
                 uint4(w * 7 + h, l + asuint(r), n * 5 + ns * 3 + st, b + raw.Load(4 * (i & 31))));
         }"#,
     ),
-    // Typed loads (`tbuffer_load_format_*`, Grand Theft Auto VI's vertex
+    // Typed loads (`tbuffer_load_format_*`, the title's vertex
     // fetch) convert by the format the instruction names: the PC reads the
     // same bytes through typed views in those formats. Channels past the
     // format's read (0, 0, 0, 1); a byte format at unaligned offsets.
@@ -587,7 +587,7 @@ const MS_CASES: &[(&str, u32, &str)] = &[
             }
         }"#,
     ),
-    // Two waves per group, as Grand Theft Auto VI's mesh programs run: the
+    // Two waves per group, as the title's mesh programs run: the
     // second wave's lanes are threads 64-127.
     (
         "two waves",
@@ -605,7 +605,7 @@ const MS_CASES: &[(&str, u32, &str)] = &[
             tris[i] = i & 1 ? uint3(c + 1, c + 10, c + 9) : uint3(c, c + 1, c + 9);
         }"#,
     ),
-    // Quad reads (DPP quad permutations on the console; Grand Theft Auto VI's
+    // Quad reads (DPP quad permutations on the console; the title's
     // tessellating mesh programs swizzle within quads too).
     (
         "quad reads",
@@ -647,6 +647,26 @@ const MS_CASES: &[(&str, u32, &str)] = &[
                 tris[2 * i] = uint3(c, c + 1, c + 6);
                 tris[2 * i + 1] = uint3(c + 1, c + 7, c + 6);
             }
+        }"#,
+    ),
+    // A loop about a billion iterations long (a count the host has no data
+    // for yet) leaves at `LOOP_LIMIT`, through the loop's own exit in a mesh
+    // shader. WARP only (`VICTORY_WARP=1`), ours only.
+    (
+        "terminates on unknown counts",
+        1,
+        r#"MS_ATTR [numthreads(32, 1, 1)]
+        void ms(uint i : SV_GroupIndex, out vertices V verts[3], out indices uint3 tris[1]) {
+            SetMeshOutputCounts(3, 1);
+            uint n = asuint(k.w);
+            float s = 0;
+            for (uint v = i; v < n; v += 32) s = s * 0.5 + k.x * (v & 3);
+            if (i < 3) {
+                verts[i].pos = float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0.5, 1);
+                verts[i].col = float4(s, k.y, k.z, 1);
+                verts[i].uv = float2(i, s);
+            }
+            if (i == 0) tris[0] = uint3(0, 1, 2);
         }"#,
     ),
 ];
@@ -693,6 +713,33 @@ fn compile(dxc: &Path, dir: &Path, src: &str, entry: &str, profile: &str) -> Vec
     std::fs::read(output).unwrap()
 }
 
+/// The host's widest wave for this thread's translations, as the game sets
+/// it (`set_host_max_wave`): on a card of 32-lane waves, console wave64
+/// programs run in waves of 32. Restored when dropped.
+struct HostWave(Option<u32>);
+
+impl HostWave {
+    fn of(host: &Host) -> Self {
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: `o1` is the output this feature query fills.
+        let lanes = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o1).cast(),
+                size_of_val(&o1) as u32,
+            )
+        }
+        .map_or(0, |()| o1.WaveLaneCountMax);
+        Self(super::lower::TEST_HOST_WAVE.replace(Some(lanes)))
+    }
+}
+
+impl Drop for HostWave {
+    fn drop(&mut self) {
+        super::lower::TEST_HOST_WAVE.set(self.0);
+    }
+}
+
 /// Root arguments for a translated stage: user data from the root values.
 fn user_data(s: &HostShader, k: &[u32; 4]) -> Vec<u32> {
     let mut data = vec![0; (s.user_data_dwords() as usize).max(1)];
@@ -718,10 +765,14 @@ fn translated_shaders_draw_as_pc_ones() {
         eprintln!("no console or PC compiler; skipped");
         return;
     };
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 device; skipped");
-        return;
+    let host = match Host::new(false) {
+        Ok(host) => host,
+        Err(e) => {
+            eprintln!("no SM 6.6 device ({e}); skipped");
+            return;
+        }
     };
+    let _wave = HostWave::of(&host);
     let dir = std::env::temp_dir().join(format!("victory-diff-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
@@ -874,10 +925,14 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
         eprintln!("no console or PC compiler; skipped");
         return;
     };
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 device; skipped");
-        return;
+    let host = match Host::new(false) {
+        Ok(host) => host,
+        Err(e) => {
+            eprintln!("no SM 6.6 device ({e}); skipped");
+            return;
+        }
     };
+    let _wave = HostWave::of(&host);
     let dir = std::env::temp_dir().join(format!("victory-diff-ms-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
@@ -892,9 +947,11 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
     };
     let mut failures = Vec::new();
     let only = std::env::var("VICTORY_DIFF_ONLY").ok();
+    let warp = std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
     for &(name, groups, src) in MS_CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
+        .filter(|c| warp || !c.0.starts_with("terminates"))
     {
         let console_ms = compile(&console, &dir, src, "ms", "ms_6_5");
         let ms_c = match translate(&console_ms) {
@@ -928,8 +985,15 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
                     ],
                     groups,
                 ),
-            )
-            .unwrap();
+            );
+        if name.starts_with("terminates") {
+            match ours {
+                Ok(_) => eprintln!("{name}: finished"),
+                Err(e) => failures.push(format!("{name}: {e}")),
+            }
+            continue;
+        }
+        let ours = ours.unwrap();
         let (ms_p, ps_p) = (
             compile(&pc, &dir, src, "ms", "ms_6_5"),
             compile(&pc, &dir, src, "mps", "ps_6_5"),
@@ -991,10 +1055,14 @@ fn float_semantics_are_the_consoles() {
         eprintln!("no console compiler; skipped");
         return;
     };
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 device; skipped");
-        return;
+    let host = match Host::new(false) {
+        Ok(host) => host,
+        Err(e) => {
+            eprintln!("no SM 6.6 device ({e}); skipped");
+            return;
+        }
     };
+    let _wave = HostWave::of(&host);
     let dir = std::env::temp_dir().join(format!("victory-float-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = r#"[RootSignature(RS)] [numthreads(4, 1, 1)]
@@ -1080,10 +1148,14 @@ fn translated_compute_matches_pc() {
         eprintln!("no console or PC compiler; skipped");
         return;
     };
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 device; skipped");
-        return;
+    let host = match Host::new(false) {
+        Ok(host) => host,
+        Err(e) => {
+            eprintln!("no SM 6.6 device ({e}); skipped");
+            return;
+        }
     };
+    let _wave = HostWave::of(&host);
     let dir = std::env::temp_dir().join(format!("victory-diff-cs-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
@@ -1117,6 +1189,11 @@ fn translated_compute_matches_pc() {
         })
         .collect();
     let raw_data: Vec<u32> = (0..32u32).map(|i| i.wrapping_mul(0x9E37_79B9)).collect();
+    // The translation reads the structured buffer as raw memory, as the
+    // console does, and the game binds raw views for it: a structured view
+    // read as raw is undefined (NVIDIA counts its size in dwords, WARP in
+    // bytes). Ours get a raw view of the same bytes.
+    let make_views = |structured: Stride| {
     let views = [
         View::Texture(1, 1, &dummy),
         View::Texture(4, 4, &texels),
@@ -1126,7 +1203,7 @@ fn translated_compute_matches_pc() {
         },
         View::Buffer {
             data: &structured_data,
-            stride: Stride::Structured(16),
+            stride: structured,
         },
         View::Buffer {
             data: &raw_data,
@@ -1152,9 +1229,13 @@ fn translated_compute_matches_pc() {
             typed_view(DXGI_FORMAT_R8_UNORM, 1),
             typed_view(DXGI_FORMAT_R16_FLOAT, 2),
             typed_view(DXGI_FORMAT_R8G8B8A8_SNORM, 4),
-            View::Cube(4, &cube_texels),
+            View::Cube(4, 1, &cube_texels),
         ])
         .collect();
+    views
+    };
+    let views = make_views(Stride::Structured(16));
+    let our_views = make_views(Stride::Raw);
     let root_cbv = floats(64, -0.125);
     let root_srv: Vec<u32> = (0..32u32).map(|i| i * 0x0001_0003 + 7).collect();
     let samplers = [D3D12_SAMPLER_DESC {
@@ -1166,9 +1247,9 @@ fn translated_compute_matches_pc() {
         MaxLOD: f32::MAX,
         ..Default::default()
     }; 2];
-    let dispatch = |roots| Dispatch {
+    let dispatch_on = |views, roots| Dispatch {
         roots,
-        views: &views,
+        views,
         samplers: &samplers,
         groups: [2, 2, 1],
     };
@@ -1216,16 +1297,47 @@ fn translated_compute_matches_pc() {
         let mut root_views: Vec<(u8, bool)> = cs_c.root_cbvs.iter().map(|&s| (s, false)).collect();
         root_views.extend(cs_c.root_srvs.iter().map(|&s| (s, true)));
         root_views.sort_unstable();
+        let view_strides: Vec<u32> = views
+            .iter()
+            .map(|v| match *v {
+                View::RawUav(_) => 1,
+                View::HalfUav(_) => 8,
+                View::Buffer { stride, .. } => match stride {
+                    Stride::Raw => 1,
+                    Stride::Typed => 16,
+                    Stride::Structured(s) => s,
+                    Stride::Format(f, bytes) => {
+                        let kind = match f.0 as u32 {
+                            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => {
+                                super::VIEW_INTEGER
+                            }
+                            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => {
+                                super::VIEW_INTEGER | super::VIEW_SIGNED
+                            }
+                            _ => 0,
+                        };
+                        bytes | kind
+                    }
+                },
+                _ => 0,
+            })
+            .collect();
         for (n, (slot, srv)) in root_views.into_iter().enumerate() {
-            assert_eq!(slot, 4 + u8::from(srv), "{name}: root view");
-            let data = if srv {
-                root_srv.clone()
+            let data = if srv
+                && (slot == super::SLOT_STRIDES || slot == super::SLOT_TABLE_STRIDES)
+            {
+                view_strides.clone()
             } else {
-                root_cbv.clone()
+                assert_eq!(slot, 4 + u8::from(srv), "{name}: root view");
+                if srv {
+                    root_srv.clone()
+                } else {
+                    root_cbv.clone()
+                }
             };
             roots.push((1 + n as u32, Root::View { srv, data }));
         }
-        let ours = host.dispatch(&root_t, &pso_t, &dispatch(roots));
+        let ours = host.dispatch(&root_t, &pso_t, &dispatch_on(&our_views, roots));
         if name.starts_with("terminates") {
             match ours {
                 Ok(_) => eprintln!("{name}: finished"),
@@ -1244,7 +1356,7 @@ fn translated_compute_matches_pc() {
             .dispatch(
                 &root_p,
                 &pso_p,
-                &dispatch(vec![
+                &dispatch_on(&views, vec![
                     (0, Root::Constants(k.to_vec())),
                     (1, table(false, 1)),
                     (2, table(true, 1)),

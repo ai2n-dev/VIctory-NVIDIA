@@ -1,12 +1,13 @@
 //! The title's own id (from its manifest), which runtime areas exist, and
-//! game invites and events. Offline no invite arrives and events go
-//! nowhere.
+//! game invites and events, activation and protocol activation. Offline no
+//! invite or activation arrives and events go nowhere.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_char, c_void};
 
+use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text, token, with_spare,
 };
 use crate::runtime;
 
@@ -44,7 +45,44 @@ pub const EVENTS: Guid = Guid::new(
     [0xa5, 0xca, 0xed, 0xf0, 0x54, 0x96, 0x0b, 0x4d],
 );
 
+/// The invites area as xgameruntime.lib (2610) asks for it before the
+/// pending-invite calls (0x28-0x38).
+pub const PENDING_INVITES_IID: Guid = Guid::new(
+    0x014d_1cc3,
+    0xbcfe,
+    0x41ff,
+    [0xb2, 0xf0, 0xe1, 0xef, 0x07, 0x15, 0x58, 0x28],
+);
+/// `XGameActivation*`, as xgameruntime.lib (2610) asks for it.
+pub const ACTIVATION_PROVIDER: Guid = Guid::new(
+    0x7f0f_e8b8,
+    0xe075,
+    0x49ab,
+    [0x9a, 0xa7, 0xa1, 0xe0, 0x65, 0x48, 0x9a, 0x9e],
+);
+pub const ACTIVATION_IID: Guid = Guid::new(
+    0x2e4f_76fe,
+    0x0fc7,
+    0x461e,
+    [0xab, 0x4d, 0xa4, 0x49, 0x94, 0x34, 0xc3, 0xcf],
+);
+/// `XGameProtocol*`, as xgameruntime.lib (2610) asks for it.
+pub const PROTOCOL_PROVIDER: Guid = Guid::new(
+    0x95fd_18d2,
+    0x74dd,
+    0x4d7c,
+    [0xaa, 0x1b, 0x0b, 0x51, 0x82, 0x76, 0x65, 0xd6],
+);
+pub const PROTOCOL_IID: Guid = Guid::new(
+    0x026b_010c,
+    0x06c3,
+    0x4cdd,
+    [0xbb, 0xcb, 0x43, 0xf2, 0x29, 0xdb, 0x1c, 0xff],
+);
+
 pub static TITLE_OBJECT: Object = Object::new("title", &TITLE_VTABLE);
+pub static ACTIVATION_OBJECT: Object = Object::new("activation", &ACTIVATION_VTABLE);
+pub static PROTOCOL_OBJECT: Object = Object::new("protocol activation", &PROTOCOL_VTABLE);
 pub static FEATURES_OBJECT: Object = Object::new("features", &FEATURES_VTABLE);
 pub static INVITES_OBJECT: Object = Object::new("invites", &INVITES_VTABLE);
 pub static EVENTS_OBJECT: Object = Object::new("events", &EVENTS_VTABLE);
@@ -53,7 +91,10 @@ pub const INTERFACES: &[Interface] = &[
     (TITLE_PROVIDER, TITLE_IID, &TITLE_OBJECT),
     (FEATURES, FEATURES, &FEATURES_OBJECT),
     (INVITES, INVITES, &INVITES_OBJECT),
+    (INVITES, PENDING_INVITES_IID, &INVITES_OBJECT),
     (EVENTS, EVENTS, &EVENTS_OBJECT),
+    (ACTIVATION_PROVIDER, ACTIVATION_IID, &ACTIVATION_OBJECT),
+    (PROTOCOL_PROVIDER, PROTOCOL_IID, &PROTOCOL_OBJECT),
 ];
 
 type This = *const Object;
@@ -63,8 +104,8 @@ extern "system" fn title_id(_: This, out: *mut u32) -> HRESULT {
 }
 
 /// As documented: the title ends (suspended first, as on any end) and the
-/// game starts again in a new process; this never returns. Grand Theft
-/// Auto VI relaunches itself (its own path from `GetModuleFileNameA`) with
+/// game starts again in a new process; this never returns.
+/// The title relaunches itself (its own path from `GetModuleFileNameA`) with
 /// arguments from its configuration. The new `victory run` gets the same
 /// options, the new executable, and the title's arguments after `--`
 /// (the title reads the whole command line).
@@ -81,13 +122,18 @@ extern "system" fn launch_new_game(
         .unwrap_or_default();
     let ours: Vec<_> = std::env::args_os().skip(1).collect();
     let command = relaunch_args(ours, current.as_os_str(), &exe, &args);
-    super::lifecycle::end_title(
-        "XLaunchNewGame",
-        Box::new(move || super::lifecycle::relaunch(command)),
-    );
-    loop {
-        std::thread::park();
+    #[cfg(windows)]
+    {
+        super::lifecycle::end_title(
+            "XLaunchNewGame",
+            Box::new(move || super::lifecycle::relaunch(command)),
+        );
+        loop {
+            std::thread::park();
+        }
     }
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 /// Our own arguments for the relaunch: the title's executable replaced by
@@ -99,14 +145,52 @@ fn relaunch_args(
     args: &str,
 ) -> Vec<std::ffi::OsString> {
     let mut out: Vec<_> = ours.into_iter().take_while(|a| a != "--").collect();
+    // `runtime` makes the image path absolute when it maps the title, so a
+    // relative launch argument is not textually equal to it. Normalise the
+    // same way before matching, or a relaunch would run the old executable.
     if !exe.is_empty()
-        && let Some(slot) = out.iter_mut().find(|a| a.as_os_str() == current)
+        && let Some(slot) = out.iter_mut().find(|a| {
+            a.as_os_str() == current
+                || std::path::absolute(a).is_ok_and(|p| p.as_os_str() == current)
+        })
     {
         *slot = exe.into();
     }
     if !args.trim().is_empty() {
         out.push("--".into());
-        out.extend(args.split_whitespace().map(Into::into));
+        out.extend(split_args(args).into_iter().map(Into::into));
+    }
+    out
+}
+
+/// Splits the title's command-line tail into arguments, keeping double-quoted
+/// strings together (including empty ones). Windows command lines quote only
+/// with `"`: an apostrophe is ordinary text, as in `O'Brien`.
+fn split_args(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for c in args.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if !quoted && c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(current);
     }
     out
 }
@@ -140,6 +224,17 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
+/// `XGameInviteAcceptPendingInvite` / `XGameActivationAcceptPendingInvite
+/// (uri)`: an invite comes only through the pending-invite and activation
+/// events, which never fire offline, so no URI a title passes is one.
+extern "system" fn accept_pending_invite(_: This, uri: *const c_char) -> HRESULT {
+    tracing::info!(
+        uri = text(uri).unwrap_or_default(),
+        "an invite accepted: none is pending offline"
+    );
+    E_INVALIDARG
+}
+
 /// Accepted and dropped; the name goes to the debug log.
 extern "system" fn write_event(
     _: This,
@@ -158,30 +253,50 @@ extern "system" fn write_event(
     S_OK
 }
 
-static TITLE_VTABLE: Methods<5> = Methods([
+static TITLE_VTABLE: Methods<14> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     title_id as *const (),        // 0x18
     launch_new_game as *const (), // 0x20
+    missing::<5> as *const (), // 0x28 XLaunchRestartOnCrash
 ]);
 
-static FEATURES_VTABLE: Methods<4> = Methods([
+static FEATURES_VTABLE: Methods<12> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     is_feature_available as *const (), // 0x18
 ]);
 
-static INVITES_VTABLE: Methods<5> = Methods([
+/// Both invite interfaces: the second adds the pending-invite calls.
+static INVITES_VTABLE: Methods<16> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    register as *const (),   // 0x18
+    register as *const (),              // 0x18
+    unregister as *const (),            // 0x20
+    register as *const (),              // 0x28 pending invites
+    unregister as *const (),            // 0x30
+    accept_pending_invite as *const (), // 0x38
+]);
+static ACTIVATION_VTABLE: Methods<6> = Methods([
+    missing::<0> as *const (),
+    add_ref as *const (),
+    add_ref as *const (),
+    register as *const (),              // 0x18 XGameActivationRegisterForEvent
+    unregister as *const (),            // 0x20
+    accept_pending_invite as *const (), // 0x28 XGameActivationAcceptPendingInvite
+]);
+static PROTOCOL_VTABLE: Methods<5> = Methods([
+    missing::<0> as *const (),
+    add_ref as *const (),
+    add_ref as *const (),
+    register as *const (),   // 0x18 XGameProtocolRegisterForActivation
     unregister as *const (), // 0x20
 ]);
 
-static EVENTS_VTABLE: Methods<4> = Methods([
+static EVENTS_VTABLE: Methods<12> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -192,6 +307,26 @@ static EVENTS_VTABLE: Methods<4> = Methods([
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn the_title_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::TITLE_VTABLE, 6);
+    }
+
+    #[test]
+    fn the_features_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::FEATURES_VTABLE, 4);
+    }
+
+    #[test]
+    fn the_invites_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::INVITES_VTABLE, 8);
+    }
+
+    #[test]
+    fn the_events_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::EVENTS_VTABLE, 4);
+    }
 
     #[test]
     fn a_relaunch_keeps_our_options() {
@@ -207,6 +342,37 @@ mod tests {
         let other = relaunch_args(ours, current, "G:/other.exe", "");
         assert_eq!(other.len(), 5);
         assert_eq!(other[1], "G:/other.exe");
+    }
+
+    #[test]
+    fn a_relaunch_replaces_a_relative_startup_executable() {
+        // `runtime::set_image_path` makes this absolute before the launch.
+        let current = std::path::absolute("game.exe").unwrap();
+        let ours: Vec<std::ffi::OsString> =
+            ["run", "game.exe", "--execute", "--console", "series-s", "--", "-old"]
+                .map(Into::into)
+                .into();
+        let again = relaunch_args(
+            ours,
+            current.as_os_str(),
+            "other.exe",
+            r#"--config="C:\Program Files\game" "" -name=O'Brien -y"#,
+        );
+        let expected: Vec<std::ffi::OsString> = [
+            "run",
+            "other.exe",
+            "--execute",
+            "--console",
+            "series-s",
+            "--",
+            r"--config=C:\Program Files\game",
+            "",
+            "-name=O'Brien",
+            "-y",
+        ]
+        .map(Into::into)
+        .into();
+        assert_eq!(again, expected, "the requested exe and quoted args survive");
     }
 
     #[test]

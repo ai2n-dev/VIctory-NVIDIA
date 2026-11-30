@@ -13,11 +13,20 @@ pub enum Console {
 }
 
 impl Console {
+    /// The GPU's pipes and packers, which the addresses of the XOR swizzle
+    /// modes depend on.
+    pub fn pipes(self) -> victory_formats::texture::PipeConfig {
+        match self {
+            Console::SeriesX => victory_formats::texture::PipeConfig::Pipes32Packers8,
+            Console::SeriesS => victory_formats::texture::PipeConfig::Pipes8Packers4,
+        }
+    }
+
     /// Title memory in bytes: (GPU-optimal, standard). Series X in the
     /// advanced configuration; Series S has one range, counted as standard
     /// (7,776 MiB, the published console-mode figure).
     // shortcut: later system updates gave Series S titles more (amount not
-    // published here); Grand Theft Auto VI sizes nothing from this figure
+    // published here); the title sizes nothing from this figure
     // (it goes by the device type), so update it if a title does.
     pub const fn title_memory(self) -> (usize, usize) {
         match self {

@@ -1,362 +1,215 @@
 //! What the card's time goes to, by kind of list, in every run.
 //!
-//! The timing run (`VICTORY_GPU_TIMING`) names every title command but sends
-//! each list on its own, which changes the frame, and it never timed the lists
-//! the layer adds for itself: card shadow sync/hash (`record_before`) and
-//! post-submission hash compare (`record_after`).
+//! The card's clock (`crate::host`) says how long the card had work of
+//! ours, not which work. The timing run (`VICTORY_GPU_TIMING`) names every
+//! title command but sends each list on its own, which changes the frame,
+//! and it never timed the lists the layer adds for itself: the one that
+//! brings copies in the card's memory up to date and hashes their pieces
+//! again, and the one that compares pieces after a submission's lists.
+//! Run 187's table left 64 ms a frame of card time unexplained beside
+//! them (40 ms by the count outside timing runs); with draw windows off
+//! the card is the frame's limit (run 225: 85 to 98 % busy), so that sum
+//! decides what is worth changing.
 //!
-//! Here each list gets one timestamp where it begins and one where it ends,
-//! resolved into one persistent read-back buffer by the list itself. Slots
-//! belong to a recording until reset/drop, not until the first execution:
-//! a closed command list can be submitted again. Read only after the actual
-//! submission fence completes. No extra GPU wait is introduced.
+//! Here a list gets one timestamp where it begins and one where it ends,
+//! both resolved into one read-back buffer by the list itself. The card
+//! writes them when it gets there; a pair is read a second and a half
+//! after it was recorded, when every flight of that time has long landed,
+//! and its length goes to the totals by kind. So the frame-rate
+//! line's card figures are of the frames of a moment ago: right for the
+//! usual frame, not for placing one long frame.
 //!
-//! On by default in diagnostics builds; `VICTORY_CARD_METER=0` or `1` says
-//! otherwise. Two queries and a resolve per list.
+//! On by default in every build, diagnostics or not (it is the card's time by kind of list that
+//! `VICTORY_GPU_TIMING` cannot give without changing the frame); `VICTORY_CARD_METER=0` turns it off. Two
+//! queries and a resolve a list. The frame-rate line is followed by the
+//! per-kind totals ([`line`]).
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows::core::Interface;
 
 /// What a timed list is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum Kind {
-    /// Ours: dirty staging ranges uploaded to card VRAM and hashed before execution.
+    /// Ours: changed bytes go up to copies in the card's memory and their
+    /// pieces are hashed again (`Host::card_before`).
     Sync,
-    /// Ours: post-submission GPU hash compare of shader-written card ranges.
+    /// Ours: the compare of the pieces a submission's shaders may have
+    /// written, and the fetch of the flagged ones inside the flight.
     Check,
-    /// Every other host command list: the title's own and our present copy lists.
+    /// Every other host list: the title's own, our present copies.
     Lists,
+    /// Inside one of those: from where a pipeline is bound to where the
+    /// next one is, or the list ends ([`begin_named`]).
+    Pipeline,
 }
 
+/// Since the last frame-rate line: microseconds and lists of ours that bring
+/// the card's copies up to date (sync), of ours that compare (check), and of
+/// every other host list.
+static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// Pairs of timestamps in the ring.
-const PAIRS: u32 = 8192;
-/// Minimum headroom kept free in the ring before dropping new pairs.
-const HEADROOM: u32 = 64;
+const PAIRS: u32 = 32768;
+/// A pair is read this long after it was recorded.
+const AFTER: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// A pair being recorded: its place in the ring, or none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) struct Span(u32);
 
 impl Span {
     pub(crate) const NONE: Span = Span(u32::MAX);
-
     /// For keeping in an atomic.
     pub(crate) fn raw(self) -> u32 {
         self.0
     }
-
     pub(crate) fn from_raw(raw: u32) -> Span {
         Span(raw)
     }
 }
 
 struct Meter {
-    device: usize,
     heap: ID3D12QueryHeap,
     back: ID3D12Resource,
-    /// The read-back buffer's bytes, mapped permanently.
+    /// The read-back buffer's bytes, mapped for good.
     mapped: usize,
-    /// Ticks per second of the queue's timestamp clock.
+    /// Ticks a second of the queue's clock.
     frequency: u64,
-    free: VecDeque<u32>,
-    recordings: HashMap<usize, Recording>,
-    /// Only the recordings executed since each fence's last successful signal.
-    unsignalled: HashMap<usize, Vec<usize>>,
+    next: u32,
+    /// Pairs recorded and not read yet: place, kind, when recorded.
+    pending: std::collections::VecDeque<(u32, Kind, std::time::Instant)>,
+    /// What the list of a pair mostly is ([`end_named`]), by place, until
+    /// the pair is read.
+    names: std::collections::HashMap<u32, String>,
+    /// Since the last table: by name, the lists and their microseconds.
+    by_name: std::collections::HashMap<String, (u64, u64)>,
+    /// The same by pipeline ([`begin_named`]): the times it was bound and
+    /// the microseconds until the next one was.
+    by_pipeline: std::collections::HashMap<String, (u64, u64)>,
+    /// Frames since the last table.
+    frames: u64,
+    /// What each place held when it was last read: a place the card has
+    /// not written since (its list never ran) still holds that, and is
+    /// not counted again.
+    seen: Vec<(u64, u64)>,
 }
 
-/// A slot remains owned by the recording after a sample is collected.
-struct Recording {
-    pair: u32,
-    kind: Kind,
-    state: State,
-}
-
-enum State {
-    Recorded,
-    Running(ID3D12Fence),
-    Submitted(ID3D12Fence, u64),
-    Sampled,
-}
-
-impl Recording {
-    fn sample(&mut self, read: impl FnOnce(u32) -> (u64, u64)) -> Option<(Kind, u64, u64)> {
-        let State::Submitted(fence, value) = &self.state else { return None };
-        // SAFETY: a live fence retained by this recording.
-        let completed = unsafe { fence.GetCompletedValue() };
-        if completed == u64::MAX {
-            self.state = State::Sampled;
-            return None;
-        }
-        if completed < *value {
-            return None;
-        }
-        let (begin, end) = read(self.pair);
-        self.state = State::Sampled;
-        Some((self.kind, begin, end))
-    }
-
-    fn recyclable(&self) -> bool {
-        matches!(self.state, State::Recorded | State::Sampled)
-    }
-}
-
-// SAFETY: D3D12 query heap/resource are free-threaded and `mapped` is only read under `METER`.
+// SAFETY: host objects (free-threaded) and a mapping only read, behind a lock.
 unsafe impl Send for Meter {}
 
 static METER: Mutex<Option<Option<Meter>>> = Mutex::new(None);
 
-fn parse_on(value: Option<&std::ffi::OsStr>, diagnostics: bool) -> bool {
-    match value {
-        Some(v) => v != "0",
-        None => diagnostics,
-    }
-}
-
 /// Whether lists are timed.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        parse_on(
-            std::env::var_os("VICTORY_CARD_METER").as_deref(),
-            cfg!(feature = "diagnostics"),
-        )
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_CARD_METER") {
+        Some(v) => v != "0",
+        // On in every build: two timestamps and a resolve a list.
+        None => true,
     })
 }
 
 fn make() -> Option<Meter> {
     let host = crate::host::host()?;
-    Meter::make_on(host.device(), host.timestamp_frequency())
-}
-
-impl Meter {
-    fn make_on(device: &ID3D12Device, frequency: u64) -> Option<Meter> {
-        if frequency == 0 {
+    let device = &host.device;
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    let mut back: Option<ID3D12Resource> = None;
+    let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: u64::from(PAIRS) * 16,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    // SAFETY: plain object creation; the buffer is mapped once and stays so.
+    unsafe {
+        device
+            .CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: PAIRS * 2, NodeMask: 0 },
+                &mut heap,
+            )
+            .ok()?;
+        device
+            .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+            .ok()?;
+        let (heap, back) = (heap?, back?);
+        let mut mapped = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut mapped)).ok()?;
+        let frequency = host.timestamp_frequency();
+        if mapped.is_null() || frequency == 0 {
             return None;
         }
-        let mut heap: Option<ID3D12QueryHeap> = None;
-        let mut back: Option<ID3D12Resource> = None;
-        let readback = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_READBACK,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: u64::from(PAIRS) * 16,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        // SAFETY: plain D3D12 resource/heap creation and permanent readback mapping.
-        unsafe {
-            device
-                .CreateQueryHeap(
-                    &D3D12_QUERY_HEAP_DESC {
-                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                        Count: PAIRS * 2,
-                        NodeMask: 0,
-                    },
-                    &mut heap,
-                )
-                .ok()?;
-            device
-                .CreateCommittedResource(
-                    &readback,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    None,
-                    &mut back,
-                )
-                .ok()?;
-            let (heap, back) = (heap?, back?);
-            let mut mapped = std::ptr::null_mut();
-            back.Map(0, None, Some(&mut mapped)).ok()?;
-            if mapped.is_null() {
-                return None;
-            }
-            tracing::info!(
-                "the card's time is measured by kind of list (VICTORY_CARD_METER=0: disabled)"
-            );
-            Some(Meter {
-                device: device.as_raw() as usize,
-                heap,
-                back,
-                mapped: mapped as usize,
-                frequency,
-                free: (0..PAIRS - HEADROOM).collect(),
-                recordings: HashMap::new(),
-                unsignalled: HashMap::new(),
-            })
-        }
-    }
-
-    fn release(&mut self, key: usize) {
-        if let Some(mut recording) = self.recordings.remove(&key) {
-            let mapped = self.mapped;
-            if let Some((kind, begin, end)) = recording.sample(|pair| read_pair_raw(mapped, pair)) {
-                account(kind, micros(begin, end, self.frequency));
-            }
-            // An unsignalled or incomplete submission quarantines the slot.
-            // Losing diagnostics is safer than aliasing a GPU write.
-            if recording.recyclable() {
-                self.free.push_back(recording.pair);
-            }
-        }
-    }
-
-    fn executing_on(&mut self, lists: &[Option<ID3D12CommandList>], fence: &ID3D12Fence) {
-        let mapped = self.mapped;
-        let frequency = self.frequency;
-        for list in lists.iter().flatten() {
-            if let Some(r) = self.recordings.get_mut(&(list.as_raw() as usize)) {
-                if let Some((kind, begin, end)) = r.sample(|pair| read_pair_raw(mapped, pair)) {
-                    account(kind, micros(begin, end, frequency));
-                }
-                if !matches!(&r.state, State::Running(owner) if owner.as_raw() == fence.as_raw()) {
-                    r.state = State::Running(fence.clone());
-                    self.unsignalled
-                        .entry(fence.as_raw() as usize)
-                        .or_default()
-                        .push(list.as_raw() as usize);
-                }
-            }
-        }
-    }
-
-    fn signalled_on(&mut self, fence: &ID3D12Fence, value: u64) {
-        let Some(keys) = self.unsignalled.get_mut(&(fence.as_raw() as usize)) else { return };
-        for key in keys.drain(..) {
-            if let Some(r) = self.recordings.get_mut(&key)
-                && matches!(&r.state, State::Running(owner) if owner.as_raw() == fence.as_raw())
-            {
-                r.state = State::Submitted(fence.clone(), value);
-            }
-        }
-    }
-
-    fn alloc_slot(&mut self, key: usize, kind: Kind) -> Option<u32> {
-        // Only called after reset of the previous recording, if any.
-        self.release(key);
-        let pair = self.free.pop_front()?;
-        self.recordings.insert(key, Recording { pair, kind, state: State::Recorded });
-        Some(pair)
-    }
-
-    fn begin_list(&mut self, list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
-        let Some(key) = list_key(list) else { return Span::NONE };
-        let Some(pair) = self.alloc_slot(key, kind) else { return Span::NONE };
-        // SAFETY: an open list and our live query heap.
-        unsafe { list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
-        Span(pair)
-    }
-
-    fn end_list(&self, list: &ID3D12GraphicsCommandList, span: Span) {
-        if span.0 == u32::MAX {
-            return;
-        }
-        // SAFETY: an open list, our live query heap, and our 16-byte slice of the read-back buffer.
-        unsafe {
-            list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2 + 1);
-            list.ResolveQueryData(
-                &self.heap,
-                D3D12_QUERY_TYPE_TIMESTAMP,
-                span.0 * 2,
-                2,
-                &self.back,
-                u64::from(span.0) * 16,
-            );
-        }
-    }
-
-    #[cfg(test)]
-    fn read_pair(&self, pair: u32) -> (u64, u64) {
-        read_pair_raw(self.mapped, pair)
+        tracing::info!(
+            "the card's time is measured by kind of list, a timestamp where each list begins and ends (VICTORY_CARD_METER=0: not)"
+        );
+        Some(Meter {
+            heap,
+            back,
+            mapped: mapped as usize,
+            frequency,
+            next: 0,
+            pending: Default::default(),
+            names: Default::default(),
+            by_name: Default::default(),
+            by_pipeline: Default::default(),
+            frames: 0,
+            seen: vec![(0, 0); PAIRS as usize],
+        })
     }
 }
 
-fn read_pair_raw(mapped: usize, pair: u32) -> (u64, u64) {
-    // SAFETY: `pair` indexes within `PAIRS * 16` permanently mapped bytes.
-    unsafe {
-        let p = (mapped as *const u64).add(pair as usize * 2);
-        (p.read_volatile(), p.add(1).read_volatile())
-    }
-}
-
-fn list_device(list: &ID3D12GraphicsCommandList) -> Option<usize> {
-    let mut dev: Option<ID3D12Device> = None;
-    // SAFETY: `list` is a live D3D12 command list.
-    unsafe { list.GetDevice(&mut dev).ok()? };
-    Some(dev?.as_raw() as usize)
-}
-
-fn list_key(list: &ID3D12GraphicsCommandList) -> Option<usize> {
-    list.cast::<ID3D12CommandList>().ok().map(|l| l.as_raw() as usize)
-}
-
-/// Release after reset or destruction, never merely after execution.
-pub(crate) fn release(list: &ID3D12GraphicsCommandList) {
+/// For the frame-rate line, over `frames` frames: the card's time per frame
+/// by kind of list, as read since the last line (of the frames a moment ago,
+/// see the module's notes).
+pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
-    let Some(key) = list_key(list) else { return };
-    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(Some(m)) = meter.as_mut() {
-        m.release(key);
-    }
+    let [sync_us, syncs, check_us, checks, lists_us, lists] = [0, 1, 2, 3, 4, 5].map(|i| TOTALS[i].swap(0, Relaxed));
+    let ms = |us: u64| us as f64 / 1e3 / frames;
+    tracing::info!(
+        "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
+         {:.0} lists and our present copies, {:.1} ms in {:.0} of our lists that bring the card's copies up to date, \
+         {:.1} ms in {:.0} of our compare lists",
+        ms(lists_us),
+        lists as f64 / frames,
+        ms(sync_us),
+        syncs as f64 / frames,
+        ms(check_us),
+        checks as f64 / frames
+    );
 }
 
-/// Mark before ExecuteCommandLists so collection cannot race a new write.
-/// Multiple executions of one recording in a batch keep the last sample.
-pub(crate) fn executing(lists: &[Option<ID3D12CommandList>], fence: &ID3D12Fence) {
-    if !on() {
-        return;
-    }
-    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(Some(m)) = meter.as_mut() {
-        m.executing_on(lists, fence);
-    }
-}
-
-/// Attach a successfully signalled fence to the recordings it covers.
-pub(crate) fn signalled(fence: &ID3D12Fence, value: u64) {
-    if !on() {
-        return;
-    }
-    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(Some(m)) = meter.as_mut() {
-        m.signalled_on(fence, value);
-    }
-}
-
-/// Begins timing a list of `kind`: records the opening timestamp query.
+/// A list of `kind` begins here: the first timestamp of a pair.
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     if !on() {
         return Span::NONE;
     }
-    let Some(dev) = list_device(list) else {
-        return Span::NONE;
-    };
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
     let Some(m) = meter.get_or_insert_with(make) else {
         return Span::NONE;
     };
-    if m.device != dev {
+    // The ring must not come round to pairs that were not read yet.
+    if m.pending.len() as u32 >= PAIRS - 64 {
         return Span::NONE;
     }
-    m.begin_list(list, kind)
+    let pair = m.next;
+    m.next = (m.next + 1) % PAIRS;
+    m.pending.push_back((pair, kind, std::time::Instant::now()));
+    // SAFETY: an open list and our query heap.
+    unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
+    Span(pair)
 }
 
-/// Ends timing a list: records the closing timestamp and resolves both into the read-back ring.
+/// The list ends here: the pair's second timestamp, and both go to the
+/// read-back buffer when the card has run the list.
 pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
     if span.0 == u32::MAX {
         return;
@@ -365,10 +218,72 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
     let Some(Some(m)) = meter.as_ref() else {
         return;
     };
-    m.end_list(list, span);
+    // SAFETY: an open list, our heap and our read-back buffer, the pair's
+    // own sixteen bytes of it.
+    unsafe {
+        list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2 + 1);
+        list.ResolveQueryData(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2, 2, &m.back, u64::from(span.0) * 16);
+    }
 }
 
-/// Microseconds between two timestamps of a clock of `frequency` ticks per second.
+/// Whether the card's time is also measured pipeline by pipeline inside the
+/// title's lists (`VICTORY_CARD_METER_PIPELINES=1`; off by default: two
+/// more queries and a resolve at every change of pipeline).
+pub(crate) fn pipelines() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_CARD_METER_PIPELINES").is_some_and(|v| v == "1"))
+}
+
+/// The pipeline `name` is bound on `list` here: the first timestamp of a
+/// pair that [`end`] closes where the next pipeline is bound or the list
+/// ends. What the card does between the two (the draws or dispatches of
+/// that pipeline, and what the layer records around them) is that
+/// pipeline's time in the table.
+pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span {
+    let span = begin(list, Kind::Pipeline);
+    if span.0 != u32::MAX {
+        let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(m)) = meter.as_mut() {
+            m.names.insert(span.0, name.to_owned());
+        }
+    }
+    span
+}
+
+/// [`end`] for one of the title's lists, with what it mostly is: the
+/// pipelines it binds (`names`, in order, as the list keeps them). Every
+/// 256 frames the card's time is logged by that name: which of the title's
+/// passes the card's time goes to, in a run like any other (the timing run
+/// that names every command sends each list alone and needs the
+/// device-removed notes).
+pub(crate) fn end_named(list: &ID3D12GraphicsCommandList, span: Span, names: &std::collections::BTreeSet<String>) {
+    if span.0 == u32::MAX {
+        return;
+    }
+    end(list, span);
+    let name = name_of(names);
+    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Some(m)) = meter.as_mut() {
+        m.names.insert(span.0, name);
+    }
+}
+
+/// A list's name in the table: how many pipelines it binds and the first
+/// two of them (the set is in the order of the names, so a pass has the
+/// same name every frame).
+fn name_of(names: &std::collections::BTreeSet<String>) -> String {
+    let short = |n: &String| n.chars().take(60).collect::<String>();
+    let mut first = names.iter();
+    match (first.next(), first.next()) {
+        (None, _) => "no pipeline (copies, clears, barriers)".to_string(),
+        (Some(a), None) => format!("1 pipeline: {}", short(a)),
+        (Some(a), Some(b)) => format!("{} pipelines: {} / {}", names.len(), short(a), short(b)),
+    }
+}
+
+/// Microseconds between two timestamps of a clock of `frequency` ticks a
+/// second; 0 if the second is not after the first (a pair the card has not
+/// written, or a list that never ran).
 fn micros(begin: u64, end: u64, frequency: u64) -> u64 {
     if end <= begin || frequency == 0 {
         return 0;
@@ -376,258 +291,123 @@ fn micros(begin: u64, end: u64, frequency: u64) -> u64 {
     ((end - begin) as u128 * 1_000_000 / frequency as u128).min(10_000_000) as u64
 }
 
-fn account(kind: Kind, us: u64) {
-    use crate::framelog::{T, add};
-    let (time, count) = match kind {
-        Kind::Sync => (T::CardSyncUs, T::CardSyncLists),
-        Kind::Check => (T::CardCheckUs, T::CardCheckLists),
-        Kind::Lists => (T::CardListsUs, T::CardLists),
-    };
-    add(time, us);
-    add(count, 1);
-}
-
-/// Collect completed samples without releasing their recorded slots.
+/// The pairs recorded long enough ago are read and added to the totals the
+/// frame-rate line prints ([`line`]). Called once a frame.
 pub(crate) fn collect() {
     if !on() {
         return;
     }
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(m)) = meter.as_mut() else { return };
-    let mapped = m.mapped;
-    let frequency = m.frequency;
-    for r in m.recordings.values_mut() {
-        if let Some((kind, begin, end)) = r.sample(|pair| read_pair_raw(mapped, pair)) {
-            account(kind, micros(begin, end, frequency));
+    let Some(Some(m)) = meter.as_mut() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    while let Some(&(pair, kind, at)) = m.pending.front() {
+        if now.duration_since(at) < AFTER {
+            break;
         }
+        m.pending.pop_front();
+        // SAFETY: the pair's sixteen bytes of the mapped read-back buffer;
+        // the card wrote them long ago or never.
+        let (begin, end) = unsafe {
+            let p = (m.mapped as *const u64).add(pair as usize * 2);
+            (p.read_volatile(), p.add(1).read_volatile())
+        };
+        if std::mem::replace(&mut m.seen[pair as usize], (begin, end)) == (begin, end) {
+            continue;
+        }
+        let us = micros(begin, end, m.frequency);
+        match kind {
+            Kind::Sync => {
+                TOTALS[0].fetch_add(us, Relaxed);
+                TOTALS[1].fetch_add(1, Relaxed);
+            }
+            Kind::Check => {
+                TOTALS[2].fetch_add(us, Relaxed);
+                TOTALS[3].fetch_add(1, Relaxed);
+            }
+            Kind::Lists => {
+                TOTALS[4].fetch_add(us, Relaxed);
+                TOTALS[5].fetch_add(1, Relaxed);
+                if let Some(name) = m.names.remove(&pair) {
+                    let e = m.by_name.entry(name).or_insert((0, 0));
+                    e.0 += 1;
+                    e.1 += us;
+                }
+            }
+            Kind::Pipeline => {
+                if let Some(name) = m.names.remove(&pair) {
+                    let e = m.by_pipeline.entry(name).or_insert((0, 0));
+                    e.0 += 1;
+                    e.1 += us;
+                }
+            }
+        }
+    }
+    m.frames += 1;
+    if m.frames >= 256 {
+        let frames = m.frames as f64;
+        let mut table: Vec<(String, (u64, u64))> = m.by_name.drain().collect();
+        table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
+        let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
+        tracing::info!(
+            "card time of the title's lists by what they bind, per frame over {} frames: {:.1} ms in {:.0} lists of {} kinds; the largest follow",
+            m.frames,
+            all as f64 / 1e3 / frames,
+            table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
+            table.len()
+        );
+        for (name, (n, us)) in table.into_iter().take(24) {
+            tracing::info!("  card {:6.2} ms a frame in {:5.1} lists: {name}", us as f64 / 1e3 / frames, n as f64 / frames);
+        }
+        if !m.by_pipeline.is_empty() {
+            let mut table: Vec<(String, (u64, u64))> = m.by_pipeline.drain().collect();
+            table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
+            let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
+            tracing::info!(
+                "card time by pipeline (from where it is bound to where the next is), per frame over {} frames: {:.1} ms in {:.0} bindings of {} pipelines; the largest follow",
+                m.frames,
+                all as f64 / 1e3 / frames,
+                table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
+                table.len()
+            );
+            for (name, (n, us)) in table.into_iter().take(48) {
+                tracing::info!(
+                    "  pipeline {:6.2} ms a frame in {:6.1} bindings ({:7.1} us each): {name}",
+                    us as f64 / 1e3 / frames,
+                    n as f64 / frames,
+                    us as f64 / n.max(1) as f64
+                );
+            }
+        }
+        m.frames = 0;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
 
     #[test]
-    fn span_round_trips_raw_slot() {
-        assert_eq!(Span::NONE.raw(), u32::MAX);
-        assert_eq!(Span::from_raw(0).raw(), 0);
-        assert_eq!(Span::from_raw(42).raw(), 42);
-    }
-
-    #[test]
-    fn card_meter_switch_honors_env_and_feature_default() {
-        assert!(!parse_on(None, false));
-        assert!(parse_on(None, true));
-        assert!(!parse_on(Some(OsStr::new("0")), true));
-        assert!(parse_on(Some(OsStr::new("1")), false));
+    fn a_list_is_named_by_the_pipelines_it_binds() {
+        let mut names = std::collections::BTreeSet::new();
+        assert_eq!(name_of(&names), "no pipeline (copies, clears, barriers)");
+        names.insert("compute CS_Blur".to_string());
+        assert_eq!(name_of(&names), "1 pipeline: compute CS_Blur");
+        names.insert("mesh VS_A, pixel PS_B".to_string());
+        names.insert("a".repeat(100));
+        assert_eq!(name_of(&names), format!("3 pipelines: {} / compute CS_Blur", "a".repeat(60)));
     }
 
     #[test]
     fn a_pairs_length_is_in_microseconds_of_the_queues_clock() {
         assert_eq!(micros(1_000, 11_000, 10_000_000), 1_000);
         assert_eq!(micros(0, 25_000_000, 25_000_000), 1_000_000);
+        // Not written, or the wrong way round: nothing.
         assert_eq!(micros(5, 5, 1_000), 0);
         assert_eq!(micros(9, 5, 1_000), 0);
         assert_eq!(micros(1, 2, 0), 0);
+        // A stale second stamp from the ring's last round cannot add hours.
         assert_eq!(micros(1, u64::MAX, 1), 10_000_000);
-    }
-
-    #[test]
-    fn unsubmitted_recording_is_not_read() {
-        let mut r = Recording { pair: 1, kind: Kind::Lists, state: State::Recorded };
-        assert!(r.sample(|_| panic!("unsubmitted slot")).is_none());
-        assert!(r.recyclable());
-    }
-
-    #[test]
-    fn gpu_meter_records_and_resolves_real_timestamps() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        use windows::Win32::Graphics::Dxgi::*;
-        use windows::core::Interface;
-        // The default adapter may also be WARP on a software-only runner.
-        // Keep the guard until every test-owned D3D12 object is dropped.
-        let _serial = crate::host::warp_serial();
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: probe hardware adapter first, then WARP fallback.
-        unsafe {
-            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
-                let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("dxgi factory");
-                let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("warp adapter");
-                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut device)
-                    .expect("warp d3d12 device");
-            }
-        }
-        let device = device.expect("d3d12 device");
-        assert!(Meter::make_on(&device, 0).is_none());
-        // SAFETY: valid device/queue/allocator/list creation.
-        unsafe {
-            let queue: ID3D12CommandQueue = device
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    ..Default::default()
-                })
-                .expect("queue");
-            let freq = queue.GetTimestampFrequency().expect("timestamp freq");
-            let mut meter = Meter::make_on(&device, freq).expect("timestamp meter");
-            let alloc: ID3D12CommandAllocator = device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                .expect("alloc");
-            let list: ID3D12GraphicsCommandList = device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
-                .expect("list");
-            // Advance past slot 0 so `span` is slot 1 (non-zero query/byte offsets).
-            assert_eq!(
-                meter.alloc_slot(usize::MAX, Kind::Lists),
-                Some(0)
-            );
-            let span = meter.begin_list(&list, Kind::Lists);
-            assert_eq!(span.raw(), 1);
-            meter.end_list(&list, span);
-            meter.end_list(&list, Span::NONE);
-            list.Close().expect("close");
-            let cmd: ID3D12CommandList = list.cast().unwrap();
-            queue.ExecuteCommandLists(&[Some(cmd)]);
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
-            queue.Signal(&fence, 1).expect("signal");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while fence.GetCompletedValue() < 1 {
-                assert!(std::time::Instant::now() < deadline, "timestamp fence timed out");
-                std::thread::yield_now();
-            }
-            let (b, e) = meter.read_pair(1);
-            assert!(b > 0 && e >= b, "expected resolved timestamps at slot 1: {b}..{e}");
-
-            let key = list_key(&list).unwrap();
-            let r = meter.recordings.get_mut(&key).unwrap();
-            r.state = State::Running(fence.clone());
-            assert!(r.sample(|_| panic!("unsignalled slot")).is_none());
-            assert!(!r.recyclable());
-            r.state = State::Submitted(fence.clone(), 2);
-            assert!(r.sample(|_| panic!("incomplete fence")).is_none());
-            fence.Signal(2).expect("complete fence");
-            assert_eq!(r.sample(|_| (10, 20)), Some((Kind::Lists, 10, 20)));
-            assert!(r.sample(|_| panic!("already sampled")).is_none());
-            // Even after collection, the slot belongs to the closed list.
-            assert!(!meter.free.contains(&span.raw()));
-
-            // The same closed list may be submitted again without reset.
-            // Its original timestamp slot must remain available to the GPU.
-            let r = meter.recordings.get_mut(&key).unwrap();
-            r.state = State::Running(fence.clone());
-            let cmd: ID3D12CommandList = list.cast().unwrap();
-            queue.ExecuteCommandLists(&[Some(cmd)]);
-            queue.Signal(&fence, 3).expect("signal repeated execution");
-            r.state = State::Submitted(fence.clone(), 3);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while fence.GetCompletedValue() < 3 {
-                assert!(std::time::Instant::now() < deadline, "repeated timestamp fence timed out");
-                std::thread::yield_now();
-            }
-            let mapped = meter.mapped;
-            let (kind, b, e) = r.sample(|pair| read_pair_raw(mapped, pair)).unwrap();
-            assert_eq!(kind, Kind::Lists);
-            assert!(b > 0 && e >= b);
-            assert!(!meter.free.contains(&span.raw()));
-            // No further submission of this recording.
-            meter.release(key);
-            assert!(meter.free.contains(&span.raw()));
-            while meter.free.front().is_some() {
-                let key = meter.recordings.len() + 10;
-                assert!(meter.alloc_slot(key, Kind::Lists).is_some());
-            }
-            assert!(meter.alloc_slot(usize::MAX - 1, Kind::Lists).is_none());
-        }
-    }
-
-    #[test]
-    #[ignore = "quarantined per 2026-11-26 incident policy: D3D12/WARP meter test requires isolated/preflighted execution"]
-    fn executing_and_signalled_handle_reexecution_unsubmitted_release_and_quarantine() {
-        use windows::core::Interface;
-        let Some(host) = crate::host::Host::new_warp() else { return };
-        let device = host.device();
-        let freq = host.timestamp_frequency().max(1);
-        let mut meter = Meter::make_on(device, freq).expect("warp timestamp meter");
-        // SAFETY: valid D3D12 allocator, command lists, queue, and fences on WARP device.
-        unsafe {
-            let alloc: ID3D12CommandAllocator = device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                .expect("alloc");
-            let submitted_list: ID3D12GraphicsCommandList = device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
-                .expect("submitted_list");
-            let span_a = meter.begin_list(&submitted_list, Kind::Lists);
-            assert_ne!(span_a, Span::NONE);
-            meter.end_list(&submitted_list, span_a);
-            submitted_list.Close().expect("close a");
-
-            let unsubmitted_list: ID3D12GraphicsCommandList = device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
-                .expect("unsubmitted_list");
-            let span_b = meter.begin_list(&unsubmitted_list, Kind::Sync);
-            assert_ne!(span_b, Span::NONE);
-            meter.end_list(&unsubmitted_list, span_b);
-            unsubmitted_list.Close().expect("close b");
-
-            let quarantined_list: ID3D12GraphicsCommandList = device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
-                .expect("quarantined_list");
-            let span_c = meter.begin_list(&quarantined_list, Kind::Check);
-            assert_ne!(span_c, Span::NONE);
-            meter.end_list(&quarantined_list, span_c);
-            quarantined_list.Close().expect("close c");
-
-            let fence_a: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence_a");
-            let fence_b: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence_b");
-
-            // Unsubmitted list released directly returns its slot cleanly without touching free count for others.
-            let key_b = list_key(&unsubmitted_list).unwrap();
-            assert!(!meter.free.contains(&span_b.raw()));
-            meter.release(key_b);
-            assert!(meter.free.contains(&span_b.raw()));
-
-            // Execute `submitted_list` on `fence_a` and `quarantined_list` on `fence_b`.
-            let cmd_a: ID3D12CommandList = submitted_list.cast().unwrap();
-            let cmd_c: ID3D12CommandList = quarantined_list.cast().unwrap();
-            meter.executing_on(&[Some(cmd_a.clone())], &fence_a);
-            meter.executing_on(&[Some(cmd_c.clone())], &fence_b);
-
-            // Re-executing `submitted_list` on `fence_a` before signalling stays in Running once.
-            meter.executing_on(&[Some(cmd_a.clone())], &fence_a);
-            assert_eq!(
-                meter.unsignalled.get(&(fence_a.as_raw() as usize)).map(Vec::len),
-                Some(1)
-            );
-
-            // Signalling `fence_a` must NOT transition `quarantined_list` (which ran on `fence_b`).
-            fence_a.Signal(1).expect("signal fence_a");
-            meter.signalled_on(&fence_a, 1);
-            assert_eq!(
-                meter.unsignalled.get(&(fence_a.as_raw() as usize)).map(Vec::len),
-                Some(0)
-            );
-            let key_a = list_key(&submitted_list).unwrap();
-            let key_c = list_key(&quarantined_list).unwrap();
-            assert!(matches!(
-                meter.recordings[&key_a].state,
-                State::Submitted(ref f, 1) if f.as_raw() == fence_a.as_raw()
-            ));
-            assert!(matches!(
-                meter.recordings[&key_c].state,
-                State::Running(ref f) if f.as_raw() == fence_b.as_raw()
-            ));
-
-            // Re-executing `submitted_list` after completion samples execution 1 and keeps slot `span_a`.
-            meter.executing_on(&[Some(cmd_a)], &fence_a);
-            assert_eq!(meter.recordings[&key_a].pair, span_a.raw());
-            fence_a.Signal(2).expect("signal fence_a 2");
-            meter.signalled_on(&fence_a, 2);
-            meter.release(key_a);
-            assert!(meter.free.contains(&span_a.raw()));
-
-            // Releasing `quarantined_list` while still Running (unsignalled on `fence_b`) quarantines `span_c`.
-            meter.release(key_c);
-            assert!(!meter.free.contains(&span_c.raw()));
-        }
     }
 }

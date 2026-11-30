@@ -27,8 +27,6 @@ const IID_IDXC_VALIDATOR: Guid = Guid(
     0x4826,
     [0x98, 0x11, 0x28, 0x57, 0xe7, 0x97, 0xf4, 0x9a],
 );
-/// `DxcValidatorFlags_Default`: validate without modifying/re-signing the container.
-const VALIDATE_READONLY: u32 = 0;
 /// `DxcValidatorFlags_InPlaceEdit`: sign the container we pass.
 const IN_PLACE_EDIT: u32 = 1;
 
@@ -119,43 +117,20 @@ pub struct Validator {
 unsafe impl Send for Validator {}
 
 impl Validator {
-    /// Where `dxil.dll` is looked for (`VICTORY_DXIL`, Windows Kits 10, or
-    /// bundled `PortableBuildTools\xwin\bin\x64\dxil.dll`).
+    /// Where `dxil.dll` is looked for.
     pub fn default_path() -> Option<PathBuf> {
         if let Some(p) = std::env::var_os("VICTORY_DXIL") {
             return Some(p.into());
         }
         let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
         let mut versions: Vec<PathBuf> = std::fs::read_dir(&kits)
-            .ok()
-            .into_iter()
-            .flatten()
+            .ok()?
             .filter_map(Result::ok)
             .map(|e| e.path().join(r"x64\dxil.dll"))
             .filter(|p| p.exists())
             .collect();
         versions.sort();
-        if let Some(found) = versions.pop() {
-            return Some(found);
-        }
-        let mut seeds = Vec::new();
-        if let Ok(cwd) = std::env::current_dir() {
-            seeds.push(cwd);
-        }
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(parent) = exe.parent()
-        {
-            seeds.push(parent.to_path_buf());
-        }
-        for seed in seeds {
-            for ancestor in seed.ancestors().take(6) {
-                let candidate = ancestor.join(r"PortableBuildTools\xwin\bin\x64\dxil.dll");
-                if candidate.exists() {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
+        versions.pop()
     }
 
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
@@ -189,16 +164,6 @@ impl Validator {
     /// Validates `container` and signs it in place; the error text if it
     /// is rejected.
     pub fn validate(&mut self, container: &mut [u8]) -> Result<(), String> {
-        self.validate_with_flags(container, IN_PLACE_EDIT)
-    }
-
-    /// Semantically validates `container` without mutating caller bytes.
-    pub fn validate_readonly(&mut self, container: &[u8]) -> Result<(), String> {
-        let mut scratch = container.to_vec();
-        self.validate_with_flags(&mut scratch, VALIDATE_READONLY)
-    }
-
-    fn validate_with_flags(&mut self, container: &mut [u8], flags: u32) -> Result<(), String> {
         let mut blob = Blob {
             vtable: &BLOB_VTABLE,
             data: container.as_mut_ptr(),
@@ -215,14 +180,18 @@ impl Validator {
                 u32,
                 *mut Object,
             ) -> Hresult = method(self.object, 3);
-            let hr = validate(self.object, &mut blob, flags, &mut result);
+            let hr = validate(self.object, &mut blob, IN_PLACE_EDIT, &mut result);
             if hr < 0 || result.is_null() {
                 return Err(format!("Validate failed: {hr:#x}"));
             }
             let mut status = 0;
             let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
                 method(result, 3);
-            get_status(result, &mut status);
+            let got = get_status(result, &mut status);
+            if got < 0 {
+                release(result);
+                return Err(format!("GetStatus failed: {got:#x}"));
+            }
             let mut text = String::new();
             if status < 0 {
                 let mut errors: Object = std::ptr::null_mut();
@@ -231,7 +200,12 @@ impl Validator {
                 if get_errors(result, &mut errors) >= 0 && !errors.is_null() {
                     let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(errors, 3);
                     let len: unsafe extern "system" fn(Object) -> usize = method(errors, 4);
-                    let bytes = std::slice::from_raw_parts(ptr(errors), len(errors));
+                    let (at, n) = (ptr(errors), len(errors));
+                    let bytes: &[u8] = if at.is_null() {
+                        &[]
+                    } else {
+                        std::slice::from_raw_parts(at, n)
+                    };
                     text = String::from_utf8_lossy(bytes)
                         .trim_end_matches('\0')
                         .trim()

@@ -4,11 +4,16 @@
 # VICTORY_CONFIG selects a different config file.
 
 [paths]
-# Your own dump of Grand Theft Auto VI.     env: VICTORY_GAME_DIR
+# Your own dump of the title.     env: VICTORY_GAME_DIR
 game_dir = 'D:\victory-data\game'
 
 # Derived data. Default: %LOCALAPPDATA%\victory\cache.   env: VICTORY_CACHE_DIR
 # cache_dir = 'D:\victory-data\cache'
+
+# Wine: setting this directory opts in to sparse physical-page pool files.
+# VICTORY_FILE_BACKED_PAGES=0 disables; =1 uses this or <cache_dir>\physical-pages.
+# The default remains pagefile backing and does not change Wine's /tmp use.
+# physical_pages_dir = 'D:\victory-data\cache\physical-pages'
 
 # What titles save (persistent local storage), kept apart from the cache.
 # Default: %LOCALAPPDATA%\victory\data.   env: VICTORY_DATA_DIR
