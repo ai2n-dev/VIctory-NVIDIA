@@ -2144,9 +2144,7 @@ struct Deferred {
     /// Upload memory filled from title memory since the last title write
     /// (source, bytes): its host address, which a second fill would find
     /// holding the same bytes.
-    filled: std::collections::HashMap<(usize, usize), u64>,
-    /// Optional table CBV snapshots: the owning buffer and GPU address.
-    filled_tables: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64)>,
+    filled: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64)>,
     /// View heaps the list's draws index directly (`ResourceDescriptorHeap[]`),
     /// and whether any of their shaders may write memory: their slots are
     /// brought up to date once per submission, after every other step.
@@ -3712,7 +3710,6 @@ impl HostList {
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
         deferred.filled.clear();
-        deferred.filled_tables.clear();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -3727,36 +3724,33 @@ impl HostList {
     /// memory at `src` as of the list's submission: one copy for every ask
     /// until a title copy intervenes.
     pub(crate) fn fill_scratch(&self, src: *const u8, len: u64) -> Option<u64> {
-        let key = (src as usize, len as usize);
-        let known = self.deferred().filled.get(&key).copied();
-        if known.is_some() {
-            return known;
-        }
-        let (gpu, to) = self.scratch(len)?;
-        self.defer_fill(to, src, len as usize);
-        self.deferred().filled.insert(key, gpu);
-        Some(gpu)
+        self.fill_constant_snapshot(src, len, true).map(|(_, gpu)| gpu)
     }
 
-    /// The same submit-time snapshot for descriptor-table CBVs, whose raw
-    /// form also needs the owning buffer. Reuse only identical ranges in
-    /// one recording, and clear the cache on every guest-memory write
-    /// that invalidates the existing root-constant snapshot cache.
+    /// Table CBVs can share the root CBV snapshot of the same exact range.
+    /// The opt-in flag preserves independent table fills by default.
     pub(crate) fn fill_table_scratch(
         &self, src: *const u8, len: u32,
     ) -> Option<(ID3D12Resource, u64)> {
         static REUSE: OnceLock<bool> = OnceLock::new();
         let reuse = *REUSE.get_or_init(|| std::env::var_os("VICTORY_REUSE_CBV_FILLS").is_some_and(|v| v == "1"));
-        let key = (src as usize, len as usize);
+        self.fill_constant_snapshot(src, u64::from(len), reuse)
+    }
+
+    fn fill_constant_snapshot(
+        &self, src: *const u8, len: u64, reuse: bool,
+    ) -> Option<(ID3D12Resource, u64)> {
+        let bytes = usize::try_from(len).ok()?;
+        let key = (src as usize, bytes);
         if reuse
-            && let Some(known) = self.deferred().filled_tables.get(&key).cloned()
+            && let Some(known) = self.deferred().filled.get(&key).cloned()
         {
             return Some(known);
         }
-        let (buffer, gpu, to) = self.scratch_buffer(u64::from(len))?;
-        self.defer_fill(to, src, len as usize);
+        let (buffer, gpu, to) = self.scratch_buffer(len)?;
+        self.defer_fill(to, src, bytes);
         if reuse {
-            self.deferred().filled_tables.insert(key, (buffer.clone(), gpu));
+            self.deferred().filled.insert(key, (buffer.clone(), gpu));
         }
         Some((buffer, gpu))
     }
@@ -4174,7 +4168,6 @@ impl HostList {
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
         deferred.filled.clear();
-        deferred.filled_tables.clear();
     }
 
     /// Queues submission-time materialization and refresh of the bindless
