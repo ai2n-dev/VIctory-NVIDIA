@@ -192,6 +192,26 @@ fn extend_snapshot_in_place(bytes: &mut Vec<u8>, prefix: &[u8], suffix: &[u8]) -
     true
 }
 
+/// Retire only exact completed card declarations, keeping all other
+/// pending ranges (including partial overlaps) and their order intact.
+/// Small batches avoid an allocation; large batches make one retain pass.
+fn retire_card_ranges(pending: &mut Vec<(usize, usize)>, declared: &[(usize, usize)]) {
+    if declared.len() <= 8 {
+        for &(address, len) in declared {
+            if let Some(end) = address.checked_add(len) {
+                pending.retain(|&r| r != (address, end));
+            }
+        }
+        return;
+    }
+    let mut completed: Vec<_> = declared.iter().filter_map(|&(address, len)| {
+        address.checked_add(len).map(|end| (address, end))
+    }).collect();
+    completed.sort_unstable();
+    completed.dedup();
+    pending.retain(|r| completed.binary_search(r).is_err());
+}
+
 /// Completes declarations covered by one merged range of this submission.
 fn complete_copy_back(pending: &mut Vec<(usize, usize)>, start: usize, end: usize) {
     pending.retain(|&(from, to)| !(start <= from && to <= end));
@@ -706,9 +726,7 @@ impl Shadow {
 
     pub(crate) fn finish_card_pending(&self, declared: &[(usize, usize)]) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        for &(address, len) in declared {
-            pending.retain(|&r| r != (address, address + len));
-        }
+        retire_card_ranges(&mut pending, declared);
     }
 
     #[cfg(test)]
@@ -3116,6 +3134,37 @@ mod tests {
         let excess = vec![1u8; bytes.capacity() + 1];
         assert!(!extend_snapshot_in_place(&mut bytes, &[], &excess));
         assert_eq!(bytes, old);
+    }
+
+    #[test]
+    fn batched_card_retirement_matches_exact_serial_removal() {
+        let mut seed = 0x91a2_b3c4u32;
+        for count in 0..128usize {
+            let mut next = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as usize
+            };
+            let mut pending: Vec<_> = (0..256).map(|_| {
+                let start = next();
+                (start, start + next() % 8)
+            }).collect();
+            let mut declared: Vec<_> = (0..count).map(|_| {
+                let (start, end) = pending[next()];
+                (start, end - start)
+            }).collect();
+            declared.push((usize::MAX, 2));
+            let mut expected = pending.clone();
+            for &(start, len) in &declared {
+                if let Some(end) = start.checked_add(len) {
+                    expected.retain(|&r| r != (start, end));
+                }
+            }
+            retire_card_ranges(&mut pending, &declared);
+            assert_eq!(pending, expected, "count={count}");
+        }
+        let mut pending = vec![(0, 10), (1, 9), (0, 10), (10, 20)];
+        retire_card_ranges(&mut pending, &[(0, 10)]);
+        assert_eq!(pending, [(1, 9), (10, 20)]);
     }
 
     #[test]
