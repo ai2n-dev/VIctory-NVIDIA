@@ -2253,16 +2253,115 @@ fn note_wait(this: This, address: u64, comparison: u32, reference: u64, bytes: u
     let _ = (this, address, comparison, reference, bytes);
 }
 
-/// The enhanced barriers `(group count, groups)`: buffer, texture and
-/// global barriers with layouts instead of states. Every host use of a
-/// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
+/// Whether a native enhanced global barrier is permitted. The title's
+/// resource-specific ABI is not assumed to match the Windows ABI.
+#[cfg(windows)]
+fn enhanced_global_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_GLOBAL_BARRIER").is_some_and(|v| v == "1"))
+}
+
+/// Public D3D12 Enhanced Barriers specification, "UAV Barriers":
+/// https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html
+/// A legacy null UAV barrier orders both shader and acceleration-structure
+/// accesses. Retain both scopes; do not narrow guest dependencies yet.
+#[cfg(windows)]
+fn enhanced_uav_barrier() -> windows::Win32::Graphics::Direct3D12::D3D12_GLOBAL_BARRIER {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let sync = D3D12_BARRIER_SYNC_ALL_SHADING
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO;
+    let access = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: sync,
+        SyncAfter: sync,
+        AccessBefore: access,
+        AccessAfter: access,
+    }
+}
+
+/// Opt-in native equivalent, no changes to resource layout tracking.
+/// Probe the actual host device, then query List7. Unsupported devices
+/// retain the original legacy barrier. No guest pointers cross this API.
+#[cfg(windows)]
+fn try_enhanced_global(list: &crate::host::HostList) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    if !enhanced_global_enabled() || cfg!(test) {
+        return false;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*SUPPORTED.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a live device and correctly sized feature-query output.
+        let supported = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }.is_ok() && options.EnhancedBarriersSupported.as_bool();
+        tracing::info!(supported, "native global enhanced barrier capability");
+        supported
+    }) {
+        return false;
+    }
+    let Ok(native) = list.list.cast::<ID3D12GraphicsCommandList7>() else {
+        return false;
+    };
+    let global = enhanced_uav_barrier();
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &raw const global },
+    };
+    // SAFETY: open command list; the host-native barrier contains no
+    // guest resource pointers and its storage lives throughout the call.
+    unsafe { native.Barrier(&[group]) };
+    true
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn enhanced_global_keeps_shader_and_raytracing_dependencies() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let b = enhanced_uav_barrier();
+    assert_eq!(b.SyncBefore, b.SyncAfter);
+    assert_eq!(b.AccessBefore, b.AccessAfter);
+    for access in [
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+    ] {
+        assert_eq!(b.AccessBefore & access, access);
+    }
+    for sync in [
+        D3D12_BARRIER_SYNC_ALL_SHADING,
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+    ] {
+        assert_eq!(b.SyncBefore & sync, sync);
+    }
+}
+
+/// Until resource-specific guest dependencies are decoded, preserve the
+/// existing conservative global ordering. The experimental native path
+/// changes the host API only, not the synchronization contract.
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
     {
+        if try_enhanced_global(list) {
+            return;
+        }
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
