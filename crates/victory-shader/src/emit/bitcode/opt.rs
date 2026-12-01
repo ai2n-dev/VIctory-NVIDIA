@@ -51,10 +51,134 @@ pub const REUSE: u32 = 4;
 pub const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
+/// Redundant intra-block `dx.op.barrier` elimination (credits: PastiiJay/klbf-lab#41).
+pub const BARRIERS: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | BARRIERS;
 /// Every pass.
 pub const ALL: u32 = MODULE;
+
+/// Memory domain for a pointer traced through GEP chains (used by [`BARRIERS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtrRoot {
+    /// Immutable constant global (`init.is_some()`).
+    ConstGlobal,
+    /// Non-escaping thread-private global (`space == 0`).
+    PrivateGlobal,
+    /// Non-escaping thread-group shared global (`space == 3`, LDS).
+    SharedGlobal,
+    /// Escaped global or non-global pointer.
+    Unknown,
+}
+
+/// Fine-grained classification of `Effect::Writes` `dx.op.*` calls for
+/// barrier elimination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteKind {
+    OutputOnly,
+    ResourceMemory,
+    Barrier,
+    All,
+}
+
+fn write_kind(f: &Func) -> WriteKind {
+    let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+    if name == "barrier" {
+        WriteKind::Barrier
+    } else if name.starts_with("storeOutput")
+        || name.starts_with("storeVertexOutput")
+        || name.starts_with("storePrimitiveOutput")
+        || matches!(
+            name,
+            "emitIndices" | "setMeshOutputCounts" | "emitStream" | "cutStream"
+        )
+    {
+        WriteKind::OutputOnly
+    } else if name.starts_with("bufferStore")
+        || name.starts_with("rawBufferStore")
+        || name.starts_with("textureStore")
+        || name.starts_with("atomicBinOp")
+        || name.starts_with("atomicCompareExchange")
+    {
+        WriteKind::ResourceMemory
+    } else {
+        WriteKind::All
+    }
+}
+
+/// Intra-block `dx.op.barrier` tracking for [`BARRIERS`]: eliminates both
+/// immediately adjacent covered barriers and read-after-read barriers between
+/// non-escaping LDS (`space == 3`) loads when bounded on the left by a covering
+/// group+TGSM barrier (`mode & 9 == 9`) and on the right by either a covering
+/// group+TGSM barrier or `Term::Ret` (when `mid_mode` has no UAV fence bits),
+/// with no intervening stores, atomics, resource/wave calls, or branches.
+#[derive(Default)]
+struct BarrierState {
+    /// Mode of the last barrier when no memory or lane op has run since it.
+    adj: Option<u64>,
+    rar: RarState,
+}
+
+#[derive(Default, Clone, Copy)]
+enum RarState {
+    #[default]
+    None,
+    /// Saw `B_anchor(anchor_mode)` with `(anchor_mode & 9) == 9`.
+    AfterAnchor {
+        anchor_mode: u64,
+        saw_lds_load: bool,
+    },
+    /// Saw `B_anchor -> [>=1 LDS load] -> B_mid(mid_mode)` at `kept[mid_pos]`.
+    AfterMid {
+        anchor_mode: u64,
+        mid_mode: u64,
+        mid_pos: usize,
+        saw_lds_load: bool,
+    },
+    /// Saw `B_anchor -> [>=1 LDS load] -> B_mid -> [>=1 LDS load]` where
+    /// `(mid_mode & 1) != 0` and `mid_mode` has no UAV fence bits, followed
+    /// only by non-atomic UAV or stage-output stores; drops `B_mid` if the
+    /// block terminates in `Term::Ret`.
+    TailBeforeRet {
+        mid_pos: usize,
+    },
+}
+
+impl BarrierState {
+    fn reset(&mut self) {
+        self.adj = None;
+        self.rar = RarState::None;
+    }
+
+    fn on_load(&mut self, root: PtrRoot) {
+        self.adj = None;
+        match root {
+            PtrRoot::ConstGlobal | PtrRoot::PrivateGlobal => {}
+            PtrRoot::SharedGlobal => match &mut self.rar {
+                RarState::AfterAnchor { saw_lds_load, .. }
+                | RarState::AfterMid { saw_lds_load, .. } => *saw_lds_load = true,
+                RarState::TailBeforeRet { .. } | RarState::None => {}
+            },
+            PtrRoot::Unknown => self.rar = RarState::None,
+        }
+    }
+
+    fn on_non_lds_sink_store(&mut self) {
+        self.adj = None;
+        self.rar = match self.rar {
+            RarState::AfterMid {
+                mid_mode,
+                mid_pos,
+                saw_lds_load: true,
+                ..
+            } if (mid_mode & 1) != 0 && mid_mode & !(1 | 8) == 0 => {
+                RarState::TailBeforeRet { mid_pos }
+            }
+            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
+            _ => RarState::None,
+        };
+    }
+}
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -216,7 +340,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -677,7 +801,84 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
+    /// Per global: whether its address (or any GEP derived from it) escapes
+    /// beyond direct `Gep`/`Load`/`Store`/`AtomicRmw`/`CmpXchg` pointer slots.
+    fn escaped_globals(&self, order: &[usize]) -> Vec<bool> {
+        let mut escaped = vec![false; self.globals.len()];
+        if escaped.is_empty() {
+            return escaped;
+        }
+        let mut gep_root: Vec<Option<u32>> = vec![None; self.insts.len()];
+        let root_of = |gep_root: &[Option<u32>], v: V| match v {
+            V::Global(g) => Some(g),
+            V::Inst(i) => gep_root[i as usize],
+            _ => None,
+        };
+        for &b in order {
+            for &i in &self.blocks[b].body {
+                if let Op::Gep(_, base, _) = self.insts[i as usize].op {
+                    gep_root[i as usize] = root_of(&gep_root, base);
+                }
+            }
+        }
+        let mark = |escaped: &mut [bool], gep_root: &[Option<u32>], v: V| {
+            if let Some(g) = root_of(gep_root, v) {
+                escaped[g as usize] = true;
+            }
+        };
+        for &b in order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                match &self.insts[i as usize].op {
+                    Op::Gep(_, _, idx) => {
+                        for &ix in idx {
+                            mark(&mut escaped, &gep_root, ix);
+                        }
+                    }
+                    Op::Load(_) => {}
+                    Op::Store(_, val) | Op::AtomicRmw(_, _, val) => {
+                        mark(&mut escaped, &gep_root, *val);
+                    }
+                    Op::CmpXchg(_, exp, new) => {
+                        mark(&mut escaped, &gep_root, *exp);
+                        mark(&mut escaped, &gep_root, *new);
+                    }
+                    other => {
+                        for_each_operand(other, |v| mark(&mut escaped, &gep_root, v));
+                    }
+                }
+            }
+        }
+        escaped
+    }
+
+    fn barrier_ptr_root(&self, mut v: V, escaped: &[bool]) -> PtrRoot {
+        for _ in 0..=self.insts.len() {
+            match v {
+                V::Global(g) => {
+                    let global = &self.globals[g as usize];
+                    if global.init.is_some() {
+                        return PtrRoot::ConstGlobal;
+                    }
+                    if escaped.get(g as usize).copied().unwrap_or(true) {
+                        return PtrRoot::Unknown;
+                    }
+                    return match global.space {
+                        0 => PtrRoot::PrivateGlobal,
+                        3 => PtrRoot::SharedGlobal,
+                        _ => PtrRoot::Unknown,
+                    };
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Gep(_, base, _) => v = base,
+                    _ => return PtrRoot::Unknown,
+                },
+                _ => return PtrRoot::Unknown,
+            }
+        }
+        PtrRoot::Unknown
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`BARRIERS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
@@ -685,6 +886,11 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let escaped = if passes & BARRIERS != 0 {
+            self.escaped_globals(&tree.order)
+        } else {
+            Vec::new()
+        };
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -806,6 +1012,8 @@ impl Module {
             }
             let body = std::mem::take(&mut self.blocks[b].body);
             let mut kept = Vec::with_capacity(body.len());
+            let mut barriers = BarrierState::default();
+            let mut dropped_kept = false;
             for i in body {
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
@@ -857,7 +1065,154 @@ impl Module {
                 if class == Effect::Writes {
                     read.clear();
                 }
+                if passes & BARRIERS != 0 {
+                    match self.insts[i as usize].op.clone() {
+                        Op::Load(_) if class == Effect::Pure => {
+                            barriers.on_load(PtrRoot::ConstGlobal);
+                        }
+                        Op::Load(ptr) => {
+                            barriers.on_load(self.barrier_ptr_root(ptr, &escaped));
+                        }
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) => {
+                            barriers.reset();
+                        }
+                        Op::Call(f, args) => match class {
+                            Effect::Reads | Effect::Lanes => barriers.reset(),
+                            Effect::Pure => {
+                                if self.funcs[f as usize].attr != Some(Attr::ReadNone) {
+                                    barriers.reset();
+                                }
+                            }
+                            Effect::Writes => match write_kind(&self.funcs[f as usize]) {
+                                WriteKind::Barrier => {
+                                    let mode = if args.len() == 2
+                                        && self.int_k(args[0]).is_some_and(|(_, op)| op == 80)
+                                    {
+                                        self.int_k(args[1]).map(|(_, m)| m)
+                                    } else {
+                                        None
+                                    };
+                                    if self.types[self.insts[i as usize].ty.0 as usize]
+                                        == TypeDef::Void
+                                    {
+                                        if let (Some(prev), Some(m)) = (barriers.adj, mode)
+                                            && (prev & m) == m
+                                        {
+                                            changed = true;
+                                            continue;
+                                        }
+                                        if let Some(m) = mode {
+                                            let next_pos = kept.len();
+                                            barriers.rar = match barriers.rar {
+                                                RarState::AfterAnchor {
+                                                    anchor_mode,
+                                                    saw_lds_load: true,
+                                                } if (m & 9) != 0 && (anchor_mode & m) == m => {
+                                                    RarState::AfterMid {
+                                                        anchor_mode,
+                                                        mid_mode: m,
+                                                        mid_pos: next_pos,
+                                                        saw_lds_load: false,
+                                                    }
+                                                }
+                                                RarState::AfterMid {
+                                                    anchor_mode,
+                                                    mid_mode,
+                                                    mid_pos,
+                                                    saw_lds_load: true,
+                                                } => {
+                                                    if (m & 9) == 9 && (m & mid_mode) == mid_mode {
+                                                        kept[mid_pos] = u32::MAX;
+                                                        dropped_kept = true;
+                                                        changed = true;
+                                                        if (anchor_mode & m) == m {
+                                                            RarState::AfterMid {
+                                                                anchor_mode,
+                                                                mid_mode: m,
+                                                                mid_pos: next_pos,
+                                                                saw_lds_load: false,
+                                                            }
+                                                        } else {
+                                                            RarState::AfterAnchor {
+                                                                anchor_mode: m,
+                                                                saw_lds_load: false,
+                                                            }
+                                                        }
+                                                    } else if (mid_mode & 9) == 9
+                                                        && (m & 9) != 0
+                                                        && (mid_mode & m) == m
+                                                    {
+                                                        RarState::AfterMid {
+                                                            anchor_mode: mid_mode,
+                                                            mid_mode: m,
+                                                            mid_pos: next_pos,
+                                                            saw_lds_load: false,
+                                                        }
+                                                    } else if (m & 9) == 9 {
+                                                        RarState::AfterAnchor {
+                                                            anchor_mode: m,
+                                                            saw_lds_load: false,
+                                                        }
+                                                    } else {
+                                                        RarState::None
+                                                    }
+                                                }
+                                                _ if (m & 9) == 9 => RarState::AfterAnchor {
+                                                    anchor_mode: m,
+                                                    saw_lds_load: false,
+                                                },
+                                                _ => RarState::None,
+                                            };
+                                            barriers.adj = Some(m);
+                                        } else {
+                                            barriers.reset();
+                                        }
+                                    } else {
+                                        barriers.reset();
+                                    }
+                                }
+                                WriteKind::OutputOnly => barriers.on_non_lds_sink_store(),
+                                WriteKind::ResourceMemory => {
+                                    let name = self.funcs[f as usize]
+                                        .name
+                                        .strip_prefix("dx.op.")
+                                        .unwrap_or(&self.funcs[f as usize].name);
+                                    if name.starts_with("atomic") {
+                                        barriers.reset();
+                                    } else {
+                                        barriers.on_non_lds_sink_store();
+                                    }
+                                }
+                                WriteKind::All => barriers.reset(),
+                            },
+                        },
+                        _ => {}
+                    }
+                }
                 kept.push(i);
+            }
+            if passes & BARRIERS != 0 && matches!(self.blocks[b].term, Some(Term::Ret)) {
+                match barriers.rar {
+                    RarState::AfterMid {
+                        mid_mode,
+                        mid_pos,
+                        saw_lds_load: true,
+                        ..
+                    } if (mid_mode & 1) != 0 && mid_mode & !(1 | 8) == 0 => {
+                        kept[mid_pos] = u32::MAX;
+                        dropped_kept = true;
+                        changed = true;
+                    }
+                    RarState::TailBeforeRet { mid_pos } => {
+                        kept[mid_pos] = u32::MAX;
+                        dropped_kept = true;
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if dropped_kept {
+                kept.retain(|&id| id != u32::MAX);
             }
             self.blocks[b].body = kept;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
@@ -1695,6 +2050,216 @@ mod tests {
         assert_eq!(stores[0], [x, p]);
         assert_eq!(stores[1][1], p);
         m.write();
+    }
+
+    #[test]
+    fn adjacent_redundant_barrier_elimination_and_negative_controls() {
+        let mut k = kit();
+        let (i32t, void) = (k.m.int(32), k.m.void());
+        let bty = k.m.func_ty(void, vec![i32t, i32t]);
+        k.m.ptr(bty);
+        let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let arr = k.m.array(4, i32t);
+        let lds = k.m.global("lds", arr, 3);
+        let (k0, k1, k8, k9, k11, k80) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(8),
+            k.m.i32(9),
+            k.m.i32(11),
+            k.m.i32(80),
+        );
+        let x = k.m.call(k.b, k.reads, vec![k0, k1]);
+        k.m.call(k.b, barrier, vec![k80, k11]);
+        let pure_sum = k.m.bin(k.b, Bin::Add, x, k1);
+        k.m.call(k.b, barrier, vec![k80, k9]);
+        let p0 = k.m.element(k.b, lds, k0);
+        let lv = k.m.load(k.b, p0);
+        k.m.call(k.b, barrier, vec![k80, k9]);
+        k.m.call(k.b, barrier, vec![k80, k11]);
+        k.m.call(k.b, barrier, vec![k80, k11]);
+        k.m.store(k.b, p0, pure_sum);
+        k.m.call(k.b, barrier, vec![k80, k8]);
+        k.m.call(k.b, barrier, vec![k80, k1]);
+        k.m.call(k.b, barrier, vec![k80, k9]);
+        k.m.call(k.b, k.writes, vec![lv, pure_sum]);
+        let next = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(next));
+        k.m.call(next, barrier, vec![k80, k9]);
+        k.m.terminate(next, Term::Ret);
+
+        k.m.optimise(BARRIERS);
+        let barrier_modes = |b: usize| -> Vec<u64> {
+            k.m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&id| match &k.m.insts[id as usize].op {
+                    Op::Call(f, args) if k.m.funcs[*f as usize].name == "dx.op.barrier" => {
+                        k.m.int_k(args[1]).map(|(_, m)| m)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            barrier_modes(k.b),
+            vec![11, 9, 11, 8, 1, 9],
+            "only strictly covered adjacent barriers should drop"
+        );
+        assert_eq!(barrier_modes(next), vec![9], "cross-block barrier must stay");
+        k.m.write();
+    }
+
+    #[test]
+    fn read_after_read_barrier_coalescing_and_soundness_negatives() {
+        let trace_lds_ops = |m: &Module, b: usize| -> String {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&id| match &m.insts[id as usize].op {
+                    Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier" => Some('B'),
+                    Op::Load(_) => Some('R'),
+                    Op::Store(..) => Some('W'),
+                    Op::AtomicRmw(..) | Op::CmpXchg(..) => Some('A'),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        for passes in [BARRIERS, ALL] {
+            let mut k = kit();
+            let (i32t, void) = (k.m.int(32), k.m.void());
+            let bty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bty);
+            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let arr = k.m.array(8, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
+            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let p0 = k.m.element(k.b, lds, k0);
+            let p1 = k.m.element(k.b, lds, k1);
+
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, v0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r1 = k.m.load(k.b, p1);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r2 = k.m.load(k.b, p0);
+            let next_v = k.m.bin(k.b, Bin::Add, r1, k1);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, next_v);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r3 = k.m.load(k.b, p1);
+            k.m.call(k.b, k.writes, vec![r1, r2]);
+            k.m.call(k.b, k.writes, vec![r3, k0]);
+            k.m.terminate(k.b, Term::Ret);
+
+            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRBRBWBR");
+            k.m.optimise(passes);
+            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRRBWBR");
+            k.m.write();
+        }
+
+        // End-of-shader `write -> read -> read -> bufferStore -> Ret` drops middle barrier.
+        {
+            let mut k = kit();
+            let (i32t, void) = (k.m.int(32), k.m.void());
+            let bty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bty);
+            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let arr = k.m.array(4, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
+            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let p0 = k.m.element(k.b, lds, k0);
+            let p1 = k.m.element(k.b, lds, k1);
+
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, v0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r1 = k.m.load(k.b, p0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r2 = k.m.load(k.b, p1);
+            k.m.call(k.b, k.writes, vec![r1, r2]);
+            k.m.terminate(k.b, Term::Ret);
+
+            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRBR");
+            k.m.optimise(BARRIERS);
+            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRR");
+            k.m.write();
+        }
+
+        // Negative: `write -> read -> write -> read` keeps all 4 barriers.
+        {
+            let mut k = kit();
+            let (i32t, void) = (k.m.int(32), k.m.void());
+            let bty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bty);
+            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let arr = k.m.array(4, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
+            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let p0 = k.m.element(k.b, lds, k0);
+            let p1 = k.m.element(k.b, lds, k1);
+
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, v0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r1 = k.m.load(k.b, p1);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, r1);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r2 = k.m.load(k.b, p1);
+            k.m.call(k.b, k.writes, vec![r1, r2]);
+            k.m.terminate(k.b, Term::Ret);
+
+            k.m.optimise(ALL);
+            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRBWBR");
+            k.m.write();
+        }
+
+        // Negative: WAR across CondBr and fence-only mode 8 keep barriers intact.
+        {
+            let mut k = kit();
+            let (i32t, void) = (k.m.int(32), k.m.void());
+            let bty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bty);
+            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let arr = k.m.array(4, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1, k8, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(8), k.m.i32(9), k.m.i32(80));
+            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let cond = k.m.cmp(k.b, pred::EQ, v0, k1);
+            let p0 = k.m.element(k.b, lds, k0);
+            let p1 = k.m.element(k.b, lds, k1);
+
+            k.m.call(k.b, barrier, vec![k80, k8]);
+            let f1 = k.m.load(k.b, p0);
+            k.m.call(k.b, barrier, vec![k80, k8]);
+            let f2 = k.m.load(k.b, p1);
+            k.m.call(k.b, barrier, vec![k80, k8]);
+
+            k.m.store(k.b, p0, v0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r1 = k.m.load(k.b, p0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r2 = k.m.load(k.b, p1);
+            let (then_blk, exit_blk) = (k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::CondBr(cond, then_blk, exit_blk));
+
+            let sum = k.m.bin(then_blk, Bin::Add, r1, r2);
+            k.m.store(then_blk, p0, sum);
+            k.m.terminate(then_blk, Term::Br(exit_blk));
+
+            let out_f = k.m.bin(exit_blk, Bin::Add, f1, f2);
+            k.m.call(exit_blk, k.writes, vec![out_f, r2]);
+            k.m.terminate(exit_blk, Term::Ret);
+
+            k.m.optimise(ALL);
+            assert_eq!(trace_lds_ops(&k.m, k.b), "BRBRBWBRBR");
+            k.m.write();
+        }
     }
 
     // ---- the passes against an interpreter, on random programs ----

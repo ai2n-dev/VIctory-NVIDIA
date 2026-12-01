@@ -159,7 +159,8 @@ pub fn loop_limit() -> u32 {
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
-///   says about its condition, 16 one read for one place within a block.
+///   says about its condition, 16 one read for one place within a block,
+///   128 redundant `dx.op.barrier` elimination.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
