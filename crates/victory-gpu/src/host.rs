@@ -2327,6 +2327,99 @@ enum Step {
     ),
 }
 
+/// Pool only readback buffers owned by reset lists. Unlike uploads these
+/// buffers never transition out of COPY_DEST. Inspired by ProjectLeonida/mandy d06b2be257568d8336a166c01bb46ef9ae41455d (GPL-3.0-or-later).
+/// Keep the mapping with the resource; no raw pointer outlives its owner.
+struct ListReadback {
+    buffer: ID3D12Resource,
+    data: usize,
+    size: u64,
+    device: usize,
+}
+
+// SAFETY: a free-threaded D3D12 resource with its persistent CPU mapping.
+unsafe impl Send for ListReadback {}
+
+const READBACK_POOL_MAX: u64 = 64 << 20;
+
+#[derive(Default)]
+struct ReadbackPool<T> {
+    entries: Vec<(u64, usize, T)>,
+    bytes: u64,
+}
+
+impl<T> ReadbackPool<T> {
+    const fn new() -> Self {
+        Self { entries: Vec::new(), bytes: 0 }
+    }
+
+    fn take(&mut self, size: u64, device: usize) -> Option<T> {
+        let i = self.entries.iter().rposition(|(n, d, _)| *n == size && *d == device)?;
+        let (n, _, entry) = self.entries.swap_remove(i);
+        self.bytes -= n;
+        Some(entry)
+    }
+
+    fn give(&mut self, size: u64, device: usize, entry: T, limit: u64) -> Option<T> {
+        if size == 0 || size > limit.saturating_sub(self.bytes) {
+            return Some(entry);
+        }
+        self.entries.push((size, device, entry));
+        self.bytes += size;
+        None
+    }
+
+    fn drain(&mut self) -> Vec<(u64, usize, T)> {
+        self.bytes = 0;
+        std::mem::take(&mut self.entries)
+    }
+}
+
+static READBACK_FREE: Mutex<ReadbackPool<ListReadback>> = Mutex::new(ReadbackPool::new());
+static READBACK_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn list_readback_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(test) && *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_READBACK_POOL").is_some_and(|v| v == "1"))
+}
+
+fn list_readback_size(size: u64) -> Option<u64> {
+    size.max(1).checked_next_multiple_of(64 << 10)
+}
+
+/// Only called after the old recording is no longer executable and all
+/// its submissions and deferred CPU reads have completed. The buffer
+/// must have no other COM owner. COM release counts are used solely as
+/// a conservative extra rejection of buffers whose reference escaped.
+fn give_list_readbacks(buffers: Vec<ListReadback>) {
+    if buffers.is_empty() {
+        return;
+    }
+    if crate::residency::texture_pressure() || crate::residency::snapshot_pressure() {
+        let old = READBACK_FREE.lock().unwrap_or_else(|e| e.into_inner()).drain();
+        drop(old);
+        return;
+    }
+    for entry in buffers {
+        let sole = unsafe {
+            let unknown = &Interface::vtable(&entry.buffer).base__.base__.base__.base__;
+            (unknown.AddRef)(entry.buffer.as_raw());
+            (unknown.Release)(entry.buffer.as_raw()) == 1
+        };
+        if !sole {
+            continue;
+        }
+        let (size, device) = (entry.size, entry.device);
+        let rejected = READBACK_FREE.lock().unwrap_or_else(|e| e.into_inner())
+            .give(size, device, entry, READBACK_POOL_MAX);
+        if rejected.is_none() {
+            READBACK_STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        drop(rejected);
+    }
+}
+
 /// A texture-to-buffer readback copied from a mapped readback buffer into
 /// title memory once the GPU submission completes.
 struct Readback {
@@ -2351,6 +2444,8 @@ struct Deferred {
     back_wanted: Vec<usize>,
     /// Readback copies recorded when closing the list, landed into title memory after GPU completion.
     texture_backs: Vec<crate::texback::Back>,
+    /// Mapped readbacks eligible for recycling only at explicit reset.
+    pooled_readbacks: Vec<ListReadback>,
     uploads: Vec<ID3D12Resource>,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
@@ -3644,7 +3739,11 @@ impl HostList {
             }
         }
         self.release_kept();
-        *self.deferred() = Deferred::default();
+        let mut old = std::mem::take(&mut *self.deferred());
+        let readbacks = std::mem::take(&mut old.pooled_readbacks);
+        drop(old);
+        // Do not return these until Reset succeeds: the old closed command
+        // list could still name its readback resources until that point.
         self.work.store(0, Ordering::Relaxed);
         self.writes.store(0, Ordering::Relaxed);
         if clamp_pool() {
@@ -3673,6 +3772,8 @@ impl HostList {
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
+        } else {
+            give_list_readbacks(readbacks);
         }
         self.closed.store(false, Ordering::Release);
         self.meter.store(
@@ -4324,10 +4425,37 @@ impl HostList {
     /// A mapped readback buffer of `size` bytes, alive until the list is
     /// reset.
     pub(crate) fn readback(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *const u8)> {
-        let (buffer, data) = host.readback_buffer(size)?;
-        name(&buffer, || format!("list readback {size:#x}"));
-        self.deferred().uploads.push(buffer.clone());
-        Some((buffer, data))
+        if !list_readback_pool() {
+            let (buffer, data) = host.readback_buffer(size)?;
+            name(&buffer, || format!("list readback {size:#x}"));
+            self.deferred().uploads.push(buffer.clone());
+            return Some((buffer, data));
+        }
+        let capacity = list_readback_size(size)?;
+        let device = host.device.as_raw() as usize;
+        let pressured = crate::residency::texture_pressure() || crate::residency::snapshot_pressure();
+        let reused = if pressured {
+            let old = READBACK_FREE.lock().unwrap_or_else(|e| e.into_inner()).drain();
+            drop(old);
+            None
+        } else {
+            READBACK_FREE.lock().unwrap_or_else(|e| e.into_inner()).take(capacity, device)
+        };
+        let entry = match reused {
+            Some(entry) => {
+                READBACK_STATS[1].fetch_add(1, Ordering::Relaxed);
+                entry
+            }
+            None => {
+                let (buffer, data) = host.readback_buffer(capacity)?;
+                READBACK_STATS[0].fetch_add(1, Ordering::Relaxed);
+                name(&buffer, || format!("list pooled readback {capacity:#x}"));
+                ListReadback { buffer, data: data as usize, size: capacity, device }
+            }
+        };
+        let result = (entry.buffer.clone(), entry.data as *const u8);
+        self.deferred().pooled_readbacks.push(entry);
+        Some(result)
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
@@ -5743,6 +5871,33 @@ impl Host {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod list_readback_pool_tests {
+    use super::*;
+
+    #[test]
+    fn sizes_are_aligned_and_overflow_is_rejected() {
+        assert_eq!(list_readback_size(0), Some(65536));
+        assert_eq!(list_readback_size(65536), Some(65536));
+        assert_eq!(list_readback_size(65537), Some(131072));
+        assert_eq!(list_readback_size(u64::MAX), None);
+    }
+
+    #[test]
+    fn pool_is_bounded_and_never_reuses_other_device_or_size() {
+        let mut pool = ReadbackPool::new();
+        assert_eq!(pool.give(64, 1, "a", 128), None);
+        assert_eq!(pool.give(64, 2, "b", 128), None);
+        assert_eq!(pool.give(1, 1, "c", 128), Some("c"));
+        assert_eq!(pool.take(64, 3), None);
+        assert_eq!(pool.take(32, 1), None);
+        assert_eq!(pool.take(64, 1), Some("a"));
+        assert_eq!(pool.bytes, 64);
+        assert_eq!(pool.drain(), vec![(64, 2, "b")]);
+        assert_eq!(pool.bytes, 0);
     }
 }
 
