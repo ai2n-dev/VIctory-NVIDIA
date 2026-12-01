@@ -178,6 +178,22 @@ fn record_pages(
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_with(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
+}
+
+/// Same journal update as writes(), without allocating a vector when the
+/// caller only needs to know whether a newer write exists.
+/// Adapted from ghptc, trustno1-coder/VIctory-NVIDIA PR #2795 (ad92b35, GPL-3.0).
+pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
+    writes_with(start, end, guarded, |mut pages| pages.any(|(_, &w)| w > since))
+}
+
+fn writes_with<T>(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    project: impl Fn(std::collections::btree_map::Range<'_, usize, u64>) -> T,
+) -> Option<(u64, T)> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -190,13 +206,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                 j.written.insert(page, now);
                 j.subpages.remove(&page);
             }
-            return Some((
-                now,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            return Some((now, project(j.written.range(first..last))));
         }
         for block in first * PAGE / BLOCK..(last * PAGE).div_ceil(BLOCK) {
             KNOWN_VIEWS.clear(block);
@@ -248,13 +258,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         j.subpages.remove(&page);
     }
     record_pages(&mut j.written, &j.found[..count], guarded, now);
-    Some((
-        now,
-        j.written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    Some((now, project(j.written.range(first..last))))
 }
 
 /// Same as [`writes`] for memory already known to be guarded `MEM_MAPPED`
@@ -1696,6 +1700,15 @@ mod tests {
         let (later, again) = writes(p + PAGE, p + 2 * PAGE, false).expect("watched");
         assert!(later > now);
         assert_eq!(again, [(p / PAGE + 1, now)]);
+        assert_eq!(writes_since(start, end, false, now - 1).map(|(_, changed)| changed), Some(true));
+        assert_eq!(writes_since(start, end, false, now).map(|(_, changed)| changed), Some(false));
+        assert_eq!(writes_since(start, p + PAGE, false, now - 1).map(|(_, changed)| changed), Some(false));
+        // The summary must record writes for subsequent full-journal consumers.
+        unsafe { ((p + 2 * PAGE + 8) as *mut u8).write(2) };
+        let (summary, changed) = writes_since(start, end, false, later).expect("watched");
+        assert!(changed);
+        let (_, full) = writes(start, end, false).expect("watched");
+        assert_eq!(full.into_iter().filter(|&(_, stamp)| stamp > later).collect::<Vec<_>>(), [(p / PAGE + 2, summary)]);
         let mut plain = vec![0u8; PAGE];
         assert!(
             writes(

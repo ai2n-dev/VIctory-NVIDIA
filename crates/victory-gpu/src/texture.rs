@@ -76,8 +76,8 @@ struct Last {
 /// A reported runtime write must invalidate a watched staging buffer even
 /// if the current journal snapshot has no newer page. The report is consumed
 /// under the staging lock, so a concurrent later write stays pending.
-fn watched_refresh_due(asked: u64, rewritten: bool, pages: &[(usize, u64)]) -> bool {
-    rewritten || asked == 0 || pages.iter().any(|&(_, stamp)| stamp > asked)
+fn watched_refresh_due(asked: u64, rewritten: bool, changed: bool) -> bool {
+    rewritten || asked == 0 || changed
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -384,8 +384,8 @@ impl Staging {
         let explicit = self.rewritten.swap(false, Ordering::AcqRel);
         let rewritten = explicit || mode == crate::resource::Textures::Always;
         if !self.not_watched.load(Ordering::Relaxed) {
-            if let Some((now, written)) = crate::watch::writes(start, start + size, false) {
-                if !watched_refresh_due(last.asked, rewritten, &written) {
+            if let Some((now, changed)) = crate::watch::writes_since(start, start + size, false, last.asked) {
+                if !watched_refresh_due(last.asked, rewritten, changed) {
                     return (0, false);
                 }
                 last.asked = now;
@@ -853,11 +853,11 @@ mod tests {
 
     #[test]
     fn runtime_write_invalidates_even_without_new_watch_pages() {
-        assert!(watched_refresh_due(0, false, &[]));
-        assert!(!watched_refresh_due(8, false, &[(1, 8), (2, 7)]));
-        assert!(watched_refresh_due(8, false, &[(1, 9)]));
-        assert!(watched_refresh_due(8, true, &[]));
-        assert!(watched_refresh_due(8, true, &[(1, 7)]));
+        assert!(watched_refresh_due(0, false, false));
+        assert!(!watched_refresh_due(8, false, false));
+        assert!(watched_refresh_due(8, false, true));
+        assert!(watched_refresh_due(8, true, false));
+        assert!(watched_refresh_due(8, true, true));
     }
 
     #[test]
