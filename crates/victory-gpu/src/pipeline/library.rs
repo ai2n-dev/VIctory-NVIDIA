@@ -25,6 +25,8 @@ use windows::core::{HSTRING, Interface, PCWSTR};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
+pub(super) fn folder() -> Option<&'static PathBuf> { DIR.get() }
+
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
@@ -591,7 +593,7 @@ fn serialize_if_dirty<T>(added: u64, serialize: impl FnOnce() -> Option<T>) -> O
 /// Writes `bytes` to a unique temporary file beside `path`, then renames it
 /// over `path`: a reader never sees a part, and overlapping saves do not
 /// share a temporary file.
-fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let extension = format!(
         "tmp-{}-{}",

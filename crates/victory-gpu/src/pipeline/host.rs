@@ -1416,3 +1416,156 @@ mod tests {
         assert_eq!((1u64 << 27) / (65_535 * 128), 16);
     }
 }
+
+// Field-wise, pointer-free PSO state serialization adapted from the GPL-3.0-or-later
+// Bebrik229/VIctory-NVIDIA-Hybrid known.rs (a6d4abe71). No driver objects are serialized.
+/// Calls `$f` with each number of a graphics state but its input elements',
+/// as a place of 32 bits, in one order.
+macro_rules! recipe_numbers {
+    ($g:expr, $f:ident) => {{
+        $f!($g.blend.AlphaToCoverageEnable.0);
+        $f!($g.blend.IndependentBlendEnable.0);
+        for t in &mut $g.blend.RenderTarget {
+            $f!(t.BlendEnable.0);
+            $f!(t.LogicOpEnable.0);
+            $f!(t.SrcBlend.0);
+            $f!(t.DestBlend.0);
+            $f!(t.BlendOp.0);
+            $f!(t.SrcBlendAlpha.0);
+            $f!(t.DestBlendAlpha.0);
+            $f!(t.BlendOpAlpha.0);
+            $f!(t.LogicOp.0);
+            $f!(t.RenderTargetWriteMask);
+        }
+        $f!($g.sample_mask);
+        $f!($g.rasterizer.FillMode.0);
+        $f!($g.rasterizer.CullMode.0);
+        $f!($g.rasterizer.FrontCounterClockwise.0);
+        $f!($g.rasterizer.DepthBias);
+        $f!($g.rasterizer.DepthClipEnable.0);
+        $f!($g.rasterizer.MultisampleEnable.0);
+        $f!($g.rasterizer.AntialiasedLineEnable.0);
+        $f!($g.rasterizer.ForcedSampleCount);
+        $f!($g.rasterizer.ConservativeRaster.0);
+        $f!($g.depth.DepthEnable.0);
+        $f!($g.depth.DepthWriteMask.0);
+        $f!($g.depth.DepthFunc.0);
+        $f!($g.depth.StencilEnable.0);
+        $f!($g.depth.StencilReadMask);
+        $f!($g.depth.StencilWriteMask);
+        for face in [&mut $g.depth.FrontFace, &mut $g.depth.BackFace] {
+            $f!(face.StencilFailOp.0);
+            $f!(face.StencilDepthFailOp.0);
+            $f!(face.StencilPassOp.0);
+            $f!(face.StencilFunc.0);
+        }
+        $f!($g.strip_cut.0);
+        $f!($g.topology.0);
+        $f!($g.targets.NumRenderTargets);
+        for format in &mut $g.targets.RTFormats {
+            $f!(format.0);
+        }
+        $f!($g.depth_format.0);
+        $f!($g.samples.Count);
+        $f!($g.samples.Quality);
+    }};
+}
+
+impl GraphicsState {
+    /// The state as bytes.
+    pub(super) fn encode_recipe(&self, out: &mut Vec<u8>) -> Option<()> {
+        if self.inputs.len() != self.names.len() || self.inputs.len() > 32 || self.names.iter().any(|n| n.as_bytes().len() > 255) { return None; }
+        out.push(u8::from(self.depth_bounds));
+        for f in [self.rasterizer.DepthBiasClamp, self.rasterizer.SlopeScaledDepthBias] {
+            out.extend(f.to_le_bytes());
+        }
+        let mut plain = GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+            ..Default::default()
+        };
+        macro_rules! write {
+            ($x:expr) => {
+                out.extend(($x as u32).to_le_bytes())
+            };
+        }
+        recipe_numbers!(plain, write);
+        out.push(self.inputs.len() as u8);
+        for (e, name) in self.inputs.iter().zip(&self.names) {
+            let name = name.as_bytes();
+            out.push(name.len() as u8);
+            out.extend(name);
+            for v in [
+                e.SemanticIndex,
+                e.Format.0 as u32,
+                e.InputSlot,
+                e.AlignedByteOffset,
+                e.InputSlotClass.0 as u32,
+                e.InstanceDataStepRate,
+            ] {
+                out.extend(v.to_le_bytes());
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn decode_recipe(bytes: &[u8]) -> Option<GraphicsState> {
+        let mut g = GraphicsState::default();
+        let (&bounds, mut rest) = bytes.split_first()?;
+        g.depth_bounds = bounds != 0;
+        let mut next = || {
+            let (head, after) = rest.split_first_chunk::<4>()?;
+            rest = after;
+            Some(u32::from_le_bytes(*head))
+        };
+        g.rasterizer.DepthBiasClamp = f32::from_bits(next()?);
+        g.rasterizer.SlopeScaledDepthBias = f32::from_bits(next()?);
+        macro_rules! read {
+            ($x:expr) => {
+                $x = next()? as _
+            };
+        }
+        recipe_numbers!(g, read);
+        let (&count, mut rest) = rest.split_first()?;
+        if count > 32 || g.targets.NumRenderTargets > 8 { return None; }
+        let mut elements = Vec::new();
+        for _ in 0..count {
+            let (&len, after) = rest.split_first()?;
+            let (name, after) = after.split_at_checked(usize::from(len))?;
+            let (numbers, after) = after.split_first_chunk::<24>()?;
+            rest = after;
+            let mut v = [0u32; 6];
+            for (v, b) in v.iter_mut().zip(numbers.chunks_exact(4)) {
+                *v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            elements.push((CString::new(name).ok()?, v));
+        }
+        g.names = elements.iter().map(|e| e.0.clone()).collect();
+        g.inputs = g
+            .names
+            .iter()
+            .zip(&elements)
+            .map(|(name, (_, v))| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                SemanticIndex: v[0],
+                Format: DXGI_FORMAT(v[1] as i32),
+                InputSlot: v[2],
+                AlignedByteOffset: v[3],
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION(v[4] as i32),
+                InstanceDataStepRate: v[5],
+            })
+            .collect();
+        if !rest.is_empty() { return None; }
+        let mut canonical = Vec::new();
+        g.encode_recipe(&mut canonical)?;
+        (canonical == bytes).then_some(g)
+    }
+}
+

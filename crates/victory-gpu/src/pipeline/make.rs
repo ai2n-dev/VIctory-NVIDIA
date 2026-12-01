@@ -45,6 +45,7 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     key: String,
     used: AtomicBool,
+    recorded: AtomicBool,
     /// Reserved or spent lifetime wait in the optional bounded policy.
     wait_us: AtomicU64,
 }
@@ -118,8 +119,13 @@ impl Pending {
             lost: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            recorded: AtomicBool::new(false),
             wait_us: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn recipe(&self) -> Option<super::known::Capture> {
+        super::known::Capture::new(&self.shaders, self.graphics.as_deref())
     }
 
     fn make(&self) {
@@ -206,6 +212,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::AcqRel) {
         super::library::note_used(&p.key);
         super::library::request_save();
+    }
+    if !p.recorded.load(Ordering::Relaxed) && super::known::record(p) {
+        p.recorded.store(true, Ordering::Relaxed);
     }
     if p.made.get().is_none() {
         start(p, true);
