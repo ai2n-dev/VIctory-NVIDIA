@@ -423,7 +423,43 @@ impl View {
 /// shortcut: views without a resource object (constant buffers, memory
 /// views, samplers) are kept for the run; they are bounded by the title's
 /// memory and sampler states.
+#[cfg(windows)]
+struct RetiredViews {
+    entries: std::collections::VecDeque<(u32, u32)>,
+    count: u64,
+}
+
+#[cfg(windows)]
+impl RetiredViews {
+    const LIMIT: usize = 1 << 16;
+
+    const fn new() -> Self {
+        Self { entries: std::collections::VecDeque::new(), count: 0 }
+    }
+
+    fn push(&mut self, entry: (u32, u32)) {
+        if self.entries.len() == Self::LIMIT {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+        self.count += 1;
+    }
+
+    /// None means the reader has missed entries and must perform a full scan.
+    fn since(&self, seen: u64) -> (Option<Vec<(u32, u32)>>, u64) {
+        let Some(n) = self.count.checked_sub(seen) else {
+            return (None, self.count);
+        };
+        if n > self.entries.len() as u64 {
+            return (None, self.count);
+        }
+        (Some(self.entries.iter().skip(self.entries.len() - n as usize).copied().collect()), self.count)
+    }
+}
+
 struct Views {
+    #[cfg(windows)]
+    retired: RetiredViews,
     /// Each entry's view, indexed parallel to `gens`.
     views: Vec<View>,
     /// Tightly packed generations (4 bytes each) for cache-dense stale checks.
@@ -438,6 +474,8 @@ struct Views {
 // it. As a mutex it made the title's five recording threads take turns
 // (6,600 context switches a second each, PIX timing capture, 2026-11-25).
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+    #[cfg(windows)]
+    retired: RetiredViews::new(),
     views: Vec::new(),
     gens: Vec::new(),
     index: std::collections::BTreeMap::new(),
@@ -498,7 +536,7 @@ pub(crate) fn forget(resource: usize) {
         return;
     };
     #[cfg(windows)]
-    host::bindless_viewed_changed();
+    let before = views.retired.count;
     for i in entries {
         let view = views.views[i as usize].clone();
         let generation = views.gens[i as usize];
@@ -509,10 +547,40 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         views.gens[i as usize] = generation.wrapping_add(1).max(1);
+        #[cfg(windows)]
+        views.retired.push((i, generation));
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    // Publish after the generations and journal have changed. A reader of
+    // the epoch can then obtain all invalidations under the registry lock.
+    #[cfg(windows)]
+    if views.retired.count != before {
+        host::bindless_viewed_changed();
+    }
+}
+
+/// Exact retired (view id, generation) pairs since a heap's journal cursor.
+/// The registry is read-only here and never acquires a host heap lock.
+#[cfg(windows)]
+pub(super) fn retired_since(seen: u64) -> (Option<Vec<(u32, u32)>>, u64) {
+    VIEWS.read().unwrap_or_else(|e| e.into_inner()).retired.since(seen)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn retired_view_journal_reports_overflow_and_keeps_exact_generations() {
+    let mut journal = RetiredViews::new();
+    journal.push((7, 1));
+    journal.push((7, 2));
+    assert_eq!(journal.since(1), (Some(vec![(7, 2)]), 2));
+    for i in 0..RetiredViews::LIMIT {
+        journal.push((i as u32, 3));
+    }
+    assert_eq!(journal.since(0), (None, journal.count));
+    assert_eq!(journal.since(journal.count), (Some(vec![]), journal.count));
+    assert_eq!(journal.since(journal.count + 1), (None, journal.count));
 }
 
 /// Of `entries` (slot, (view entry, generation)), those whose view went
