@@ -339,6 +339,70 @@ pub(crate) fn family(format: u32) -> u32 {
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
+/// Whether `format` is a resource-level DXGI `_TYPELESS` format (not a valid
+/// RTV, DSV, resolve, or concrete placed-footprint view format).
+pub(crate) fn is_typeless(format: u32) -> bool {
+    matches!(
+        format,
+        1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90
+            | 92 | 94 | 97
+    )
+}
+
+/// Whether two host DXGI formats belong to the same copy-compatible family.
+pub(crate) fn formats_copy_compatible(a: u32, b: u32) -> bool {
+    a != 0 && b != 0 && (a == b || family(a) == family(b))
+}
+
+/// Concrete `PLACED_SUBRESOURCE_FOOTPRINT` format when copying to/from `tex_format`
+/// and the caller supplies `footprint_format` (handling typeless and depth/stencil).
+pub(crate) fn footprint_format_for(tex_format: u32, footprint_format: u32, plane: u32) -> Option<u32> {
+    if !formats_copy_compatible(tex_format, footprint_format) {
+        return None;
+    }
+    let resolved = match tex_format {
+        19 | 20 => {
+            if plane == 0 {
+                21
+            } else {
+                22
+            }
+        }
+        44 | 45 => {
+            if plane == 0 {
+                46
+            } else {
+                47
+            }
+        }
+        39 | 40 => 41,
+        53 | 55 => 56,
+        _ if is_typeless(footprint_format) => match footprint_format {
+            1 => 2,
+            5 => 6,
+            9 => 10,
+            15 => 16,
+            23 => 24,
+            27 => 28,
+            33 => 35,
+            48 => 49,
+            60 => 61,
+            70 => 71,
+            73 => 74,
+            76 => 77,
+            79 => 80,
+            82 => 83,
+            90 => 87,
+            92 => 88,
+            94 => 95,
+            97 => 98,
+            other => other,
+        },
+        _ => footprint_format,
+    };
+    (!is_typeless(resolved)).then_some(resolved)
+}
+
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.

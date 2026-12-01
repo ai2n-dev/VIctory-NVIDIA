@@ -702,6 +702,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 || td.DepthOrArraySize != fd.DepthOrArraySize
                 || td.MipLevels != fd.MipLevels
                 || td.SampleDesc.Count != fd.SampleDesc.Count
+                || td.SampleDesc.Quality != fd.SampleDesc.Quality
+                || !crate::resource::formats_copy_compatible(
+                    td.Format.0 as u32,
+                    fd.Format.0 as u32,
+                )
             {
                 tracing::debug!("skipped incompatible CopyResource");
                 return;
@@ -741,9 +746,11 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
-/// Subresource count of a host D3D12 texture description (no plane multiplier needed: host copies are single-plane or standard).
+/// `(mips, slices, planes, total_subresources)` of a host D3D12 texture description.
 #[cfg(windows)]
-fn texture_subresources(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u32 {
+fn texture_subresource_layout(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+) -> (u32, u32, u32, u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let mips = u32::from(desc.MipLevels.max(1));
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -751,7 +758,107 @@ fn texture_subresources(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOU
     } else {
         u32::from(desc.DepthOrArraySize.max(1))
     };
-    mips.saturating_mul(slices)
+    let planes = if matches!(desc.Format.0, 19 | 20 | 44 | 45) {
+        2
+    } else {
+        1
+    };
+    let total = mips.saturating_mul(slices).saturating_mul(planes);
+    (mips, slices, planes, total)
+}
+
+/// Subresource count of a host D3D12 texture description.
+#[cfg(all(windows, test))]
+fn texture_subresources(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u32 {
+    texture_subresource_layout(desc).3
+}
+
+/// `(mip_dims, plane_slice)` for `subresource`, or `None` if `subresource` is out of range
+/// or `desc` is a buffer.
+#[cfg(windows)]
+fn subresource_info(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    subresource: u32,
+) -> Option<([u32; 3], u32)> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    };
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return None;
+    }
+    let (mips, slices, _planes, total) = texture_subresource_layout(desc);
+    if subresource >= total {
+        return None;
+    }
+    let mip = subresource % mips;
+    let plane = subresource / (mips * slices);
+    let w = u32::try_from((desc.Width >> mip).max(1)).ok()?;
+    let h = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+        1
+    } else {
+        (desc.Height >> mip).max(1)
+    };
+    let d = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        (u32::from(desc.DepthOrArraySize) >> mip).max(1)
+    } else {
+        1
+    };
+    Some(([w, h, d], plane))
+}
+
+/// Validates source box, destination bounds, and block-compression alignment
+/// for `CopyTextureRegion`, returning `[copy_w, copy_h, copy_d]`.
+#[cfg(windows)]
+fn validate_copy_box_and_bounds(
+    dst_bounds: [u32; 3],
+    dst_origin: [u32; 3],
+    src_bounds: [u32; 3],
+    source_box: Option<&[u32; 6]>,
+    block: u64,
+    dst_is_footprint: bool,
+) -> Option<[u32; 3]> {
+    let b = u32::try_from(block.max(1)).ok()?;
+    let extent = if let Some(&[l, t, f, r, bb, bk]) = source_box {
+        if l >= r
+            || t >= bb
+            || f >= bk
+            || r > src_bounds[0]
+            || bb > src_bounds[1]
+            || bk > src_bounds[2]
+        {
+            return None;
+        }
+        if b > 1
+            && (!l.is_multiple_of(b)
+                || !t.is_multiple_of(b)
+                || (!r.is_multiple_of(b) && r != src_bounds[0])
+                || (!bb.is_multiple_of(b) && bb != src_bounds[1]))
+        {
+            return None;
+        }
+        [r - l, bb - t, bk - f]
+    } else {
+        src_bounds
+    };
+    let dst_end_x = dst_origin[0].checked_add(extent[0])?;
+    let dst_end_y = dst_origin[1].checked_add(extent[1])?;
+    let dst_end_z = dst_origin[2].checked_add(extent[2])?;
+    if dst_end_x > dst_bounds[0] || dst_end_y > dst_bounds[1] || dst_end_z > dst_bounds[2] {
+        return None;
+    }
+    if b > 1 {
+        if !dst_origin[0].is_multiple_of(b) || !dst_origin[1].is_multiple_of(b) {
+            return None;
+        }
+        if !dst_is_footprint
+            && ((!dst_end_x.is_multiple_of(b) && dst_end_x != dst_bounds[0])
+                || (!dst_end_y.is_multiple_of(b) && dst_end_y != dst_bounds[1]))
+        {
+            return None;
+        }
+    }
+    Some(extent)
 }
 
 /// Size of the source box, or of the selected mip/array/plane subresource
@@ -855,18 +962,39 @@ extern "system" fn copy_texture_region(
             if total == 0 || lines == 0 || row_bytes == 0 {
                 return;
             }
-            // For a subresource location the first DWORD of the footprint union is its index.
-            let Some([width, height, depth]) = readback_extent(
-                host,
-                from_tex,
-                src.footprint.offset as u32,
-                // SAFETY: the optional source box is read during this call.
-                unsafe { source_box.as_ref() },
+            // SAFETY: live texture.
+            let from_desc = unsafe { from_tex.GetDesc() };
+            if from_desc.SampleDesc.Count > 1 {
+                return;
+            }
+            let src_sub = src.footprint.offset as u32;
+            let Some((src_bounds, src_plane)) = subresource_info(&from_desc, src_sub) else {
+                return;
+            };
+            let Some(resolved_format) = crate::resource::footprint_format_for(
+                from_desc.Format.0 as u32,
+                host_format,
+                src_plane,
             ) else {
                 return;
             };
+            // SAFETY: the optional source box is read during this call.
+            let box_ref = unsafe { source_box.as_ref() };
             let footprint = dst.footprint;
             let Some((element, block)) = crate::resource::element(footprint.format) else {
+                return;
+            };
+            let Some([width, height, depth]) = validate_copy_box_and_bounds(
+                [footprint.width, footprint.height, footprint.depth],
+                [x, y, z],
+                src_bounds,
+                box_ref,
+                block,
+                true,
+            ) else {
+                return;
+            };
+            let Some(_) = readback_extent(host, from_tex, src_sub, box_ref) else {
                 return;
             };
             // A BC mip's reported extent can include its final partial block.
@@ -922,7 +1050,7 @@ extern "system" fn copy_texture_region(
             let mut to_location = dst;
             to_location.resource = buffer.as_raw().cast_const().cast();
             to_location.footprint.offset = 0;
-            to_location.footprint.format = host_format;
+            to_location.footprint.format = resolved_format;
             to_location.footprint.row_pitch = host_pitch;
             let mut from_location = src;
             from_location.resource = from_tex.as_raw().cast_const().cast();
@@ -970,22 +1098,30 @@ extern "system" fn copy_texture_region(
             }
             return;
         }
+        if dst.kind == FOOTPRINT {
+            return;
+        }
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             return;
         };
         // SAFETY: live destination texture.
         let to_desc = unsafe { to.GetDesc() };
-        let to_subs = texture_subresources(&to_desc);
-        if dst.kind != FOOTPRINT && (dst.footprint.offset as u32) >= to_subs {
+        if to_desc.SampleDesc.Count > 1 {
             return;
         }
-        // Validate non-empty source box when provided.
-        if !source_box.is_null() {
-            // SAFETY: title passed optional source box.
-            let [l, t, f, r, b, bk] = unsafe { *source_box };
-            if r <= l || b <= t || bk <= f {
-                return;
-            }
+        let Some((dst_bounds, dst_plane)) =
+            subresource_info(&to_desc, dst.footprint.offset as u32)
+        else {
+            return;
+        };
+        let Some((_, dst_block)) = crate::resource::element(to_desc.Format.0 as u32) else {
+            return;
+        };
+        // SAFETY: title passed optional source box.
+        let box_ref = unsafe { source_box.as_ref() };
+        // shortcut: as in `copy_resource`.
+        if crate::resource::skipped_mips(dst.resource) > 0 {
+            return;
         }
         let mut from = src;
         let _upload; // keeps the source alive while this call records it
@@ -1007,6 +1143,29 @@ extern "system" fn copy_texture_region(
             let host_format = crate::resource::pc_format(src.footprint.format);
             if crate::resource::element(host_format)
                 != crate::resource::element(src.footprint.format)
+            {
+                return;
+            }
+            let Some(resolved_format) = crate::resource::footprint_format_for(
+                to_desc.Format.0 as u32,
+                host_format,
+                dst_plane,
+            ) else {
+                return;
+            };
+            if validate_copy_box_and_bounds(
+                dst_bounds,
+                [x, y, z],
+                [
+                    src.footprint.width,
+                    src.footprint.height,
+                    src.footprint.depth,
+                ],
+                box_ref,
+                dst_block,
+                false,
+            )
+            .is_none()
             {
                 return;
             }
@@ -1063,7 +1222,7 @@ extern "system" fn copy_texture_region(
             }
             from.resource = buffer.as_raw().cast_const().cast();
             from.footprint.offset = at;
-            from.footprint.format = host_format;
+            from.footprint.format = resolved_format;
             from.footprint.row_pitch = host_pitch;
             #[cfg(feature = "diagnostics")]
             {
@@ -1077,11 +1236,33 @@ extern "system" fn copy_texture_region(
             };
             // SAFETY: live source texture.
             let from_desc = unsafe { texture.GetDesc() };
-            if (src.footprint.offset as u32) >= texture_subresources(&from_desc) {
+            if from_desc.SampleDesc.Count > 1 {
+                return;
+            }
+            let Some((src_bounds, _src_plane)) =
+                subresource_info(&from_desc, src.footprint.offset as u32)
+            else {
+                return;
+            };
+            if !crate::resource::formats_copy_compatible(
+                to_desc.Format.0 as u32,
+                from_desc.Format.0 as u32,
+            ) {
+                return;
+            }
+            if validate_copy_box_and_bounds(
+                dst_bounds,
+                [x, y, z],
+                src_bounds,
+                box_ref,
+                dst_block,
+                false,
+            )
+            .is_none()
+            {
                 return;
             }
             if to.as_raw() == texture.as_raw()
-                && dst.kind != FOOTPRINT
                 && (dst.footprint.offset as u32) == (src.footprint.offset as u32)
             {
                 return;
@@ -1094,10 +1275,6 @@ extern "system" fn copy_texture_region(
             }
             ensure_state(list, src.resource, COPY_SOURCE);
             from.resource = texture.as_raw().cast_const().cast();
-        }
-        // shortcut: as in `copy_resource`.
-        if crate::resource::skipped_mips(dst.resource) > 0 {
-            return;
         }
         ensure_state(list, dst.resource, COPY_DEST);
         crate::texture::host_written(dst.resource);
@@ -1177,10 +1354,33 @@ extern "system" fn resolve(
     {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOLVE_MODE_AVERAGE,
+            ID3D12GraphicsCommandList1,
         };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         use windows::core::Interface;
+        // SAFETY: live D3D12 textures.
+        let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+        if a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || b.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || b.SampleDesc.Count <= 1
+            || a.SampleDesc.Count != 1
+        {
+            return;
+        }
+        let (Some((dst_dims, _)), Some((src_dims, _))) =
+            (subresource_info(&a, dst_sub), subresource_info(&b, src_sub))
+        else {
+            return;
+        };
+        let fmt = crate::resource::pc_format(format);
+        if fmt == 0
+            || crate::resource::is_typeless(fmt)
+            || !crate::resource::formats_copy_compatible(fmt, a.Format.0 as u32)
+            || !crate::resource::formats_copy_compatible(fmt, b.Format.0 as u32)
+        {
+            return;
+        }
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         ensure_state(list, dst, RESOLVE_DEST);
@@ -1188,14 +1388,10 @@ extern "system" fn resolve(
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
+        let format = DXGI_FORMAT(fmt as i32);
+        // SAFETY: an open list and live textures; subresources, sample counts, formats, and region are validated above.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
-            if dst_sub >= texture_subresources(&a) || src_sub >= texture_subresources(&b) {
-                return;
-            }
-            let format = DXGI_FORMAT(crate::resource::pc_format(format) as i32);
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            if (dst_dims[0], dst_dims[1]) == (src_dims[0], src_dims[1]) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
@@ -1203,8 +1399,8 @@ extern "system" fn resolve(
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
+                    right: dst_dims[0].min(src_dims[0]) as i32,
+                    bottom: dst_dims[1].min(src_dims[1]) as i32,
                 };
                 list1.ResolveSubresourceRegion(
                     to,
@@ -1272,6 +1468,9 @@ extern "system" fn clear_rtv(
     }
     #[cfg(windows)]
     {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        };
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
         else {
             return;
@@ -1282,6 +1481,22 @@ extern "system" fn clear_rtv(
         ) else {
             return;
         };
+        // SAFETY: live D3D12 texture.
+        let tex_desc = unsafe { texture.GetDesc() };
+        let tex_fmt = tex_desc.Format.0 as u32;
+        if tex_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            || tex_desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 == 0
+            || tex_fmt == 0
+        {
+            return;
+        }
+        let rtv_desc = record.desc();
+        let view_fmt = rtv_desc.as_ref().map_or(tex_fmt, |d| d.Format.0 as u32);
+        if crate::resource::is_typeless(view_fmt)
+            || !crate::resource::formats_copy_compatible(tex_fmt, view_fmt)
+        {
+            return;
+        }
         // SAFETY: the title passes four floats (null is tolerated).
         let Some(color) = (unsafe { color.as_ref() }) else {
             return;
@@ -1293,7 +1508,7 @@ extern "system" fn clear_rtv(
         };
         const RENDER_TARGET: u32 = 0x4;
         ensure_state(list, record.resource, RENDER_TARGET);
-        let rtv = host.rtv(texture, record.desc().as_ref());
+        let rtv = host.rtv(texture, rtv_desc.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
@@ -1321,7 +1536,10 @@ extern "system" fn clear_dsv(
     }
     #[cfg(windows)]
     {
-        use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_CLEAR_FLAGS, D3D12_RESOURCE_DIMENSION_BUFFER,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        };
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
         else {
             return;
@@ -1332,7 +1550,25 @@ extern "system" fn clear_dsv(
         ) else {
             return;
         };
-        if flags & 3 == 0 {
+        // SAFETY: live D3D12 texture.
+        let tex_desc = unsafe { texture.GetDesc() };
+        let tex_fmt = tex_desc.Format.0 as u32;
+        if tex_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            || tex_desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 == 0
+            || tex_fmt == 0
+        {
+            return;
+        }
+        let dsv_desc = record.depth_desc();
+        let view_fmt = dsv_desc.as_ref().map_or(tex_fmt, |d| d.Format.0 as u32);
+        if !matches!(view_fmt, 20 | 40 | 45 | 55)
+            || !crate::resource::formats_copy_compatible(tex_fmt, view_fmt)
+        {
+            return;
+        }
+        let stencil_ok = matches!(view_fmt, 20 | 45);
+        let clear_flags = (flags & 3) & if stencil_ok { 3 } else { 1 };
+        if clear_flags == 0 {
             return;
         }
         let rects_storage = match filter_clear_rects(count, rects) {
@@ -1342,12 +1578,12 @@ extern "system" fn clear_dsv(
         };
         const DEPTH_WRITE: u32 = 0x10;
         ensure_state(list, record.resource, DEPTH_WRITE);
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        let dsv = host.dsv(texture, dsv_desc.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list.ClearDepthStencilView(
                 dsv,
-                D3D12_CLEAR_FLAGS(flags as i32 & 3),
+                D3D12_CLEAR_FLAGS(clear_flags as i32),
                 depth,
                 stencil,
                 rects_storage.as_deref(),
@@ -2375,6 +2611,137 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_box_validation_enforces_mip_bounds_and_bc_alignment() {
+        assert_eq!(
+            validate_copy_box_and_bounds([64, 64, 1], [0, 0, 0], [32, 32, 1], None, 1, false),
+            Some([32, 32, 1])
+        );
+        // Oversized destination extent or overflow is rejected before CopyTextureRegion.
+        assert_eq!(
+            validate_copy_box_and_bounds([32, 32, 1], [16, 0, 0], [32, 32, 1], None, 1, false),
+            None
+        );
+        assert_eq!(
+            validate_copy_box_and_bounds(
+                [64, 64, 1],
+                [u32::MAX, 0, 0],
+                [4, 4, 1],
+                None,
+                1,
+                false
+            ),
+            None
+        );
+        // Empty, inverted, or out-of-source box is rejected.
+        assert_eq!(
+            validate_copy_box_and_bounds(
+                [64, 64, 1],
+                [0, 0, 0],
+                [32, 32, 1],
+                Some(&[16, 0, 0, 16, 16, 1]),
+                1,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            validate_copy_box_and_bounds(
+                [64, 64, 1],
+                [0, 0, 0],
+                [32, 32, 1],
+                Some(&[0, 0, 0, 48, 16, 1]),
+                1,
+                false
+            ),
+            None
+        );
+        // Block-compressed formats require 4-texel block alignment unless hitting the mip tail.
+        assert_eq!(
+            validate_copy_box_and_bounds(
+                [64, 64, 1],
+                [2, 0, 0],
+                [32, 32, 1],
+                Some(&[0, 0, 0, 16, 16, 1]),
+                4,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            validate_copy_box_and_bounds(
+                [64, 64, 1],
+                [0, 0, 0],
+                [32, 32, 1],
+                Some(&[2, 0, 0, 16, 16, 1]),
+                4,
+                false
+            ),
+            None
+        );
+        // Partial tail mip (2x2) fits into 4x4 padded placed footprint on readback.
+        assert_eq!(
+            validate_copy_box_and_bounds([4, 4, 1], [0, 0, 0], [2, 2, 1], None, 4, true),
+            Some([2, 2, 1])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn subresource_info_and_copy_format_compatibility() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+        let tex2d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 32,
+            DepthOrArraySize: 2,
+            MipLevels: 3,
+            Format: DXGI_FORMAT(45), // D24_UNORM_S8_UINT -> 2 planes
+            ..Default::default()
+        };
+        assert_eq!(texture_subresources(&tex2d), 12);
+        // Plane 0, slice 0, mip 1 -> 32x16x1
+        assert_eq!(subresource_info(&tex2d, 1), Some(([32, 16, 1], 0)));
+        // Plane 1 (stencil), slice 1, mip 2 -> 16x8x1
+        assert_eq!(subresource_info(&tex2d, 11), Some(([16, 8, 1], 1)));
+        assert_eq!(subresource_info(&tex2d, 12), None);
+
+        let tex3d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: 16,
+            Height: 8,
+            DepthOrArraySize: 4,
+            MipLevels: 3,
+            Format: DXGI_FORMAT(28),
+            ..Default::default()
+        };
+        assert_eq!(subresource_info(&tex3d, 2), Some(([4, 2, 1], 0)));
+        assert_eq!(subresource_info(&tex3d, 3), None);
+
+        let buf = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            ..Default::default()
+        };
+        assert_eq!(subresource_info(&buf, 0), None);
+
+        assert!(crate::resource::formats_copy_compatible(28, 29));
+        assert!(!crate::resource::formats_copy_compatible(28, 87));
+        assert!(!crate::resource::formats_copy_compatible(28, 115));
+        assert!(!crate::resource::formats_copy_compatible(0, 28));
+        assert_eq!(crate::resource::footprint_format_for(45, 45, 0), Some(46));
+        assert_eq!(crate::resource::footprint_format_for(45, 45, 1), Some(47));
+        assert_eq!(crate::resource::footprint_format_for(27, 27, 0), Some(28));
+        assert_eq!(crate::resource::footprint_format_for(40, 41, 0), Some(41));
+        assert_eq!(crate::resource::footprint_format_for(28, 41, 0), None);
     }
 
 }

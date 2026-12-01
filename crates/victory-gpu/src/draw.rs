@@ -735,10 +735,41 @@ impl State {
         // Valid snapshots have at most eight RTVs. Keep the resolved resources
         // alongside their keys, without a heap allocation or another lookup.
         let mut resolved = [None; 8];
+        let mut primary: Option<(u64, u32, u32, u32)> = None;
         for record in &targets {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 continue;
             };
+            // SAFETY: live D3D12 texture.
+            let tex_desc = unsafe { texture.GetDesc() };
+            let tex_fmt = tex_desc.Format.0 as u32;
+            if tex_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                || tex_desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 == 0
+                || tex_fmt == 0
+            {
+                continue;
+            }
+            let view_words = record.rtv_words();
+            let view_fmt = view_words.map_or(tex_fmt, |w| w[0]);
+            if crate::resource::is_typeless(view_fmt)
+                || !crate::resource::formats_copy_compatible(tex_fmt, view_fmt)
+            {
+                continue;
+            }
+            let mip = match view_words {
+                Some(w) if matches!(w[1], 2..=5 | 8) => w[2],
+                _ => 0,
+            };
+            let mip_w = (tex_desc.Width >> mip).max(1);
+            let mip_h = (tex_desc.Height >> mip).max(1);
+            let spec = (mip_w, mip_h, tex_desc.SampleDesc.Count, tex_desc.SampleDesc.Quality);
+            if let Some(first) = primary {
+                if first != spec {
+                    continue;
+                }
+            } else {
+                primary = Some(spec);
+            }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -746,23 +777,54 @@ impl State {
             self.fixed.candidate_views.rtvs.push(BoundTargetKey {
                 title_resource: record.resource as usize,
                 host_resource: texture.as_raw() as usize,
-                view_words: record.rtv_words(),
+                view_words,
             });
         }
         self.depth = 0;
         let resolved_depth = depth.and_then(|record| {
-            crate::resource::host_resource(record.resource)
+            let texture = crate::resource::host_resource(record.resource)?;
+            // SAFETY: live D3D12 texture.
+            let tex_desc = unsafe { texture.GetDesc() };
+            let tex_fmt = tex_desc.Format.0 as u32;
+            if tex_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                || tex_desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 == 0
+                || tex_fmt == 0
+            {
+                return None;
+            }
+            let view_words = record.dsv_words();
+            let view_fmt = view_words.map_or(tex_fmt, |w| w[0]);
+            if !matches!(view_fmt, 20 | 40 | 45 | 55)
+                || !crate::resource::formats_copy_compatible(tex_fmt, view_fmt)
+            {
+                return None;
+            }
+            if let Some((rtv_w, rtv_h, rtv_samples, rtv_quality)) = primary {
+                let mip = match view_words {
+                    Some(w) if matches!(w[1], 1..=4) => w[3],
+                    _ => 0,
+                };
+                let dsv_w = (tex_desc.Width >> mip).max(1);
+                let dsv_h = (tex_desc.Height >> mip).max(1);
+                if tex_desc.SampleDesc.Count != rtv_samples
+                    || tex_desc.SampleDesc.Quality != rtv_quality
+                    || dsv_w < rtv_w
+                    || dsv_h < rtv_h
+                {
+                    return None;
+                }
+            }
+            Some((record.resource, texture, view_words))
         });
-        if let Some(record) = depth
-            && let Some(texture) = resolved_depth
-        {
-            self.depth = record.resource as usize;
+        let resolved_depth_tex = resolved_depth.as_ref().map(|&(_, texture, _)| texture);
+        if let Some((title_res, texture, view_words)) = resolved_depth {
+            self.depth = title_res as usize;
             #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(record.resource);
+            crate::capture::note_target(title_res);
             self.fixed.candidate_views.dsv = Some(BoundTargetKey {
-                title_resource: record.resource as usize,
+                title_resource: title_res as usize,
                 host_resource: texture.as_raw() as usize,
-                view_words: record.dsv_words(),
+                view_words,
             });
         }
         if bind_cache_enabled()
@@ -789,7 +851,7 @@ impl State {
                 .and_then(crate::descriptor::RtvRecord::words_as);
             rtvs.push(host.rtv(texture, desc.as_ref()));
         }
-        let dsv = resolved_depth.map(|texture| {
+        let dsv = resolved_depth_tex.map(|texture| {
             let desc = self
                 .fixed
                 .candidate_views
@@ -1034,12 +1096,22 @@ impl State {
         }
         if indexed {
             let v = self.index;
+            let align = match v.format {
+                42 => 4u64,
+                57 => 2u64,
+                0 if v.size == 0 => 1u64,
+                _ => return no("invalid index buffer format"),
+            };
             let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
                 return no("no index buffer");
             };
+            let gpu = shadow.gpu(v.address);
+            if v.size > 0 && !gpu.is_multiple_of(align) {
+                return no("unaligned index buffer");
+            }
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
+                BufferLocation: gpu,
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };

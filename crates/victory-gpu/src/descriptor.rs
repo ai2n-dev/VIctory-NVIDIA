@@ -291,21 +291,42 @@ impl RtvRecord {
     /// resources without an explicit view description).
     #[cfg(windows)]
     fn resolved_words(&self, dimension: u32) -> Option<[u32; 6]> {
-        let mut words = if self.described != 0 {
-            self.desc
+        if self.described != 0 {
+            let mut words = self.desc;
+            words[0] = crate::resource::target_format(words[0]);
+            return Some(words);
+        }
+        let fmt = crate::resource::target_format(crate::resource::view_format(self.resource)?);
+        let host = crate::resource::host_resource(self.resource)?;
+        // SAFETY: live host resource.
+        let desc = unsafe { host.GetDesc() };
+        let msaa = desc.SampleDesc.Count > 1;
+        let is_depth = dimension == 3;
+        let words = if is_depth {
+            if msaa {
+                if desc.DepthOrArraySize > 1 {
+                    [fmt, 6, 0, 0, u32::from(desc.DepthOrArraySize), 0]
+                } else {
+                    [fmt, 5, 0, 0, 0, 0]
+                }
+            } else if desc.DepthOrArraySize > 1 {
+                [fmt, 4, 0, 0, 0, u32::from(desc.DepthOrArraySize)]
+            } else {
+                [fmt, 3, 0, 0, 0, 0]
+            }
+        } else if msaa {
+            if desc.DepthOrArraySize > 1 {
+                [fmt, 7, 0, u32::from(desc.DepthOrArraySize), 0, 0]
+            } else {
+                [fmt, 6, 0, 0, 0, 0]
+            }
+        } else if desc.Dimension.0 == 4 {
+            [fmt, 8, 0, 0, u32::from(desc.DepthOrArraySize), 0]
+        } else if desc.DepthOrArraySize > 1 {
+            [fmt, 5, 0, 0, u32::from(desc.DepthOrArraySize), 0]
         } else {
-            [
-                crate::resource::view_format(self.resource)?,
-                dimension,
-                0,
-                0,
-                0,
-                0,
-            ]
+            [fmt, 4, 0, 0, 0, 0]
         };
-        // Render target and depth views: a packed 16-bit target may be
-        // R8G8B8A8_UNORM on this GPU (`resource::target_format`).
-        words[0] = crate::resource::target_format(words[0]);
         Some(words)
     }
 
