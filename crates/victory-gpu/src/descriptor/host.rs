@@ -7,7 +7,7 @@
 //! `ResourceDescriptorHeap[]` draw or dispatch materializes and refreshes
 //! deferred buffer, constant-buffer, and placed-texture slots.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1094,6 +1094,58 @@ struct SlotUse {
 const RECHECK_FRAMES: u64 = 15;
 /// ... and at most this many of them per frame.
 const RECHECKS: u32 = 32;
+
+/// The queue is a schedule, not a second source of texture identity.
+/// Rewrites, eviction and a new upload can leave obsolete queue entries.
+fn take_due_rechecks<T>(
+    queue: &mut VecDeque<(u64, usize)>,
+    uploaded: &HashMap<usize, (T, u64)>,
+    frame: u64,
+    interval: u64,
+    limit: usize,
+) -> Vec<(u64, usize)> {
+    let mut due = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some(&(last, texture)) = queue.front() {
+        if !uploaded.get(&texture).is_some_and(|(_, stamp)| *stamp == last) {
+            queue.pop_front();
+            continue;
+        }
+        if due.len() == limit || last.saturating_add(interval) > frame {
+            break;
+        }
+        queue.pop_front();
+        if seen.insert(texture) {
+            due.push((last, texture));
+        }
+    }
+    due
+}
+
+fn recheck_interval(mode: crate::resource::Textures) -> u64 {
+    if mode == crate::resource::Textures::Always { 1 } else { RECHECK_FRAMES }
+}
+
+impl Bindless {
+    fn remaining_rechecks(&self, frame: u64) -> usize {
+        let used = if self.rechecks.0 == frame { self.rechecks.1 } else { 0 };
+        RECHECKS.saturating_sub(used) as usize
+    }
+
+    fn next_recheck_at(&self, frame: u64, mode: crate::resource::Textures) -> u64 {
+        if mode == crate::resource::Textures::Keep {
+            return u64::MAX;
+        }
+        let next = self.recheck.front().map_or(u64::MAX, |&(last, _)| {
+            last.saturating_add(recheck_interval(mode))
+        });
+        if mode != crate::resource::Textures::Always && self.remaining_rechecks(frame) == 0 {
+            next.max(frame.saturating_add(1))
+        } else {
+            next
+        }
+    }
+}
 
 /// Bumped when views go stale (a resource was released): their views'
 /// generations are checked, all at once, at the next submission.
@@ -2531,7 +2583,7 @@ impl HostHeap {
         // Asked before taking the heap's lock: the placed textures' lock is
         // taken first where both are held.
         let live = evictions.then(crate::resource::placed_live);
-        let (todo, due) = {
+        let (todo, due, periodic) = {
             // The submission may hold the heap's lock for a while: the work
             // waits for a later draw rather than this one waiting.
             let mut b = match self.bindless.try_lock() {
@@ -2575,25 +2627,23 @@ impl HostHeap {
                     }
                 }
             }
-            let always = crate::resource::textures() == crate::resource::Textures::Always;
-            let rechecks = due.len() + RECHECKS as usize;
-            while (due.len() < rechecks && (b.rechecks.0 != frame || b.rechecks.1 < RECHECKS)
-                || always)
-                && let Some(&(f, t)) = b.recheck.front()
-                && f + if always { 1 } else { RECHECK_FRAMES } <= frame
-            {
-                b.recheck.pop_front();
-                due.push(t as crate::object::This);
-            }
-            self.recheck_at.store(
-                b.recheck.front().map_or(u64::MAX, |&(f, _)| f + RECHECK_FRAMES),
-                Ordering::Release,
+            let mode = crate::resource::textures();
+            let limit = if mode == crate::resource::Textures::Always {
+                usize::MAX
+            } else if mode == crate::resource::Textures::Keep {
+                0
+            } else {
+                b.remaining_rechecks(frame)
+            };
+            let periodic = take_due_rechecks(
+                &mut b.recheck, &b.uploaded, frame, recheck_interval(mode), limit,
             );
+            self.recheck_at.store(b.next_recheck_at(frame, mode), Ordering::Release);
             self.record_hint
                 .store(b.record_pending_len > 0, Ordering::Release);
-            (todo, due)
+            (todo, due, periodic)
         };
-        if todo.is_empty() && due.is_empty() {
+        if todo.is_empty() && due.is_empty() && periodic.is_empty() {
             return;
         }
         let mut stale = Vec::new();
@@ -2623,24 +2673,37 @@ impl HostHeap {
         }
         over.extend(todo.map(|(i, _)| i));
         reached.extend(due);
+        // Many descriptors view the same texture. Prepare it once per batch,
+        // preserving the order of first reach and every explicit rewrite.
+        let mut seen = HashSet::new();
         for texture in reached {
-            // The texture may be evicted meanwhile: a reference keeps it.
-            let Some(_held) = crate::resource::hold_placed(texture) else {
-                continue;
-            };
-            let Some(host_tex) = crate::resource::host_resource(texture) else {
-                continue;
-            };
-            if crate::texture::title_written(host_tex) && self.upload_due(texture, host_tex, frame)
-            {
-                crate::texture::upload_first(texture, host_tex);
-                crate::texture::upload(list, texture, host_tex);
+            if seen.insert(texture as usize) {
+                self.prepare_reached_texture(list, texture, frame);
             }
-            const SHADER_RESOURCE: u32 = 0x40 | 0x80;
-            crate::list::ensure_state(list, texture, SHADER_RESOURCE);
+        }
+        let mut deferred = Vec::new();
+        for (last, texture) in periodic {
+            // A newly reached texture may already have consumed this frame's
+            // quota. Do not lose a still-current periodic entry in that case.
+            if seen.contains(&texture)
+                || !self.prepare_reached_texture(list, texture as crate::object::This, frame)
+            {
+                deferred.push((last, texture));
+            }
         }
         {
             let mut b = self.bindless.lock().unwrap_or_else(|e| e.into_inner());
+            // Restore the original order at the front. Entries that actually
+            // uploaded now have a new stamp and are already scheduled.
+            for (last, texture) in deferred.into_iter().rev() {
+                if b.uploaded.get(&texture).is_some_and(|(_, stamp)| *stamp == last) {
+                    b.recheck.push_front((last, texture));
+                }
+            }
+            self.recheck_at.store(
+                b.next_recheck_at(frame, crate::resource::textures()),
+                Ordering::Release,
+            );
             for (idx, (key, texture)) in learnt {
                 let entry = (key as u32, (key >> 32) as u32);
                 if b.accept_result(idx, Some(entry)) && b.get_placed_slot(idx) == Some(entry) {
@@ -2661,6 +2724,34 @@ impl HostHeap {
         let us = started.elapsed().as_micros() as u64;
         self.budget_spend(1, us);
         crate::host::BINDLESS_US[1].fetch_add(us, Ordering::Relaxed);
+    }
+
+    /// Returns false only when a live title-written texture did not pass
+    /// the upload schedule. Its periodic entry may still need to be retained.
+    fn prepare_reached_texture(
+        &self,
+        list: &crate::host::HostList,
+        texture: crate::object::This,
+        frame: u64,
+    ) -> bool {
+        // The texture may be evicted meanwhile: a reference keeps it.
+        let Some(_held) = crate::resource::hold_placed(texture) else {
+            return true;
+        };
+        let Some(host_tex) = crate::resource::host_resource(texture) else {
+            return true;
+        };
+        let mut complete = true;
+        if crate::texture::title_written(host_tex) {
+            complete = self.upload_due(texture, host_tex, frame);
+            if complete {
+                crate::texture::upload_first(texture, host_tex);
+                crate::texture::upload(list, texture, host_tex);
+            }
+        }
+        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+        crate::list::ensure_state(list, texture, SHADER_RESOURCE);
+        complete
     }
 
     /// The placed texture slot `index` views, made in the slot: `Err` if the
@@ -2717,23 +2808,26 @@ impl HostHeap {
             // Another texture at the object's address.
             Some((h, _)) if h.as_raw() != host.as_raw() => true,
             Some((_, last)) if mode == crate::resource::Textures::Always => frame > *last,
-            Some((_, last)) if frame >= last + RECHECK_FRAMES => {
+            Some((_, last)) if frame >= last.saturating_add(RECHECK_FRAMES) => {
                 if b.rechecks.0 != frame {
                     b.rechecks = (frame, 0);
                 }
-                b.rechecks.1 += 1;
-                b.rechecks.1 <= RECHECKS
+                if b.rechecks.1 < RECHECKS {
+                    b.rechecks.1 += 1;
+                    true
+                } else {
+                    false
+                }
             }
             Some(_) => false,
         };
         if due {
             b.uploaded
                 .insert(texture as usize, (host.clone(), frame));
-            b.recheck.push_back((frame, texture as usize));
-            self.recheck_at.store(
-                b.recheck.front().map_or(u64::MAX, |&(f, _)| f + RECHECK_FRAMES),
-                Ordering::Release,
-            );
+            if mode != crate::resource::Textures::Keep {
+                b.recheck.push_back((frame, texture as usize));
+            }
+            self.recheck_at.store(b.next_recheck_at(frame, mode), Ordering::Release);
         }
         due
     }
@@ -5205,6 +5299,34 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(title_heap), 0);
+    }
+
+    #[test]
+    fn periodic_texture_schedule_discards_obsolete_entries_without_spending_quota() {
+        let mut queue = VecDeque::from([(1, 1), (2, 2), (3, 2), (3, 2), (4, 3)]);
+        let uploaded = HashMap::from([(2, ((), 3)), (3, ((), 4))]);
+        assert_eq!(take_due_rechecks(&mut queue, &uploaded, 20, 15, 1), vec![(3, 2)]);
+        // A newer upload invalidates all old copies of the stamp.
+        let uploaded = HashMap::from([(2, ((), 20)), (3, ((), 4))]);
+        assert_eq!(take_due_rechecks(&mut queue, &uploaded, 20, 15, 1), vec![(4, 3)]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn periodic_texture_schedule_leaves_the_rest_for_the_next_frame() {
+        let mut queue = VecDeque::from([(5, 1), (6, 2), (20, 3)]);
+        let uploaded = HashMap::from([(1, ((), 5)), (2, ((), 6)), (3, ((), 20))]);
+        assert!(take_due_rechecks(&mut queue, &uploaded, 30, 15, 0).is_empty());
+        assert_eq!(take_due_rechecks(&mut queue, &uploaded, 30, 15, 1), vec![(5, 1)]);
+        assert_eq!(take_due_rechecks(&mut queue, &uploaded, 31, 15, 1), vec![(6, 2)]);
+        assert_eq!(queue, VecDeque::from([(20, 3)]));
+        let mut b = Bindless::default();
+        b.recheck = queue;
+        b.rechecks = (40, RECHECKS);
+        assert_eq!(b.next_recheck_at(40, crate::resource::Textures::Always), 21);
+        assert_eq!(b.next_recheck_at(40, crate::resource::Textures::Keep), u64::MAX);
+        assert_eq!(b.remaining_rechecks(40), 0);
+        assert_eq!(b.remaining_rechecks(41), RECHECKS as usize);
     }
 
     /// Placed textures reached through slots upload the first time, then
