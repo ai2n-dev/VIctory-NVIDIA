@@ -58,17 +58,23 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
-/// Exact compute identity: the shader interner retains its Arc for the
-/// process lifetime. A weak entry does not extend a PSO's lifetime.
-/// Only compute pipelines without graphics state participate: never infer
-/// graphics-state equivalence from a shortened diagnostic hash.
-#[derive(Default)]
-struct ComputeJobs {
-    jobs: HashMap<usize, Weak<Pending>>,
+/// Weak interning: the index never extends the lifetime of a pipeline.
+/// A live Pending owns its shader Arcs, so pointer identities cannot be
+/// reused while an indexed job is alive.
+struct Jobs<K> {
+    jobs: HashMap<K, Weak<Pending>>,
 }
 
-impl ComputeJobs {
-    fn get_or_create(&mut self, id: usize, create: impl FnOnce() -> Pending) -> Arc<Pending> {
+impl<K> Default for Jobs<K> {
+    fn default() -> Self {
+        Self { jobs: HashMap::new() }
+    }
+}
+
+type ComputeJobs = Jobs<usize>;
+
+impl<K: Eq + std::hash::Hash> Jobs<K> {
+    fn get_or_create(&mut self, id: K, create: impl FnOnce() -> Pending) -> Arc<Pending> {
         if let Some(p) = self.jobs.get(&id).and_then(Weak::upgrade) {
             if !p.lost.load(Ordering::Acquire) {
                 return p;
@@ -88,6 +94,34 @@ impl ComputeJobs {
     }
 }
 
+/// Exact in-process graphics identity. Equality compares all shader
+/// identities, in order, and the field-wise state bytes (including float
+/// bit patterns and input semantic strings), never just a diagnostic hash.
+#[derive(PartialEq, Eq, Hash)]
+struct GraphicsJobKey {
+    shaders: Vec<usize>,
+    state: Vec<u8>,
+}
+
+impl GraphicsJobKey {
+    fn new(shaders: &[Arc<Shader>], graphics: &GraphicsState) -> Option<Self> {
+        if shaders.is_empty() {
+            return None;
+        }
+        let mut state = Vec::new();
+        graphics.encode_recipe(&mut state)?;
+        Some(Self {
+            shaders: shaders.iter().map(|s| Arc::as_ptr(s) as usize).collect(),
+            state,
+        })
+    }
+}
+
+fn graphics_dedup_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GRAPHICS_PSO_DEDUP").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn shared(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Arc<Pending> {
     if graphics.is_none() {
         if let [s] = shaders.as_slice() {
@@ -99,6 +133,15 @@ pub(crate) fn shared(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsSta
                     .get_or_create(id, || Pending::new(shaders, None));
             }
         }
+    }
+    if graphics_dedup_enabled()
+        && let Some(g) = graphics.as_deref()
+        && let Some(key) = GraphicsJobKey::new(&shaders, g)
+    {
+        static JOBS: OnceLock<Mutex<Jobs<GraphicsJobKey>>> = OnceLock::new();
+        return JOBS.get_or_init(Mutex::default)
+            .lock().unwrap_or_else(|e| e.into_inner())
+            .get_or_create(key, || Pending::new(shaders, graphics));
     }
     Arc::new(Pending::new(shaders, graphics))
 }
@@ -578,6 +621,32 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_jobs_share_only_exact_live_identity() {
+        let shader = super::super::shader("vertex", b"synthetic graphics job identity");
+        let other = super::super::shader("pixel", b"other synthetic graphics job identity");
+        let g = GraphicsState::default();
+        let key = || GraphicsJobKey::new(std::slice::from_ref(&shader), &g).unwrap();
+        let mut jobs = Jobs::default();
+        let a = jobs.get_or_create(key(), || Pending::new(vec![shader.clone()], Some(Box::new(GraphicsState::default()))));
+        let b = jobs.get_or_create(key(), || panic!("duplicate graphics job"));
+        assert!(Arc::ptr_eq(&a, &b));
+        let mut different = GraphicsState::default();
+        different.targets.NumRenderTargets = 1;
+        let c = jobs.get_or_create(GraphicsJobKey::new(std::slice::from_ref(&shader), &different).unwrap(),
+            || Pending::new(vec![shader.clone()], Some(Box::new(different))));
+        assert!(!Arc::ptr_eq(&a, &c));
+        let d = jobs.get_or_create(GraphicsJobKey::new(std::slice::from_ref(&other), &g).unwrap(),
+            || Pending::new(vec![other.clone()], Some(Box::new(GraphicsState::default()))));
+        assert!(!Arc::ptr_eq(&a, &d));
+        a.lost.store(true, Ordering::Release);
+        let replacement = jobs.get_or_create(key(), || Pending::new(vec![shader.clone()], Some(Box::new(GraphicsState::default()))));
+        assert!(!Arc::ptr_eq(&a, &replacement));
+        drop(replacement);
+        assert!(jobs.jobs.get(&key()).unwrap().upgrade().is_none());
+        assert!(GraphicsJobKey::new(&[], &g).is_none());
+    }
 
     #[test]
     fn scene_producers_match_only_known_container_hashes() {
