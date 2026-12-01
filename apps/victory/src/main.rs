@@ -3,6 +3,7 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod build_info;
 mod cache_shaders;
 mod census;
 mod inspect;
@@ -18,7 +19,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "victory",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " OUR ", env!("VICTORY_BUILD_GIT_SHA"), " ", env!("VICTORY_BUILD_SOURCE_STATE")),
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
@@ -28,6 +29,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Identify this executable without loading a title or initializing D3D12.
+    BuildInfo,
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -158,6 +161,7 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     match cli.command {
+        Command::BuildInfo => build_info::print(),
         Command::Inspect {
             file,
             imports,
@@ -192,7 +196,11 @@ fn main() -> Result<()> {
             execute,
             console,
             title_args: _,
-        } => run::run(&exe, unimplemented, strict, execute, console),
+        } => {
+            build_info::print()?;
+            build_info::print_run_settings();
+            run::run(&exe, unimplemented, strict, execute, console)
+        },
         Command::Config => show_config(),
     }
 }
