@@ -536,11 +536,17 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push_str(&l);
         text.push('\n');
     };
-    line(format!(
+    let headline = format!(
         "VIctory: {what} {:#010x} at {}{detail}",
         code as u32,
         locate(at)
-    ));
+    );
+    // Persist a minimal unhandled exception record before stack walking,
+    // which can itself fault or hang on a damaged stack.
+    if to_file {
+        append_to_log(&headline);
+    }
+    line(headline);
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,

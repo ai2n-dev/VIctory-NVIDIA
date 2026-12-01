@@ -108,8 +108,21 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    let crash_path = temp.with_file_name("crashes.log");
+    victory_loader::log_crashes_to(crash_path.clone());
+    // Append once before execution. The PID in each report joins it to this
+    // identity even when several runs share the same save directory.
+    use std::io::Write;
+    match std::fs::OpenOptions::new().create(true).append(true).open(&crash_path)
+        .and_then(|mut f| writeln!(f, "\nVIctory session start unix={} process={}\n{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()), std::process::id(),
+            crate::build_info::identity().unwrap_or("runtime identity unavailable")))
+    {
+        Ok(()) => println!("crash_log      {} (process {})", crash_path.display(), std::process::id()),
+        Err(e) => eprintln!("VIctory: cannot append session identity to {}: {e}", crash_path.display()),
+    }
     victory_loader::report_crashes();
-    victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);

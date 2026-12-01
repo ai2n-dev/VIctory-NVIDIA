@@ -4,7 +4,12 @@
 use std::io::{Read, Write};
 use anyhow::{Context, Result};
 
-pub(crate) fn print() -> Result<()> {
+static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub(crate) fn identity() -> Result<&'static str> {
+    if let Some(identity) = IDENTITY.get() {
+        return Ok(identity);
+    }
     let path = std::env::current_exe().context("locating running victory executable")?;
     let mut file = std::fs::File::open(&path).context("reading victory executable identity")?;
     let mut hasher = blake3::Hasher::new();
@@ -14,17 +19,18 @@ pub(crate) fn print() -> Result<()> {
         if n == 0 { break; }
         hasher.update(&buf[..n]);
     }
-    println!("runtime_build=OUR ai2n-dev/VIctory-NVIDIA");
-    println!("runtime_commit={}", env!("VICTORY_BUILD_GIT_SHA"));
-    println!("runtime_tree={}", env!("VICTORY_BUILD_GIT_TREE"));
-    println!("runtime_branch={}", env!("VICTORY_BUILD_GIT_BRANCH"));
-    println!("runtime_source={}", env!("VICTORY_BUILD_SOURCE_STATE"));
-    println!("runtime_version={}", env!("CARGO_PKG_VERSION"));
-    println!("runtime_profile={} target={} diagnostics={} mimalloc={}",
-        env!("VICTORY_BUILD_PROFILE"), env!("VICTORY_BUILD_TARGET"),
-        cfg!(feature = "diagnostics"), cfg!(feature = "mimalloc"));
-    println!("runtime_exe={}", path.display());
-    println!("runtime_exe_blake3={}", hasher.finalize().to_hex());
+    let identity = format!(
+        "runtime_build=OUR ai2n-dev/VIctory-NVIDIA\nruntime_commit={}\nruntime_tree={}\nruntime_branch={}\nruntime_source={}\nruntime_version={}\nruntime_profile={} target={} diagnostics={} mimalloc={}\nruntime_exe={}\nruntime_exe_blake3={}",
+        env!("VICTORY_BUILD_GIT_SHA"), env!("VICTORY_BUILD_GIT_TREE"),
+        env!("VICTORY_BUILD_GIT_BRANCH"), env!("VICTORY_BUILD_SOURCE_STATE"),
+        env!("CARGO_PKG_VERSION"), env!("VICTORY_BUILD_PROFILE"), env!("VICTORY_BUILD_TARGET"),
+        cfg!(feature = "diagnostics"), cfg!(feature = "mimalloc"), path.display(),
+        hasher.finalize().to_hex());
+    Ok(IDENTITY.get_or_init(|| identity).as_str())
+}
+
+pub(crate) fn print() -> Result<()> {
+    println!("{}", identity()?);
     std::io::stdout().flush()?;
     Ok(())
 }
