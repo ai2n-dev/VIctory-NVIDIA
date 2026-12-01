@@ -2379,6 +2379,20 @@ static READBACK_FREE: Mutex<ReadbackPool<ListReadback>> = Mutex::new(ReadbackPoo
 static READBACK_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Report actual allocation/reuse counts, not estimated FPS.
+fn report_list_readbacks() {
+    let [created, reused, returned] = READBACK_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if created == 0 && reused == 0 && returned == 0 {
+        return;
+    }
+    let (idle, bytes) = {
+        let pool = READBACK_FREE.lock().unwrap_or_else(|e| e.into_inner());
+        (pool.entries.len(), pool.bytes)
+    };
+    tracing::info!(created, reused, returned, idle, idle_mib = bytes as f64 / 1048576.0,
+        "list readback pool since last report");
+}
+
 fn list_readback_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     !cfg!(test) && *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_READBACK_POOL").is_some_and(|v| v == "1"))
@@ -6041,6 +6055,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             tracing::info!("sparse writes since: {}", crate::shadow::sparse_writes_text());
             crate::port_cbv::log(frames);
+            report_list_readbacks();
             #[cfg(feature = "diagnostics")]
             {
                 let [plans, avoided, prefetched, dirty] = crate::card::take_prefetch_stats();
