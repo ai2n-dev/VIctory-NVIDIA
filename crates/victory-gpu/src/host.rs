@@ -4834,7 +4834,8 @@ mod refresh_ranges_tests {
 #[derive(Default)]
 struct Batch {
     refreshes: RefreshRanges<crate::shadow::Shadow>,
-    /// The same of sparse copies.
+    /// The same of sparse copies. Exact dense refreshes can also use this
+    /// grouping, but only under an explicit experimental setting.
     pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize>,
@@ -4857,9 +4858,14 @@ struct Batch {
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
-        if shadow.is_sparse() {
-            // It stands for far more memory than a list reads.
-            self.pieces.push((shadow.clone(), address, end));
+        if shadow.is_sparse() || exact_dense_refresh() {
+            // Keep disjoint ranges instead of widening them to the entire
+            // distance between the lowest and highest referenced addresses.
+            // group_piece_runs retains the original per-root serial order
+            // of updates, pending-write exclusion and normal write watching.
+            if address < end {
+                self.pieces.push((shadow.clone(), address, end));
+            }
             return;
         }
         self.refreshes.add(shadow, address, end);
@@ -5123,6 +5129,14 @@ fn port_guard_plan() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_GUARD_PLAN").is_some_and(|v| v == "1"))
 }
 
+/// Experimental: preserve disjoint dense refresh ranges, as sparse copies
+/// already do. Off by default until same-scene Windows validation. Never
+/// skips a requested byte or changes GPU fences/dispatches.
+fn exact_dense_refresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_DENSE_REFRESH").is_some_and(|v| v == "1"))
+}
+
 type PieceRuns<T> = (Vec<std::ops::Range<usize>>, Vec<(T, usize, usize)>);
 
 fn group_piece_runs<T>(
@@ -5161,6 +5175,31 @@ where
 
 trait RootKeyed {
     fn root_key(&self) -> usize;
+}
+
+#[cfg(test)]
+mod exact_dense_refresh_tests {
+    use super::{RootKeyed, group_piece_runs};
+
+    #[derive(Clone, Copy)]
+    struct Key(usize);
+    impl RootKeyed for Key {
+        fn root_key(&self) -> usize { self.0 }
+    }
+
+    #[test]
+    fn disjoint_reads_do_not_refresh_the_intervening_megabytes() {
+        let (groups, runs) = group_piece_runs(vec![
+            (Key(1), 64 * 1024 * 1024, 64 * 1024 * 1024 + 4096),
+            (Key(2), 0, 4096),
+            (Key(1), 0, 4096),
+            (Key(1), 2048, 8192),
+        ]);
+        assert_eq!(groups, vec![0..2, 2..3]);
+        let got: Vec<_> = runs.iter().map(|(k, a, b)| (k.0, *a, *b)).collect();
+        assert_eq!(got, vec![(1, 0, 8192), (1, 64*1024*1024, 64*1024*1024+4096), (2, 0, 4096)]);
+        assert_eq!(runs.iter().map(|(_, a, b)| b-a).sum::<usize>(), 16384);
+    }
 }
 
 impl RootKeyed for std::sync::Arc<crate::shadow::Shadow> {
