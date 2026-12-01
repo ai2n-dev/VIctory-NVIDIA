@@ -247,6 +247,24 @@ impl Drop for CardState {
     }
 }
 
+/// Collapse touching or overlapping consecutive reports before the final
+/// ordered merge. No untouched bytes are included, even for descending
+/// ranges; non-adjacent reports retain their original order.
+fn push_dirty_run(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    if let Some(last) = ranges.last_mut()
+        && from <= last.1
+        && to >= last.0
+    {
+        last.0 = last.0.min(from);
+        last.1 = last.1.max(to);
+    } else {
+        ranges.push((from, to));
+    }
+}
+
 impl CardState {
     /// Allocates a VRAM card buffer for `size` bytes (must be a multiple of
     /// `PAGE`) if enabled and within VRAM budget.
@@ -312,7 +330,7 @@ impl CardState {
         }
         {
             let mut dirty = self.dirty_up.lock().unwrap_or_else(|e| e.into_inner());
-            dirty.push((from, to));
+            push_dirty_run(&mut dirty, from, to);
         }
         if !self.queued.swap(true, Ordering::AcqRel) {
             self.dirty_queue
@@ -1223,6 +1241,33 @@ fn drop_barriers(barriers: impl IntoIterator<Item = D3D12_RESOURCE_BARRIER>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dirty_run_accumulation_preserves_exact_union() {
+        let mut seed = 0x1234_5678u32;
+        for _ in 0..128 {
+            let mut original = Vec::new();
+            let mut compacted = Vec::new();
+            for _ in 0..256 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let start = (seed >> 16) as usize % 2048;
+                let end = start + (seed as usize % 64) + 1;
+                original.push((start, end));
+                push_dirty_run(&mut compacted, start, end);
+            }
+            merge_byte_ranges(&mut original);
+            merge_byte_ranges(&mut compacted);
+            assert_eq!(original, compacted);
+        }
+        let mut runs = Vec::new();
+        for page in 0..1024 {
+            push_dirty_run(&mut runs, page * PAGE, (page + 1) * PAGE);
+        }
+        assert_eq!(runs, [(0, 1024 * PAGE)]);
+        push_dirty_run(&mut runs, 0, 0);
+        push_dirty_run(&mut runs, 1025 * PAGE, 1026 * PAGE);
+        assert_eq!(runs.len(), 2);
+    }
 
     #[test]
     fn card_buffer_kib_override_preserves_legacy_defaults_and_budget() {
