@@ -1328,6 +1328,82 @@ impl Shadow {
     }
 }
 
+/// Admission for genuine shared title-memory windows. Unlike GPU_UPLOAD,
+/// these alias existing CPU pages rather than allocating an upload copy.
+/// Track successful imports conservatively for the whole process: remapped
+/// windows and their aliases may still be referenced by recorded lists.
+/// Never claim those bytes reclaimed merely because a map entry disappeared.
+///
+/// Inspired by lobomfz/VIctory-xmem (GPL-3.0-or-later): bounded residency
+/// admission, but without assuming its RADV-specific page migration exists
+/// on Windows. The D3D12 path retains all existing synchronization.
+#[derive(Default)]
+struct DirectBudget {
+    imported: u64,
+    since_sample: u64,
+    nonlocal: Option<(u64, u64)>,
+    sample_at: Option<std::time::Instant>,
+    rejected: u64,
+}
+
+impl DirectBudget {
+    fn fits(&self, bytes: u64, cap: u64) -> bool {
+        const RESERVE: u64 = 768 << 20;
+        if bytes == 0 || self.imported.saturating_add(bytes) > cap {
+            return false;
+        }
+        self.nonlocal.is_some_and(|(used, budget)| {
+            budget != 0 && used.saturating_add(self.since_sample)
+                .saturating_add(bytes).saturating_add(RESERVE) <= budget
+        })
+    }
+
+    fn sample(&mut self) {
+        if self.sample_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(200)) {
+            return;
+        }
+        self.nonlocal = crate::host::video_memory().map(|[_, system]| system);
+        self.since_sample = 0;
+        self.sample_at = Some(std::time::Instant::now());
+    }
+
+    fn admit(&mut self, bytes: u64, cap: Option<u64>) -> bool {
+        let Some(cap) = cap else { return true };
+        self.sample();
+        let allowed = self.fits(bytes, cap);
+        if !allowed {
+            self.rejected = self.rejected.saturating_add(1);
+            if self.rejected.is_power_of_two() {
+                tracing::info!(bytes, imported_mib = self.imported >> 20,
+                    cap_mib = cap >> 20, nonlocal = ?self.nonlocal,
+                    rejected = self.rejected, "unified memory: direct import deferred to copy path");
+            }
+        }
+        allowed
+    }
+
+    fn charge(&mut self, bytes: u64) {
+        self.imported = self.imported.saturating_add(bytes);
+        self.since_sample = self.since_sample.saturating_add(bytes);
+    }
+}
+
+static DIRECT_BUDGET: Mutex<DirectBudget> = Mutex::new(DirectBudget {
+    imported: 0, since_sample: 0, nonlocal: None, sample_at: None, rejected: 0,
+});
+
+fn direct_budget_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if !std::env::var_os("VICTORY_UNIFIED_MEMORY").is_some_and(|v| v == "1") {
+            return None;
+        }
+        let mib = std::env::var("VICTORY_UM_DIRECT_MB").ok()
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(8192);
+        Some(mib.clamp(64, 65536) << 20)
+    })
+}
+
 /// Windows of title memory the host GPU reads and writes in place, by start:
 /// each a run of committed pages of one allocation.
 static DIRECT: Mutex<BTreeMap<u64, Arc<Shadow>>> = Mutex::new(BTreeMap::new());
@@ -1509,8 +1585,15 @@ fn direct(address: u64, end: u64) -> Option<Arc<Shadow>> {
     {
         return None;
     }
+    // All new imports are serialized by DIRECT. Keep the budget under
+    // that same lock order; never hold it while executing GPU work.
+    let cap = direct_budget_cap();
+    let mut budget = DIRECT_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
     let page = PAGE as u64;
     let window = run_of(address & !(page - 1), end.next_multiple_of(page)).and_then(|(start, stop)| {
+        if !budget.admit(stop - start, cap) {
+            return None;
+        }
         // Read-only guards would refuse the GPU's writes.
         crate::watch::writing(start as usize, (stop - start) as usize);
         // SAFETY: committed memory; the heap keeps its pages.
@@ -1525,7 +1608,7 @@ fn direct(address: u64, end: u64) -> Option<Arc<Shadow>> {
             }
         }
     });
-    let window = window.or_else(|| through_another_view(device, address, end));
+    let window = window.or_else(|| through_another_view(device, address, end, &mut budget, cap));
     let Some(window) = window else {
         static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1557,12 +1640,14 @@ fn direct(address: u64, end: u64) -> Option<Arc<Shadow>> {
         refused.insert(address, (end, frame));
         return None;
     };
+    budget.charge(window.len);
     let count = map.len() + 1;
     if count <= 16 || count.is_power_of_two() {
         tracing::info!(
             count,
             start = format_args!("{:#x}", window.start),
             len = window.len,
+            imported_mib = budget.imported >> 20,
             "title memory in place"
         );
     }
@@ -1600,6 +1685,8 @@ fn through_another_view(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device13,
     address: u64,
     end: u64,
+    budget: &mut DirectBudget,
+    cap: Option<u64>,
 ) -> Option<Shadow> {
     use windows::Win32::Graphics::Direct3D12::ID3D12Heap;
     use windows_sys::Win32::System::Memory::{
@@ -1611,7 +1698,7 @@ fn through_another_view(
     let (start, stop, section, offset) =
         crate::watch::stretch(address as usize, end as usize, WINDOW_REACH as usize)?;
     let len = stop - start;
-    if len < STRETCH_LEAST {
+    if len < STRETCH_LEAST || !budget.admit(len as u64, cap) {
         return None;
     }
     // SAFETY: a section the runtime told us of, alive while it has views;
@@ -3008,6 +3095,30 @@ pub(crate) fn near(va: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unified_direct_budget_counts_imports_and_preserves_nonlocal_reserve() {
+        use super::DirectBudget;
+        const M: u64 = 1 << 20;
+        let mut b = DirectBudget::default();
+        assert!(!b.fits(64 * M, 8192 * M));
+        b.nonlocal = Some((1024 * M, 2048 * M));
+        assert!(b.fits(256 * M, 8192 * M));
+        assert!(!b.fits(257 * M, 8192 * M));
+        b.charge(128 * M);
+        assert!(b.fits(128 * M, 8192 * M));
+        assert!(!b.fits(129 * M, 8192 * M));
+        // A fresh DXGI sample replaces pending estimates, never the
+        // process lifetime count (removed windows can still pin pages).
+        b.since_sample = 0;
+        b.nonlocal = Some((1152 * M, 4096 * M));
+        assert!(!b.fits(129 * M, 256 * M));
+        assert!(b.fits(128 * M, 256 * M));
+        assert!(!b.fits(0, u64::MAX));
+        assert!(!b.fits(u64::MAX, 8192 * M));
+        b.nonlocal = Some((0, 0));
+        assert!(!b.fits(M, 8192 * M));
+    }
+
     #[test]
     fn copy_back_dirty_runs_preserve_late_cpu_writes_between_gpu_changes() {
         let before = [0; 19];
