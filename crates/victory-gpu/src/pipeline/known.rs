@@ -167,7 +167,7 @@ mod tests {
             .filter(|p| p.extension().is_some_and(|v| v == "pso")).collect();
         paths.sort();
         let offset = std::env::var("VICTORY_WARM_OFFSET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        let limit = std::env::var("VICTORY_WARM_LIMIT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, 16);
+        let limit = std::env::var("VICTORY_WARM_LIMIT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).clamp(1, 1024);
         anyhow::ensure!(offset < paths.len(), "no recipes in requested range");
         super::super::library::use_pipeline_cache(pipeline_dir);
         crate::shader_cache::open_shader_cache(shader_dir)?;
@@ -181,10 +181,15 @@ mod tests {
             eprintln!("warm recipe {}", path.display());
             crate::preflight::record_last_op(format_args!("warm_recipe:{}", path.display()));
             if HostPipeline::new(&shaders, graphics.as_ref()).is_some() { ready += 1; } else { refused += 1; }
-            super::super::library::save(true);
+            // Do not serialise hundreds of MiB of library data per PSO.
+            // Keep the gate's external timeout; stop requesting new PSOs
+            // after a bounded interval and publish the completed batch.
+            if (ready + refused) % 32 == 0 { super::super::library::save(false); }
+            if started.elapsed() >= std::time::Duration::from_secs(60) { break; }
         }
+        super::super::library::save(true);
         let (hits, misses) = crate::shader_cache::counts();
-        eprintln!("warm: ready={ready} refused={refused} shader_hits={hits} shader_misses={misses} total={} next={} elapsed_ms={}", paths.len(), offset + ready + refused, started.elapsed().as_millis());
+        eprintln!("warm: ready={ready} refused={refused} shader_hits={hits} shader_misses={misses} pso_loaded={} pso_created={} total={} next={} elapsed_ms={}", super::super::library::LOADED.load(std::sync::atomic::Ordering::Relaxed), super::super::library::MADE.load(std::sync::atomic::Ordering::Relaxed), paths.len(), offset + ready + refused, started.elapsed().as_millis());
         anyhow::ensure!(refused == 0, "one or more recipes refused");
         Ok(())
     }
