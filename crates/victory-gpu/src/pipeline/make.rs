@@ -22,6 +22,7 @@
 //! for screen passes) are guesses; another pass the title runs only once
 //! and whose pipeline takes longer is lost.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -34,6 +35,7 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queued: AtomicBool,
+    demanded: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// Its worker was lost to it: it will not be made.
     lost: AtomicBool,
@@ -66,6 +68,7 @@ impl Pending {
             shaders,
             graphics,
             queued: AtomicBool::new(false),
+            demanded: AtomicBool::new(false),
             made: OnceLock::new(),
             lost: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -153,7 +156,7 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
-        start(p);
+        start(p, true);
         if p.lost.load(Ordering::Relaxed) {
             return None;
         }
@@ -169,12 +172,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     made
 }
 
-/// Queues `p` for the workers, once.
-fn start(p: &Arc<Pending>) {
-    // A load first: every draw that finds it not made yet comes here.
-    if !p.queued.load(Ordering::Relaxed) && !p.queued.swap(true, Ordering::Relaxed) {
+/// Queue once; first actual use can promote an early queued job.
+/// Release/acquire pairs with the insertion under the queue lock, so a
+/// demand racing initial publication cannot be lost.
+fn start(p: &Arc<Pending>, demand: bool) {
+    let promoted = demand && !p.demanded.swap(true, Ordering::AcqRel);
+    if !p.queued.load(Ordering::Acquire) && !p.queued.swap(true, Ordering::AcqRel) {
         PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         queue(p.clone());
+    } else if promoted {
+        if let Some(receiver) = RECEIVER[usize::from(p.screen)].get() {
+            let mut state = receiver.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.promote(Arc::as_ptr(p) as usize) {
+                PROMOTED.fetch_add(1, Ordering::Relaxed);
+                receiver.1.notify_one();
+            }
+        }
     }
 }
 
@@ -183,7 +196,7 @@ fn start(p: &Arc<Pending>) {
 pub(crate) fn early(p: &Arc<Pending>) {
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p);
+        start(p, false);
     }
 }
 
@@ -293,9 +306,75 @@ fn wait_for_pipeline(p: &Pending, left: Duration) -> u64 {
     elapsed
 }
 
-/// What the workers take from: the ordinary pipelines, the screen passes.
-static RECEIVER: [OnceLock<Mutex<std::sync::mpsc::Receiver<Arc<Pending>>>>; 2] =
-    [const { OnceLock::new() }; 2];
+/// Actual demand outranks speculative early work. A job is owned by
+/// exactly one queue entry; promotion moves it, never duplicates it.
+/// Keep FIFO ordering within both classes and allow one background job
+/// after each 16 urgent jobs to avoid starvation under continuous demand.
+struct PriorityQueue<T> {
+    urgent: VecDeque<T>,
+    background: BTreeMap<u64, (usize, T)>,
+    by_id: HashMap<usize, u64>,
+    next: u64,
+    burst: u8,
+}
+
+impl<T> Default for PriorityQueue<T> {
+    fn default() -> Self {
+        Self { urgent: VecDeque::new(), background: BTreeMap::new(),
+            by_id: HashMap::new(), next: 0, burst: 0 }
+    }
+}
+
+impl<T> PriorityQueue<T> {
+    fn push(&mut self, id: usize, item: T, demand: bool) {
+        if demand {
+            self.urgent.push_back(item);
+        } else {
+            let seq = self.next;
+            self.next += 1;
+            self.background.insert(seq, (id, item));
+            self.by_id.insert(id, seq);
+        }
+    }
+
+    fn promote(&mut self, id: usize) -> bool {
+        let Some(seq) = self.by_id.remove(&id) else { return false };
+        let (_, item) = self.background.remove(&seq).expect("queued background job");
+        self.urgent.push_back(item);
+        true
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        if self.burst < 16 || self.background.is_empty() {
+            if let Some(item) = self.urgent.pop_front() {
+                self.burst = self.burst.saturating_add(1);
+                return Some(item);
+            }
+        }
+        if let Some((_, (id, item))) = self.background.pop_first() {
+            self.by_id.remove(&id);
+            self.burst = 0;
+            return Some(item);
+        }
+        None
+    }
+}
+
+type Receiver = (Mutex<PriorityQueue<Arc<Pending>>>, Condvar);
+
+/// Independent scheduling domains: ordinary pipelines and screen passes.
+static RECEIVER: [OnceLock<Receiver>; 2] = [const { OnceLock::new() }; 2];
+static PROMOTED: AtomicU64 = AtomicU64::new(0);
+
+fn receive(receiver: &Receiver) -> Arc<Pending> {
+    let mut state = receiver.0.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(p) = state.pop() {
+            return p;
+        }
+        state = receiver.1.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+}
 
 /// What the workers (by thread) are making.
 static AT_WORK: Mutex<Vec<(u32, Arc<Pending>)>> = Mutex::new(Vec::new());
@@ -313,8 +392,7 @@ fn worker(i: usize, screen: bool) {
             }
             let Some(receiver) = RECEIVER[usize::from(screen)].get() else { return };
             loop {
-                let next = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok(p) = next else { return };
+                let p = receive(receiver);
                 // SAFETY: a plain call.
                 let id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
                 AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).push((id, p.clone()));
@@ -354,12 +432,10 @@ pub(super) fn worker_lost(id: u32) {
 /// Hands `p` to the workers (half the logical processors, 2 to 8, and two
 /// for screen passes), started on first use.
 fn queue(p: Arc<Pending>) {
-    static SENDER: [OnceLock<std::sync::mpsc::Sender<Arc<Pending>>>; 2] =
-        [const { OnceLock::new() }; 2];
+    static STARTED: [OnceLock<()>; 2] = [const { OnceLock::new() }; 2];
     let screen = p.screen;
-    let sender = SENDER[usize::from(screen)].get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::channel::<Arc<Pending>>();
-        let _ = RECEIVER[usize::from(screen)].set(Mutex::new(receiver));
+    let receiver = RECEIVER[usize::from(screen)].get_or_init(|| (Mutex::default(), Condvar::new()));
+    STARTED[usize::from(screen)].get_or_init(|| {
         let workers = if screen {
             2
         } else {
@@ -368,13 +444,11 @@ fn queue(p: Arc<Pending>) {
         for i in 0..workers {
             worker(i + if screen { 50 } else { 0 }, screen);
         }
-        sender
     });
-    if let Err(e) = sender.send(p) {
-        // No worker: made here instead.
-        e.0.make();
-        WAITING.fetch_sub(1, Ordering::Relaxed);
-    }
+    let mut state = receiver.0.lock().unwrap_or_else(|e| e.into_inner());
+    let demand = p.demanded.load(Ordering::Acquire);
+    state.push(Arc::as_ptr(&p) as usize, p, demand);
+    receiver.1.notify_one();
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -389,6 +463,7 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            promoted = PROMOTED.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
@@ -398,6 +473,44 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demanded_pipeline_bypasses_2921_early_jobs_without_duplicate_build() {
+        let mut q = PriorityQueue::default();
+        for id in 0..2921 {
+            q.push(id, id, false);
+        }
+        assert!(q.promote(2920));
+        assert!(!q.promote(2920));
+        assert_eq!(q.pop(), Some(2920));
+        assert!(!q.promote(2920));
+        for id in 0..2920 {
+            assert_eq!(q.pop(), Some(id));
+        }
+        assert_eq!(q.pop(), None);
+        assert!(q.by_id.is_empty());
+    }
+
+    #[test]
+    fn priority_queue_preserves_order_and_background_progress() {
+        let mut q = PriorityQueue::default();
+        q.push(0, 0, false);
+        q.push(1, 1, false);
+        q.push(2, 2, false);
+        assert!(q.promote(2));
+        for id in 3..20 {
+            q.push(id, id, true);
+        }
+        assert_eq!(q.pop(), Some(2));
+        for id in 3..18 {
+            assert_eq!(q.pop(), Some(id));
+        }
+        assert_eq!(q.pop(), Some(0));
+        assert_eq!(q.pop(), Some(18));
+        assert_eq!(q.pop(), Some(19));
+        assert_eq!(q.pop(), Some(1));
+        assert_eq!(q.pop(), None);
+    }
 
     #[test]
     fn a_pipeline_build_panic_completes_the_entry() {
