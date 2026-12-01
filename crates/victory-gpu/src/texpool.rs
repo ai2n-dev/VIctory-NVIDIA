@@ -3,7 +3,7 @@
 //! 64 KiB at least, made and freed through the kernel; Grand Theft Auto VI
 //! streams in tens of thousands, many of some bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -28,8 +28,49 @@ enum Memory {
 // only metadata for the owning slab and is never dereferenced on drop.
 unsafe impl Send for Memory {}
 
+/// Index live slabs by free-slot count, then stable slab index. Full slabs
+/// are absent; empty (retired) slabs have a separate index. Filling the
+/// tightest live slab first reduces stranded space without moving resources.
+/// Inspired by caiocpl/victory-low-end 738b5f9c (GPL-3.0); this branch uses
+/// fixed-size slabs rather than variable-size holes.
+#[derive(Default)]
+struct SlotIndex {
+    available: BTreeSet<(usize, usize)>,
+    vacant: BTreeSet<usize>,
+}
+
+impl SlotIndex {
+    fn select(&self) -> Option<usize> {
+        self.available.first().map(|&(_, at)| at)
+            .or_else(|| self.vacant.first().copied())
+    }
+
+    fn insert_live(&mut self, at: usize, free: usize) {
+        self.vacant.remove(&at);
+        if free != 0 {
+            self.available.insert((free, at));
+        }
+    }
+
+    fn remove_live(&mut self, at: usize, free: usize) {
+        if free != 0 {
+            self.available.remove(&(free, at));
+        }
+    }
+
+    fn insert_vacant(&mut self, at: usize) {
+        self.vacant.insert(at);
+    }
+}
+
+#[derive(Default)]
+struct SlabClass {
+    slabs: Vec<Slab>,
+    index: SlotIndex,
+}
+
 /// Slot size, and whether for staging, to slabs of such slots.
-type Slabs = BTreeMap<(u64, bool), Vec<Slab>>;
+type Slabs = BTreeMap<(u64, bool), SlabClass>;
 static SLABS: Mutex<Slabs> = Mutex::new(BTreeMap::new());
 
 /// A texture's memory, free again when dropped.
@@ -43,11 +84,16 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let retired = {
             let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(s) = slabs.get_mut(&self.size).and_then(|v| v.get_mut(self.heap)) {
+            if let Some(of) = slabs.get_mut(&self.size)
+                && let Some(s) = of.slabs.get_mut(self.heap)
+            {
+                of.index.remove_live(self.heap, s.free.len());
                 s.free.push(self.index);
                 if s.free.len() == s.slots as usize {
+                    of.index.insert_vacant(self.heap);
                     s.memory.take()
                 } else {
+                    of.index.insert_live(self.heap, s.free.len());
                     None
                 }
             } else {
@@ -75,24 +121,28 @@ fn slot(size: (u64, bool), make: impl FnOnce(u64) -> Option<Memory>) -> Option<(
     let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
     let of = slabs.entry(size).or_default();
     let bytes = (size.0 * 8).clamp(1 << 20, 16 << 20).next_multiple_of(64 << 10);
-    let used = of.iter().position(|s| s.memory.is_some() && !s.free.is_empty());
-    let at = match used.or_else(|| of.iter().position(|s| s.memory.is_none())) {
+    let at = match of.index.select() {
         Some(at) => at,
         None => {
             let slots = (bytes / size.0) as u32;
-            of.push(Slab {
+            let at = of.slabs.len();
+            of.slabs.push(Slab {
                 memory: None,
                 free: (0..slots).rev().collect(),
                 slots,
             });
-            of.len() - 1
+            of.index.insert_vacant(at);
+            at
         }
     };
-    let s = &mut of[at];
+    let s = &mut of.slabs[at];
+    // Failed allocation must leave the vacant slab discoverable for retry.
     if s.memory.is_none() {
         s.memory = Some(make(bytes)?);
     }
-    let index = s.free.pop()?;
+    of.index.remove_live(at, s.free.len());
+    let index = s.free.pop().expect("indexed slab has a free slot");
+    of.index.insert_live(at, s.free.len());
     debug_assert!(index < s.slots);
     Some((Slot { size, heap: at, index }, s.memory.clone()?))
 }
@@ -190,7 +240,7 @@ pub(crate) fn census() -> [SlabCensus; 2] {
     let mut out = [(0, 0, 0, (0, 0, 0)); 2];
     for (&(size, staging), of) in slabs.iter() {
         let (mut held, mut used, mut count) = (0u64, 0u64, 0u64);
-        for s in of.iter().filter(|s| s.memory.is_some()) {
+        for s in of.slabs.iter().filter(|s| s.memory.is_some()) {
             held += u64::from(s.slots) * size;
             used += (u64::from(s.slots) - s.free.len() as u64) * size;
             count += 1;
@@ -202,4 +252,75 @@ pub(crate) fn census() -> [SlabCensus; 2] {
         }
     }
     out
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::SlotIndex;
+
+    #[test]
+    fn slot_index_prefers_tightest_live_slab_then_vacant() {
+        let mut index = SlotIndex::default();
+        index.insert_vacant(0);
+        index.insert_live(1, 5);
+        index.insert_live(2, 2);
+        index.insert_live(3, 2);
+        assert_eq!(index.select(), Some(2));
+        index.remove_live(2, 2);
+        index.insert_live(2, 1);
+        assert_eq!(index.select(), Some(2));
+        index.remove_live(2, 1);
+        index.insert_live(2, 0);
+        assert_eq!(index.select(), Some(3));
+        index.remove_live(3, 2);
+        index.insert_vacant(3);
+        index.remove_live(1, 5);
+        index.insert_vacant(1);
+        assert_eq!(index.select(), Some(0));
+        // Selecting a vacant slab is non-destructive on failed allocation.
+        assert_eq!(index.select(), Some(0));
+        index.insert_live(0, 0);
+        assert_eq!(index.select(), Some(1));
+    }
+
+    #[test]
+    fn slot_index_matches_reference_scan_during_repeated_churn() {
+        const SLOTS: usize = 8;
+        let mut idx = SlotIndex::default();
+        let mut slabs: Vec<Option<usize>> = Vec::new();
+        let mut seed = 0xabcdef01u32;
+        for _ in 0..20000 {
+            let expected = slabs.iter().enumerate()
+                .filter_map(|(at, free)| free.filter(|&n| n > 0).map(|n| (n, at)))
+                .min().map(|(_, at)| at)
+                .or_else(|| slabs.iter().position(Option::is_none));
+            assert_eq!(idx.select(), expected);
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if seed & 3 == 0 || slabs.is_empty() {
+                let at = idx.select().unwrap_or_else(|| {
+                    let at = slabs.len();
+                    slabs.push(None);
+                    idx.insert_vacant(at);
+                    at
+                });
+                let free = slabs[at].unwrap_or(SLOTS);
+                idx.remove_live(at, free);
+                slabs[at] = Some(free - 1);
+                idx.insert_live(at, free - 1);
+            } else {
+                let at = (seed >> 8) as usize % slabs.len();
+                if let Some(free) = slabs[at] {
+                    idx.remove_live(at, free);
+                    if free + 1 == SLOTS {
+                        slabs[at] = None;
+                        idx.insert_vacant(at);
+                    } else {
+                        slabs[at] = Some(free + 1);
+                        idx.insert_live(at, free + 1);
+                    }
+                }
+            }
+        }
+    }
 }
