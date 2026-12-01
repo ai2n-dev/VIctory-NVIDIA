@@ -750,6 +750,42 @@ impl Bindless {
             .then(|| ch.slots[local])
     }
 
+    /// A new view in a placed slot needs recording even when the slot's
+    /// resource kind did not change. Invalidate the previous recording key.
+    fn track_view(&mut self, index: u32, entry: (u32, u32), placed: bool) -> bool {
+        let replaced = self.set_slot(index, entry) != Some(entry);
+        if replaced {
+            self.set_dirty(index);
+            self.recent.push(index);
+            self.recorded.remove(&index);
+            if let Some(bounce) = self.cbv_bounce.get_mut(&index) {
+                bounce.active = false;
+            }
+        }
+        let kind_changed = self.set_placed(index, placed);
+        if !placed {
+            self.recorded.remove(&index);
+        }
+        if placed && (replaced || kind_changed) {
+            self.set_record_pending(index);
+            return true;
+        }
+        false
+    }
+
+    /// An async result may only update metadata for the view it observed.
+    /// Keep the newer entry dirty even if the old result was already made.
+    fn accept_result(&mut self, index: u32, expected: Option<(u32, u32)>) -> bool {
+        if self.get_slot(index) == expected {
+            return true;
+        }
+        self.set_dirty(index);
+        if self.get_placed_slot(index).is_some() {
+            self.set_record_pending(index);
+        }
+        false
+    }
+
     #[inline]
     fn set_dirty(&mut self, index: u32) {
         let c = (index >> CHUNK_SHIFT) as usize;
@@ -2204,16 +2240,7 @@ impl HostHeap {
 
     fn track_bindless(&self, index: u32, entry: (u32, u32), placed: bool) {
         let mut b = self.bindless.lock().unwrap_or_else(|e| e.into_inner());
-        if b.set_slot(index, entry) != Some(entry) {
-            b.set_dirty(index);
-            b.recent.push(index);
-            if let Some(bounce) = b.cbv_bounce.get_mut(&index) {
-                bounce.active = false;
-            }
-        }
-        let changed = b.set_placed(index, placed);
-        if changed {
-            b.set_record_pending(index);
+        if b.track_view(index, entry, placed) {
             self.record_hint.store(true, Ordering::Release);
         }
     }
@@ -2591,7 +2618,7 @@ impl HostHeap {
                     reached.push(t);
                 }
                 Ok(None) => {}
-                Err(()) => stale.push(index),
+                Err(()) => stale.push((index, (vi, generation))),
             }
         }
         over.extend(todo.map(|(i, _)| i));
@@ -2614,9 +2641,16 @@ impl HostHeap {
         }
         {
             let mut b = self.bindless.lock().unwrap_or_else(|e| e.into_inner());
-            b.recorded.extend(learnt);
-            for idx in stale {
-                self.drop_bindless(&mut b, idx, None);
+            for (idx, (key, texture)) in learnt {
+                let entry = (key as u32, (key >> 32) as u32);
+                if b.accept_result(idx, Some(entry)) && b.get_placed_slot(idx) == Some(entry) {
+                    b.recorded.insert(idx, (key, texture));
+                }
+            }
+            for (idx, entry) in stale {
+                if b.accept_result(idx, Some(entry)) {
+                    self.drop_bindless(&mut b, idx, Some(entry));
+                }
             }
             for idx in over {
                 b.set_record_pending(idx);
@@ -2921,6 +2955,11 @@ impl HostHeap {
         let mut why = [0usize; 4];
         let planned = b.plan.as_ref().map(|p| p.reads.clone());
         for (index, made) in results {
+            let expected = made.as_ref().map(|(entry, _)| *entry);
+            if !b.accept_result(index, expected) {
+                self.record_hint.store(b.record_pending_len > 0, Ordering::Release);
+                continue;
+            }
             let old = b.get_use(index);
             let differs = match (&made, old) {
                 (Some((_, Some(new))), Some(old)) => !same_ranges(new, old),
@@ -5274,6 +5313,37 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Clean up `addr_b` too.
         crate::watch::title_memory_remapped(addr_b as usize, 64 << 10);
         assert!(!crate::resource::has_placed_texture(addr_b, &desc));
+    }
+
+    #[test]
+    fn replaced_placed_view_is_prepared_again() {
+        let mut b = Bindless::default();
+        assert!(b.track_view(511, (7, 1), true));
+        assert_eq!(b.pop_first_record_pending(), Some(511));
+        b.recorded.insert(511, (1u64 << 32 | 7, 0x1000));
+        assert!(!b.track_view(511, (7, 1), true));
+        assert!(b.track_view(511, (8, 1), true));
+        assert!(!b.recorded.contains_key(&511));
+        assert_eq!(b.pop_first_record_pending(), Some(511));
+        assert_eq!(b.get_placed_slot(511), Some((8, 1)));
+        assert!(b.track_view(511, (8, 2), true));
+        assert_eq!(b.pop_first_record_pending(), Some(511));
+    }
+
+    #[test]
+    fn stale_result_preserves_new_descriptor_and_requeues_it() {
+        let mut b = Bindless::default();
+        b.track_view(512, (9, 1), true);
+        b.pop_first_record_pending();
+        b.track_view(512, (9, 2), true);
+        b.pop_first_record_pending();
+        b.remove_dirty(512);
+        assert!(!b.accept_result(512, Some((9, 1))));
+        assert_eq!(b.get_placed_slot(512), Some((9, 2)));
+        assert_eq!(b.pop_first_dirty(), Some(512));
+        assert_eq!(b.pop_first_record_pending(), Some(512));
+        assert!(b.accept_result(512, Some((9, 2))));
+        assert!(!b.accept_result(512, None));
     }
 
     #[test]
