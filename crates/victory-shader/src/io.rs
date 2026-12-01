@@ -31,8 +31,6 @@
 //! lane sends the output counts (`s_sendmsg` GS_ALLOC_REQ, m0 = vertices |
 //! primitives << 12).
 
-use std::collections::HashMap;
-
 use crate::ShaderError;
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
@@ -414,7 +412,136 @@ fn first_halves_read(p: &Program, io: &mut Io) {
     {
         return;
     }
-    // What instructions other than second halves read, and through phis.
+
+    let mut targets: Vec<u32> = Vec::new();
+    for (_, interp) in &io.interps {
+        if let Interp::Interpolated { first, .. } = interp {
+            for &(b, i) in first {
+                for &(_, v) in &p.blocks[b].insts[i].writes {
+                    targets.push(v.0);
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    let has_phis = p.blocks.iter().any(|b| !b.phis.is_empty());
+    let mut max_id = targets.iter().copied().max().unwrap_or(0);
+    if has_phis {
+        for block in &p.blocks {
+            for phi in &block.phis {
+                max_id = max_id.max(phi.value.0);
+                for a in &phi.args {
+                    max_id = max_id.max(a.0);
+                }
+            }
+        }
+    }
+
+    if max_id < 65_536 {
+        let words = (max_id as usize >> 6) + 1;
+        let mut track = vec![0u64; words];
+        let mut read = vec![0u64; words];
+        for id in targets {
+            track[id as usize >> 6] |= 1u64 << (id & 63);
+        }
+        if has_phis {
+            loop {
+                let mut added = false;
+                for block in &p.blocks {
+                    for phi in &block.phis {
+                        let pv = phi.value.0 as usize;
+                        if (track[pv >> 6] & (1u64 << (pv & 63))) == 0
+                            && phi
+                                .args
+                                .iter()
+                                .any(|a| (track[a.0 as usize >> 6] & (1u64 << (a.0 & 63))) != 0)
+                        {
+                            track[pv >> 6] |= 1u64 << (pv & 63);
+                            added = true;
+                        }
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+        }
+        for block in &p.blocks {
+            for i in &block.insts {
+                let maybe_p2 = match &i.fields {
+                    Fields::Vintrp { .. } => i.name().starts_with("v_interp_p2"),
+                    Fields::Valu(v) if matches!(v.src.first(), Some(Operand::Attr { .. })) => {
+                        i.name().starts_with("v_interp_p2")
+                    }
+                    _ => false,
+                };
+                if maybe_p2 {
+                    continue;
+                }
+                for &(_, r) in &i.reads {
+                    let id = r.0 as usize;
+                    if id <= max_id as usize && (track[id >> 6] & (1u64 << (id & 63))) != 0 {
+                        read[id >> 6] |= 1u64 << (id & 63);
+                    }
+                }
+            }
+        }
+        if has_phis {
+            loop {
+                let mut added = false;
+                for block in &p.blocks {
+                    for phi in &block.phis {
+                        let pv = phi.value.0 as usize;
+                        if (read[pv >> 6] & (1u64 << (pv & 63))) != 0 {
+                            for &a in &phi.args {
+                                let av = a.0 as usize;
+                                if (read[av >> 6] & (1u64 << (av & 63))) == 0 {
+                                    read[av >> 6] |= 1u64 << (av & 63);
+                                    added = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+        }
+        let mut more = Vec::new();
+        for (_, interp) in &io.interps {
+            let Interp::Interpolated {
+                attribute, first, ..
+            } = interp
+            else {
+                continue;
+            };
+            for &(b, i) in first {
+                let known = |all: &[(Site, Interp)]| all.iter().any(|(s, _)| *s == (b, i));
+                if p.blocks[b].insts[i]
+                    .writes
+                    .iter()
+                    .any(|w| (read[w.1.0 as usize >> 6] & (1u64 << (w.1.0 & 63))) != 0)
+                    && !known(&io.interps)
+                    && !known(&more)
+                {
+                    more.push((
+                        (b, i),
+                        Interp::Weighted {
+                            attribute: *attribute,
+                        },
+                    ));
+                }
+            }
+        }
+        io.interps.extend(more);
+        return;
+    }
+
+    // Fallback for sparse value identifiers.
     let mut read: std::collections::HashSet<Value> = p
         .blocks
         .iter()
@@ -513,38 +640,40 @@ fn push_pair(io: &mut Io, site: Site, pair: Pair, attribute: Attribute) {
 }
 
 /// Finds the first halves of interpolations.
+/// Only `v_interp_p1_f32` and `v_interp_p1ll_f16` definitions are indexed
+/// (any other instruction triggers the `an interpolation without its first half`
+/// error in `pair` anyway), eliminating whole-shader `HashMap` construction.
 struct Halves<'a> {
     p: &'a Program,
-    defs: HashMap<Value, Site>,
-    phis: HashMap<Value, (usize, usize)>,
+    defs: Vec<(u32, Site)>,
+    phis: Vec<(u32, (usize, usize))>,
 }
 
 impl<'a> Halves<'a> {
     fn new(p: &'a Program) -> Self {
-        let defs = p
-            .blocks
-            .iter()
-            .enumerate()
-            .flat_map(|(b, block)| {
-                block
-                    .insts
-                    .iter()
-                    .enumerate()
-                    .flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
-            })
-            .collect();
-        let phis = p
-            .blocks
-            .iter()
-            .enumerate()
-            .flat_map(|(b, block)| {
-                block
-                    .phis
-                    .iter()
-                    .enumerate()
-                    .map(move |(i, phi)| (phi.value, (b, i)))
-            })
-            .collect();
+        let mut defs = Vec::new();
+        let mut phis = Vec::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let is_first = match &inst.fields {
+                    Fields::Vintrp { .. } => inst.name() == "v_interp_p1_f32",
+                    Fields::Valu(v) if matches!(v.src.first(), Some(Operand::Attr { .. })) => {
+                        inst.name() == "v_interp_p1ll_f16"
+                    }
+                    _ => false,
+                };
+                if is_first {
+                    for &(_, v) in &inst.writes {
+                        defs.push((v.0, (b, i)));
+                    }
+                }
+            }
+            for (i, phi) in block.phis.iter().enumerate() {
+                phis.push((phi.value.0, (b, i)));
+            }
+        }
+        defs.sort_unstable_by_key(|&(v, _)| v);
+        phis.sort_unstable_by_key(|&(v, _)| v);
         Self { p, defs, phis }
     }
 
@@ -605,16 +734,18 @@ impl<'a> Halves<'a> {
         seen: &mut Vec<Value>,
         out: &mut Vec<Site>,
     ) -> Result<(), &'static str> {
-        if let Some(&site) = self.defs.get(&v) {
+        if let Ok(idx) = self.defs.binary_search_by_key(&v.0, |&(k, _)| k) {
+            let site = self.defs[idx].1;
             if !out.contains(&site) {
                 out.push(site);
             }
             return Ok(());
         }
-        let &(b, i) = self
+        let pidx = self
             .phis
-            .get(&v)
-            .ok_or("an interpolation without its first half")?;
+            .binary_search_by_key(&v.0, |&(k, _)| k)
+            .map_err(|_| "an interpolation without its first half")?;
+        let (b, i) = self.phis[pidx].1;
         if !seen.contains(&v) {
             seen.push(v);
             for &a in &self.p.blocks[b].phis[i].args {
