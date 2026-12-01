@@ -516,6 +516,48 @@ fn dirty_readback_runs(
     (dirty, bytes)
 }
 
+/// Learn whether larger plans actually need a second GPU submission.
+/// A bounded, opt-in policy extends the existing one-fence readback path.
+/// No dirty flag or page merge is omitted; only the transfer schedule changes.
+#[derive(Default)]
+struct ReadbackPolicy {
+    // Last eight non-small plans, indexed by a rolling bit history.
+    samples: u8,
+    hits: u8,
+}
+
+impl ReadbackPolicy {
+    const BASE: u64 = 1 << 20;
+    const MAX: u64 = 8 << 20;
+
+    fn observe(&mut self, declared: u64, dirty: usize) {
+        if declared > Self::BASE && declared <= Self::MAX {
+            self.hits = (self.hits << 1) | u8::from(dirty != 0);
+            self.samples = self.samples.saturating_add(1).min(8);
+        }
+    }
+
+    fn limit(&self, baseline: u64, adaptive: bool) -> u64 {
+        // Four observations minimum; expand only when at least 75% of
+        // recent eligible plans required a fetch. A clean streak contracts.
+        if adaptive && baseline != 0 && self.samples >= 4
+            && self.hits.count_ones() * 4 >= u32::from(self.samples) * 3
+        {
+            Self::MAX
+        } else {
+            baseline
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static PREFETCH_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_prefetch_stats() -> [u64; 4] {
+    std::array::from_fn(|i| PREFETCH_STATS[i].swap(0, Ordering::Relaxed))
+}
+
 fn prefetch_bytes(pieces: u32, limit: u64) -> Option<u64> {
     let bytes = u64::from(pieces) * PAGE as u64;
     (bytes != 0 && bytes <= limit).then_some(bytes)
@@ -560,6 +602,8 @@ pub(crate) struct CardEngine {
     differs_rb: (ID3D12Resource, usize, u64),
     direct_flags: bool,
     prefetch_limit: u64,
+    adaptive_prefetch: bool,
+    readback_policy: ReadbackPolicy,
     dummy_uav: ID3D12Resource,
     fetch_rb: Option<(ID3D12Resource, usize, u64)>,
     dirty_queue: Vec<Weak<CardState>>,
@@ -667,7 +711,10 @@ impl CardEngine {
             differs_gpu,
             differs_rb: (rb_res, rb_ptr, init_diff_bytes),
             direct_flags,
-            prefetch_limit: if prefetch { 1 << 20 } else { 0 },
+            prefetch_limit: if prefetch { ReadbackPolicy::BASE } else { 0 },
+            adaptive_prefetch: prefetch && !cfg!(test)
+                && std::env::var_os("VICTORY_CARD_ADAPT_PREFETCH").is_some_and(|v| v == "1"),
+            readback_policy: ReadbackPolicy::default(),
             dummy_uav,
             fetch_rb: None,
             dirty_queue: Vec::new(),
@@ -987,7 +1034,8 @@ impl CardEngine {
         if !self.ensure_differs_capacity(host, needed_bytes) {
             crate::host::fail(format_args!("cannot allocate CARD_COMPARE flags ({needed_bytes} bytes)"));
         }
-        plan.prefetched = prefetch_bytes(plan.total_pieces, self.prefetch_limit)
+        let limit = self.readback_policy.limit(self.prefetch_limit, self.adaptive_prefetch);
+        plan.prefetched = prefetch_bytes(plan.total_pieces, limit)
             .and_then(|bytes| self.ensure_fetch_capacity(host, bytes));
         // SAFETY: allocator & list are idle under `Host::submitted`.
         let cmd: windows::core::Result<ID3D12CommandList> = (|| unsafe {
@@ -1119,6 +1167,19 @@ impl CardEngine {
         let prefetched = plan.prefetched.is_some();
         let entries = plan.entries.iter().map(|e| (e.out_start, e.runs.iter().copied()));
         let (dirty_runs, total_bytes) = dirty_readback_runs(entries, differs, prefetched);
+        let declared = u64::from(plan.total_pieces) * PAGE as u64;
+        self.readback_policy.observe(declared, total_bytes);
+        #[cfg(feature = "diagnostics")]
+        {
+            // Count expanded prefetch plans, second waits avoided, bytes
+            // transferred and dirty bytes. These are not summed wall times.
+            if prefetched && declared > ReadbackPolicy::BASE {
+                PREFETCH_STATS[0].fetch_add(1, Ordering::Relaxed);
+                PREFETCH_STATS[1].fetch_add(u64::from(total_bytes != 0), Ordering::Relaxed);
+                PREFETCH_STATS[2].fetch_add(declared, Ordering::Relaxed);
+                PREFETCH_STATS[3].fetch_add(total_bytes as u64, Ordering::Relaxed);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if prefetched {
             FETCH_STATS[2].fetch_add(u64::from(plan.total_pieces) * PAGE as u64, Ordering::Relaxed);
@@ -1396,6 +1457,33 @@ mod tests {
         let (groups, pieces) = group_readback_runs(std::iter::empty());
         assert!(groups.is_empty());
         assert!(pieces.is_empty());
+    }
+
+    #[test]
+    fn adaptive_readback_expands_on_repeated_fetches_and_contracts_on_clean_plans() {
+        let mut policy = ReadbackPolicy::default();
+        for _ in 0..3 {
+            policy.observe(2 << 20, PAGE);
+            assert_eq!(policy.limit(ReadbackPolicy::BASE, true), ReadbackPolicy::BASE);
+        }
+        policy.observe(2 << 20, PAGE);
+        assert_eq!(policy.limit(ReadbackPolicy::BASE, true), ReadbackPolicy::MAX);
+        assert_eq!(policy.limit(ReadbackPolicy::BASE, false), ReadbackPolicy::BASE);
+        assert_eq!(policy.limit(0, true), 0);
+        for _ in 0..8 {
+            policy.observe(2 << 20, 0);
+        }
+        assert_eq!(policy.limit(ReadbackPolicy::BASE, true), ReadbackPolicy::BASE);
+        for _ in 0..10 {
+            policy.observe(1 << 20, PAGE);
+            policy.observe(9 << 20, PAGE);
+        }
+        assert_eq!(policy.limit(ReadbackPolicy::BASE, true), ReadbackPolicy::BASE);
+        for _ in 0..8 {
+            policy.observe(8 << 20, PAGE);
+        }
+        assert_eq!(policy.limit(ReadbackPolicy::BASE, true), ReadbackPolicy::MAX);
+        assert_eq!(prefetch_bytes(129, ReadbackPolicy::MAX), None);
     }
 
     #[test]

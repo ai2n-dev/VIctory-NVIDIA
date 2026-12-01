@@ -5834,6 +5834,13 @@ impl Meter {
             crate::port_cbv::log(frames);
             #[cfg(feature = "diagnostics")]
             {
+                let [plans, avoided, prefetched, dirty] = crate::card::take_prefetch_stats();
+                if plans != 0 {
+                    tracing::info!(plans, avoided_second_waits = avoided,
+                        prefetched_mib = prefetched as f64 / 1048576.0,
+                        dirty_mib = dirty as f64 / 1048576.0,
+                        "adaptive card readback since last report");
+                }
                 let [waits, wait_us, bytes, copies] = crate::card::take_fetch_stats();
                 if copies != 0 {
                     tracing::info!(
