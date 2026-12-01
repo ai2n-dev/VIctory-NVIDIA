@@ -145,18 +145,19 @@ fn evict(map: &mut HashMap<usize, Arc<Staging>>, more: u64) -> u64 {
     let budget = budget / 4 * 3;
     // Held only by the map: no list will copy from it, and no submission
     // still running reads it (lists hold theirs until reset).
-    let mut idle: Vec<(u64, usize, u64)> = map
+    let idle: Vec<_> = map
         .iter()
         .filter(|(_, s)| Arc::strong_count(s) == 1)
-        .map(|(&k, s)| (s.used.load(Ordering::Relaxed), k, s.size))
+        .map(|(&k, s)| std::cmp::Reverse((s.used.load(Ordering::Relaxed), k, s.size)))
         .collect();
-    idle.sort_unstable();
+    // The old full sort did O(n log n) work under STAGING even when
+    // reclaiming only a few candidates. Linear heap construction and
+    // incremental extraction give exactly the same LRU order.
+    let mut idle = std::collections::BinaryHeap::from(idle);
     let mut freed = 0u64;
     let mut count = 0usize;
-    for (_, key, size) in idle {
-        if STAGED.load(Ordering::Relaxed).saturating_add(more) <= budget {
-            break;
-        }
+    while STAGED.load(Ordering::Relaxed).saturating_add(more) > budget {
+        let Some(std::cmp::Reverse((_, key, size))) = idle.pop() else { break };
         map.remove(&key);
         STAGED.fetch_sub(size, Ordering::Relaxed);
         freed += size;
@@ -893,6 +894,18 @@ mod tests {
         drop(live);
         assert_eq!(release_idle(&mut map, |size| *size), 32);
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn staging_eviction_heap_preserves_lru_ties_and_prefix() {
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        let mut entries: Vec<_> = (0..4096usize).map(|k| (((k * 127) % 53) as u64, k, ((k % 7) + 1) as u64 * 4096)).collect();
+        let mut heap = BinaryHeap::from(entries.iter().copied().map(Reverse).collect::<Vec<_>>());
+        entries.sort_unstable();
+        for expected in entries {
+            assert_eq!(heap.pop(), Some(Reverse(expected)));
+        }
+        assert!(heap.is_empty());
     }
 
     #[test]
