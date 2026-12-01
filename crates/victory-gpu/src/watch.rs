@@ -152,6 +152,21 @@ pub(crate) fn narrow_dirty_mask(copied: u64, write: u64, sub: (u64, u64, u16)) -
     (copied != 0 && write != 0 && stamp == write && copied >= previous && mask != 0).then_some(mask)
 }
 
+/// Consecutive dirty 4 KiB parts within a 64 KiB page, in address order.
+/// Adapted from Brazzo978, trustno1-coder/VIctory-NVIDIA PR #2971 (0f1328b, GPL-3.0).
+pub(crate) fn part_runs(parts: u16) -> impl Iterator<Item = (usize, usize)> {
+    let mut remaining = u32::from(parts);
+    std::iter::from_fn(move || {
+        if remaining == 0 {
+            return None;
+        }
+        let first = remaining.trailing_zeros();
+        let end = first + (remaining >> first).trailing_ones();
+        remaining &= u32::MAX << end;
+        Some((first as usize, end as usize))
+    })
+}
+
 /// Record kernel pages in the coarser journal without a temporary vector.
 fn record_pages(
     written: &mut BTreeMap<usize, u64>,
@@ -186,6 +201,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// Adapted from ghptc, trustno1-coder/VIctory-NVIDIA PR #2795 (ad92b35, GPL-3.0).
 pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
     writes_with(start, end, guarded, |mut pages| pages.any(|(_, &w)| w > since))
+}
+
+/// Update the journal and return only the observation stamp.
+pub(crate) fn write_stamp(start: usize, end: usize, guarded: bool) -> Option<u64> {
+    writes_with(start, end, guarded, |_| ()).map(|(now, ())| now)
 }
 
 fn writes_with<T>(
@@ -265,6 +285,18 @@ fn writes_with<T>(
 /// view memory: skips the `GetWriteWatch` syscall (which always fails on
 /// mapped views).
 pub(crate) fn writes_guarded(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_guarded_with(start, end, |pages| pages.map(|(&p, &w)| (p, w)).collect())
+}
+
+pub(crate) fn guarded_write_stamp(start: usize, end: usize) -> Option<u64> {
+    writes_guarded_with(start, end, |_| ()).map(|(now, ())| now)
+}
+
+fn writes_guarded_with<T>(
+    start: usize,
+    end: usize,
+    project: impl Fn(std::collections::btree_map::Range<'_, usize, u64>) -> T,
+) -> Option<(u64, T)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -283,13 +315,7 @@ pub(crate) fn writes_guarded(start: usize, end: usize) -> Option<(u64, Vec<(usiz
         j.written.insert(page, now);
                 j.subpages.remove(&page);
     }
-    Some((
-        now,
-        j.written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    Some((now, project(j.written.range(first..last))))
 }
 
 /// Guarded blocks of view memory.
@@ -1387,6 +1413,23 @@ fn writable(at: usize) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn part_runs_cover_every_mask_exactly_once_in_maximal_runs() {
+        for mask in 0..=u16::MAX {
+            let mut seen = 0u16;
+            let mut previous = None;
+            for (first, end) in super::part_runs(mask) {
+                assert!(first < end && end <= 16);
+                assert!(previous.is_none_or(|p| p < first));
+                for bit in first..end {
+                    seen |= 1u16 << bit;
+                }
+                previous = Some(end);
+            }
+            assert_eq!(seen, mask);
+        }
+    }
+
+    #[test]
     fn fine_dirty_masks_require_a_current_stamp_and_prior_copy() {
         use super::*;
         let written = BTreeMap::from([(2usize, 7u64)]);
@@ -1709,6 +1752,11 @@ mod tests {
         assert!(changed);
         let (_, full) = writes(start, end, false).expect("watched");
         assert_eq!(full.into_iter().filter(|&(_, stamp)| stamp > later).collect::<Vec<_>>(), [(p / PAGE + 2, summary)]);
+        // Stamp-only callers must also leave the write in the journal.
+        unsafe { ((p + 3 * PAGE + 8) as *mut u8).write(3) };
+        let stamp = write_stamp(start, end, false).expect("watched");
+        let (_, pages) = writes(start, end, false).expect("watched");
+        assert!(pages.contains(&(p / PAGE + 3, stamp)));
         let mut plain = vec![0u8; PAGE];
         assert!(
             writes(

@@ -706,11 +706,11 @@ impl Shadow {
             let (first, last) = (min_addr.div_ceil(PAGE), max_addr / PAGE);
             if first < last {
                 let res = if mode == WATCHED_GUARDED {
-                    crate::watch::writes_guarded(first * PAGE, last * PAGE)
+                    crate::watch::guarded_write_stamp(first * PAGE, last * PAGE)
                 } else {
-                    crate::watch::writes(first * PAGE, last * PAGE, true)
+                    crate::watch::write_stamp(first * PAGE, last * PAGE, true)
                 };
-                if let Some((now, _)) = res {
+                if let Some(now) = res {
                     let base = start / PAGE;
                     let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                     for page in synced_pages {
@@ -971,11 +971,11 @@ impl Shadow {
             let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
             if first < last && !synced.is_empty() && mode != NOT_WATCHED {
                 let res = if mode == WATCHED_GUARDED {
-                    crate::watch::writes_guarded(first * PAGE, last * PAGE)
+                    crate::watch::guarded_write_stamp(first * PAGE, last * PAGE)
                 } else {
-                    crate::watch::writes(first * PAGE, last * PAGE, true)
+                    crate::watch::write_stamp(first * PAGE, last * PAGE, true)
                 };
-                if let Some((now, _)) = res {
+                if let Some(now) = res {
                     let base = start / PAGE;
                     let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                     for page in synced.into_iter().filter(|p| (first..last).contains(p)) {
@@ -1287,13 +1287,11 @@ impl Shadow {
                     if let Some(first) = run.take() {
                         bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
                     }
-                    for bit in 0..16usize {
-                        if mask & (1u16 << bit) != 0 {
-                            let lo = (page * PAGE + bit * 4096).max(from);
-                            let hi = (page * PAGE + (bit + 1) * 4096).min(to);
-                            if lo < hi {
-                                bytes += self.copy(lo, hi);
-                            }
+                    for (first, past) in crate::watch::part_runs(mask) {
+                        let lo = (page * PAGE + first * 4096).max(from);
+                        let hi = (page * PAGE + past * 4096).min(to);
+                        if lo < hi {
+                            bytes += self.copy(lo, hi);
                         }
                     }
                 } else {
