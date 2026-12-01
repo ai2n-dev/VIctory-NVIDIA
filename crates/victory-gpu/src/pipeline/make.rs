@@ -41,6 +41,8 @@ pub(crate) struct Pending {
     lost: AtomicBool,
     /// A pass over the screen (see [`GraphicsState::screen_pass`]).
     screen: bool,
+    /// Known one-shot scene producer, queued at creation in the opt-in profile.
+    scene_input: bool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw has used it yet.
     key: String,
@@ -101,6 +103,21 @@ pub(crate) fn shared(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsSta
     Arc::new(Pending::new(shaders, graphics))
 }
 
+// Scene-producer identities from BROADSIDE-RT 3c6961ebd (GPL-3.0).
+// Match exact container hashes only; never infer equivalence from shader names.
+// This affects scheduling, not shader identity or which commands execute.
+fn scene_producer_hash(hash: &str) -> bool {
+    matches!(hash,
+        "970c4fbb3b017c0e" | "068c90badc86f1fd" | "e4a7e088c7780ce8" |
+        "ebe4e53f031f5249" | "2cc4c197ee29e291" | "369cbe906ea72764" |
+        "61e54e90adccaf6a")
+}
+
+fn scene_early_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_SCENE_EARLY").is_some_and(|v| v == "1"))
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let mut key = blake3::Hasher::new();
@@ -109,8 +126,10 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let scene_input = scene_early_enabled() && shaders.iter().any(|s| scene_producer_hash(&s.hash));
         Pending {
-            screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            screen: scene_input || graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            scene_input,
             shaders,
             graphics,
             queued: AtomicBool::new(false),
@@ -156,6 +175,7 @@ impl Pending {
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
+        None if p.lost.load(Ordering::Acquire) => Some("pipeline worker lost".into()),
         None => Some("being made".into()),
         Some(None) => {
             let failed: Vec<String> = p
@@ -218,7 +238,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, true);
-        if p.lost.load(Ordering::Relaxed) {
+        if p.lost.load(Ordering::Acquire) {
             return None;
         }
         // Also with a world's worth queued: passes the title runs only once
@@ -248,12 +268,12 @@ fn start(p: &Arc<Pending>, demand: bool) {
     }
 }
 
-/// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// At creation, schedule known one-shot scene producers before first use
+/// in the experimental profile; otherwise retain historical demand prewarm.
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p, false);
+        start(p, p.scene_input);
     }
 }
 
@@ -351,7 +371,7 @@ fn wait_for_pipeline(p: &Pending, left: Duration) -> u64 {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.lost.load(Ordering::Acquire) {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -485,15 +505,25 @@ pub(super) fn worker_lost(id: u32) {
     let mut lost = None;
     AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| {
         if w.0 == id {
-            w.1.lost.store(true, Ordering::Relaxed);
-            lost = Some((w.1.screen, w.2));
+            lost = Some((w.1.clone(), w.2));
         }
         w.0 != id
     });
-    if let Some((screen, urgent_only)) = lost {
+    if let Some((p, urgent_only)) = lost {
+        // Publish the terminal state under the condition variable's mutex.
+        // Otherwise a waiter may miss the wake and spend the whole budget
+        // (up to 20 s for screen passes) on a pipeline no worker can finish.
+        mark_lost(&p);
         WAITING.fetch_sub(1, Ordering::Relaxed);
-        worker(LOST.fetch_add(1, Ordering::Relaxed), screen, urgent_only);
+        worker(LOST.fetch_add(1, Ordering::Relaxed), p.screen, urgent_only);
     }
+}
+
+fn mark_lost(p: &Pending) {
+    let (lock, done) = &DONE;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    p.lost.store(true, Ordering::Release);
+    done.notify_all();
 }
 
 /// Hands `p` to the workers (half the logical processors, 2 to 8, and two
@@ -548,6 +578,24 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_producers_match_only_known_container_hashes() {
+        assert!(scene_producer_hash("61e54e90adccaf6a"));
+        assert!(scene_producer_hash("970c4fbb3b017c0e"));
+        assert!(!scene_producer_hash("61e54e90adccaf6b"));
+        assert!(!scene_producer_hash("61e54e90"));
+        assert!(!scene_producer_hash(""));
+    }
+
+    #[test]
+    fn lost_pipeline_does_not_consume_wait_budget() {
+        let p = Pending::new(Vec::new(), None);
+        mark_lost(&p);
+        let elapsed = wait_for_pipeline(&p, Duration::from_secs(5));
+        assert!(elapsed < 1_000_000, "terminal pipeline consumed wait: {elapsed} us");
+        assert!(p.made.get().is_none());
+    }
 
     #[test]
     fn identical_live_compute_jobs_share_one_pending_and_release_normally() {
