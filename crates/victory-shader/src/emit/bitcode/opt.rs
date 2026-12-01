@@ -35,6 +35,55 @@
 //! the translation and so of the shader cache's key.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut rest = bytes;
+        while rest.len() >= 8 {
+            let (chunk, tail) = rest.split_at(8);
+            let w = u64::from_ne_bytes(chunk.try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+            rest = tail;
+        }
+        for &b in rest {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -198,17 +247,204 @@ pub(crate) struct Usage {
     pub atomic64: bool,
 }
 
-/// What makes two instructions without an effect the same value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Key {
-    Bin(u8, V, V),
-    Cast(u8, Ty, V),
-    Cmp(u8, V, V),
-    Select(V, V, V),
-    Extract(V, u32),
-    Call(u32, Vec<V>),
-    Gep(Ty, V, Vec<V>),
-    Load(V),
+const EMPTY_INST: u32 = u32::MAX;
+
+/// Flat open-addressed GVN table hashing instruction specs straight from
+/// `Module::insts` without cloning keys or allocating argument vectors.
+struct KnownTable {
+    buckets: Vec<(u64, u32)>,
+    len: usize,
+}
+
+impl KnownTable {
+    fn new() -> Self {
+        Self {
+            buckets: vec![(0, EMPTY_INST); 64],
+            len: 0,
+        }
+    }
+
+    fn reset(&mut self, cap_hint: usize) {
+        let want = (cap_hint.saturating_mul(2)).next_power_of_two().max(64);
+        if self.buckets.len() < want {
+            self.buckets.resize(want, (0, EMPTY_INST));
+        }
+        self.buckets.fill((0, EMPTY_INST));
+        self.len = 0;
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.buckets.len() * 2;
+        let old = std::mem::replace(&mut self.buckets, vec![(0, EMPTY_INST); new_cap]);
+        let mask = new_cap - 1;
+        for (h, id) in old {
+            if id == EMPTY_INST {
+                continue;
+            }
+            let mut idx = (h as usize) & mask;
+            while self.buckets[idx].1 != EMPTY_INST {
+                idx = (idx + 1) & mask;
+            }
+            self.buckets[idx] = (h, id);
+        }
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, m: &Module, hash: u64, inst: u32) -> Result<u32, ()> {
+        if (self.len + 1) * 2 >= self.buckets.len() {
+            self.grow();
+        }
+        let mask = self.buckets.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let (sh, sid) = self.buckets[idx];
+            if sid == EMPTY_INST {
+                self.buckets[idx] = (hash, inst);
+                self.len += 1;
+                return Err(());
+            }
+            if sh == hash && m.same_key(inst, sid) {
+                return Ok(sid);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Knuth Algorithm R backward-shift deletion (no tombstones).
+    #[inline]
+    fn remove(&mut self, hash: u64, inst: u32) {
+        let mask = self.buckets.len() - 1;
+        let mut r = (hash as usize) & mask;
+        loop {
+            let sid = self.buckets[r].1;
+            if sid == inst {
+                break;
+            }
+            if sid == EMPTY_INST {
+                return;
+            }
+            r = (r + 1) & mask;
+        }
+        self.len -= 1;
+        let mut j = (r + 1) & mask;
+        loop {
+            let (jh, jid) = self.buckets[j];
+            if jid == EMPTY_INST {
+                self.buckets[r] = (0, EMPTY_INST);
+                return;
+            }
+            let home = (jh as usize) & mask;
+            let displace = if j > r {
+                home <= r || home > j
+            } else {
+                home <= r && home > j
+            };
+            if displace {
+                self.buckets[r] = (jh, jid);
+                r = j;
+            }
+            j = (j + 1) & mask;
+        }
+    }
+}
+
+/// Generational open-addressed GVN table for intra-block `read` tracking:
+/// `clear()` bumps `epoch` in O(1) without zeroing buckets on every barrier/store.
+struct ReadTable {
+    buckets: Vec<(u64, u32, u32)>,
+    epoch: u32,
+    len: usize,
+}
+
+impl ReadTable {
+    fn new() -> Self {
+        Self {
+            buckets: vec![(0, 0, 0); 64],
+            epoch: 1,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.buckets.fill((0, 0, 0));
+            self.epoch = 1;
+        }
+    }
+
+    fn reset(&mut self, cap_hint: usize) {
+        let want = (cap_hint.saturating_mul(2)).next_power_of_two().max(64);
+        if self.buckets.len() < want {
+            self.buckets.resize(want, (0, 0, 0));
+        }
+        self.clear();
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.buckets.len() * 2;
+        let cur = self.epoch;
+        let old = std::mem::replace(&mut self.buckets, vec![(0, 0, 0); new_cap]);
+        let mask = new_cap - 1;
+        for (h, e, id) in old {
+            if e != cur {
+                continue;
+            }
+            let mut idx = (h as usize) & mask;
+            while self.buckets[idx].1 == cur {
+                idx = (idx + 1) & mask;
+            }
+            self.buckets[idx] = (h, cur, id);
+        }
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, m: &Module, hash: u64, inst: u32) -> Option<u32> {
+        if (self.len + 1) * 2 >= self.buckets.len() {
+            self.grow();
+        }
+        let mask = self.buckets.len() - 1;
+        let cur = self.epoch;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let (sh, se, sid) = self.buckets[idx];
+            if se != cur {
+                self.buckets[idx] = (hash, cur, inst);
+                self.len += 1;
+                return None;
+            }
+            if sh == hash && m.same_key(inst, sid) {
+                return Some(sid);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+struct MergeScratch {
+    repl: Vec<Option<V>>,
+    known: KnownTable,
+    read: ReadTable,
+    facts: Facts,
+    undo_known: Vec<(u64, u32)>,
+    undo_bits: Vec<u32>,
+    undo_compares: Vec<(u8, V, V)>,
+}
+
+impl MergeScratch {
+    fn new() -> Self {
+        Self {
+            repl: Vec::new(),
+            known: KnownTable::new(),
+            read: ReadTable::new(),
+            facts: Facts::new(0),
+            undo_known: Vec::new(),
+            undo_bits: Vec::new(),
+            undo_compares: Vec::new(),
+        }
+    }
 }
 
 /// The blocks reached from the entry, each after the blocks that dominate
@@ -238,19 +474,39 @@ fn opposite(p: u8) -> u8 {
     }
 }
 
-/// What holds in the block being walked: values that are a known bit there,
-/// and comparisons (by their operands) with a known outcome.
-#[derive(Default)]
+/// What holds in the block being walked: instruction values that are a known
+/// bit (`0 = unknown, 1 = false, 2 = true`) and comparisons with a known outcome.
 struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+    bits: Vec<u8>,
+    compares: FastMap<(u8, V, V), bool>,
 }
 
-/// The facts a block added, to forget when its part of the tree is done.
-#[derive(Default)]
+impl Facts {
+    fn new(inst_len: usize) -> Self {
+        Self {
+            bits: vec![0; inst_len],
+            compares: FastMap::default(),
+        }
+    }
+
+    #[inline]
+    fn get_bit(&self, v: V) -> Option<bool> {
+        match v {
+            V::Inst(i) => match self.bits[i as usize] {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Marks in the shared undo logs so leaving a subtree pops its facts without
+/// allocating a `Vec` per block.
 struct Learned {
-    bits: Vec<V>,
-    compares: Vec<(u8, V, V)>,
+    bits_from: usize,
+    compares_from: usize,
 }
 
 fn mask(bits: u32) -> u64 {
@@ -340,22 +596,58 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        let effects = if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS | DEAD) != 0 {
+            self.effects()
+        } else {
+            Vec::new()
+        };
         if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
+            let mut tree = if self.blocks.is_empty() {
+                None
+            } else {
+                Some(self.dominator_tree())
+            };
+            let mut escaped = if passes & BARRIERS != 0
+                && let Some(t) = &tree
+            {
+                self.escaped_globals(&t.order)
+            } else {
+                Vec::new()
+            };
+            let has_get_dims = self.funcs.iter().any(|f| f.name == "dx.op.getDimensions");
+            let mut scratch = MergeScratch::new();
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
-                if passes & FOLD != 0 {
-                    changed |= self.prune();
-                }
+                let mut changed = self.merge(
+                    passes,
+                    &effects,
+                    has_get_dims,
+                    tree.as_ref(),
+                    &escaped,
+                    &mut scratch,
+                );
+                let pruned = if passes & FOLD != 0 {
+                    self.prune()
+                } else {
+                    false
+                };
+                changed |= pruned;
                 if !changed {
                     break;
+                }
+                if pruned && !self.blocks.is_empty() {
+                    let t = self.dominator_tree();
+                    if passes & BARRIERS != 0 {
+                        escaped = self.escaped_globals(&t.order);
+                    }
+                    tree = Some(t);
                 }
             }
         }
         if passes & DEAD != 0 {
-            self.drop_dead();
+            self.drop_dead_with(Some(&effects));
         }
     }
 
@@ -464,13 +756,21 @@ impl Module {
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
     /// follows from it for the values `v` was made of.
-    fn learn(&self, v: V, holds: bool, facts: &mut Facts, learned: &mut Learned, depth: u32) {
+    fn learn(
+        &self,
+        v: V,
+        holds: bool,
+        facts: &mut Facts,
+        undo_bits: &mut Vec<u32>,
+        undo_compares: &mut Vec<(u8, V, V)>,
+        depth: u32,
+    ) {
         let V::Inst(i) = v else { return };
-        if facts.bits.contains_key(&v) {
+        if facts.bits[i as usize] != 0 {
             return;
         }
-        facts.bits.insert(v, holds);
-        learned.bits.push(v);
+        facts.bits[i as usize] = if holds { 2 } else { 1 };
+        undo_bits.push(i);
         if depth == 0 {
             return;
         }
@@ -478,12 +778,12 @@ impl Module {
             // Both terms of an `and` that holds hold; neither of an `or`
             // that does not.
             Op::Bin(Bin::And, a, b) if holds => {
-                self.learn(a, true, facts, learned, depth - 1);
-                self.learn(b, true, facts, learned, depth - 1);
+                self.learn(a, true, facts, undo_bits, undo_compares, depth - 1);
+                self.learn(b, true, facts, undo_bits, undo_compares, depth - 1);
             }
             Op::Bin(Bin::Or, a, b) if !holds => {
-                self.learn(a, false, facts, learned, depth - 1);
-                self.learn(b, false, facts, learned, depth - 1);
+                self.learn(a, false, facts, undo_bits, undo_compares, depth - 1);
+                self.learn(b, false, facts, undo_bits, undo_compares, depth - 1);
             }
             Op::Bin(Bin::Xor, a, b) => {
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
@@ -491,14 +791,14 @@ impl Module {
                     (Some((1, k)), None) => (b, k),
                     _ => return,
                 };
-                self.learn(x, holds != (k != 0), facts, learned, depth - 1);
+                self.learn(x, holds != (k != 0), facts, undo_bits, undo_compares, depth - 1);
             }
             // The opposite comparison of the same operands.
             Op::Cmp(p, a, b) => {
                 let key = (opposite(p), a, b);
                 if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
                     e.insert(!holds);
-                    learned.compares.push(key);
+                    undo_compares.push(key);
                 }
             }
             _ => {}
@@ -769,36 +1069,118 @@ impl Module {
         }
     }
 
-    fn key(&self, i: u32) -> Option<Key> {
+    #[inline]
+    fn bin_commutes(&self, op: Bin, ty: Ty) -> bool {
+        matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+            && self.int_bits(ty).is_some()
+    }
+
+    #[inline]
+    fn key_hash(&self, i: u32, check_get_dims: bool) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
         let inst = &self.insts[i as usize];
-        Some(match &inst.op {
+        let mut h = FxHasher::default();
+        match &inst.op {
             Op::Bin(op, a, b) => {
-                // Integer sums, products and bit operations whichever way
-                // round; float ones as written (which NaN an operation of
-                // two NaNs gives is the hardware's choice by operand).
-                let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                    && self.int_bits(inst.ty).is_some();
-                let (a, b) = if commutes && b < a {
+                let (a, b) = if self.bin_commutes(*op, inst.ty) && b < a {
                     (*b, *a)
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                h.write_u8(1);
+                h.write_u8(*op as u8);
+                a.hash(&mut h);
+                b.hash(&mut h);
             }
-            Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
-            Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
-            Op::Select(c, t, f) => Key::Select(*c, *t, *f),
-            Op::Extract(a, n) => Key::Extract(*a, *n),
+            Op::Cast(op, v) => {
+                h.write_u8(2);
+                h.write_u8(*op as u8);
+                inst.ty.0.hash(&mut h);
+                v.hash(&mut h);
+            }
+            Op::Cmp(p, a, b) => {
+                h.write_u8(3);
+                h.write_u8(*p);
+                a.hash(&mut h);
+                b.hash(&mut h);
+            }
+            Op::Select(c, t, f) => {
+                h.write_u8(4);
+                c.hash(&mut h);
+                t.hash(&mut h);
+                f.hash(&mut h);
+            }
+            Op::Extract(a, n) => {
+                h.write_u8(5);
+                a.hash(&mut h);
+                n.hash(&mut h);
+            }
             // Preserve resource size queries at their original use sites.
             // Belobug 4eb6cfdf (GPL-3.0): sharing getDimensions across
             // blocks crashes the RDNA4 driver compiler on some compute PSOs.
-            // Other pure calls remain eligible for common-subexpression reuse.
-            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.getDimensions" => return None,
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
-            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
-            Op::Load(p) => Key::Load(*p),
+            Op::Call(f, _)
+                if check_get_dims && self.funcs[*f as usize].name == "dx.op.getDimensions" =>
+            {
+                return None;
+            }
+            Op::Call(f, args) => {
+                h.write_u8(6);
+                f.hash(&mut h);
+                args.len().hash(&mut h);
+                for a in args {
+                    a.hash(&mut h);
+                }
+            }
+            Op::Gep(ty, p, idx) => {
+                h.write_u8(7);
+                ty.0.hash(&mut h);
+                p.hash(&mut h);
+                idx.len().hash(&mut h);
+                for x in idx {
+                    x.hash(&mut h);
+                }
+            }
+            Op::Load(p) => {
+                h.write_u8(8);
+                p.hash(&mut h);
+            }
             _ => return None,
-        })
+        }
+        Some(h.finish())
+    }
+
+    #[inline]
+    fn same_key(&self, i: u32, j: u32) -> bool {
+        let ia = &self.insts[i as usize];
+        let ib = &self.insts[j as usize];
+        match (&ia.op, &ib.op) {
+            (Op::Bin(op1, a1, b1), Op::Bin(op2, a2, b2)) => {
+                if op1 != op2 {
+                    return false;
+                }
+                let (a1, b1) = if self.bin_commutes(*op1, ia.ty) && b1 < a1 {
+                    (*b1, *a1)
+                } else {
+                    (*a1, *b1)
+                };
+                let (a2, b2) = if self.bin_commutes(*op2, ib.ty) && b2 < a2 {
+                    (*b2, *a2)
+                } else {
+                    (*a2, *b2)
+                };
+                a1 == a2 && b1 == b2
+            }
+            (Op::Cast(op1, v1), Op::Cast(op2, v2)) => op1 == op2 && ia.ty == ib.ty && v1 == v2,
+            (Op::Cmp(p1, a1, b1), Op::Cmp(p2, a2, b2)) => p1 == p2 && a1 == a2 && b1 == b2,
+            (Op::Select(c1, t1, f1), Op::Select(c2, t2, f2)) => c1 == c2 && t1 == t2 && f1 == f2,
+            (Op::Extract(a1, n1), Op::Extract(a2, n2)) => a1 == a2 && n1 == n2,
+            (Op::Call(f1, args1), Op::Call(f2, args2)) => f1 == f2 && args1 == args2,
+            (Op::Gep(ty1, p1, idx1), Op::Gep(ty2, p2, idx2)) => {
+                ty1 == ty2 && p1 == p2 && idx1 == idx2
+            }
+            (Op::Load(p1), Op::Load(p2)) => p1 == p2,
+            _ => false,
+        }
     }
 
     /// Per global: whether its address (or any GEP derived from it) escapes
@@ -880,22 +1262,45 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`BARRIERS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(
+        &mut self,
+        passes: u32,
+        effects: &[Effect],
+        has_get_dims: bool,
+        tree: Option<&Tree>,
+        escaped: &[bool],
+        scratch: &mut MergeScratch,
+    ) -> bool {
+        let Some(tree) = tree else {
+            return false;
+        };
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
-        let tree = self.dominator_tree();
-        let escaped = if passes & BARRIERS != 0 {
-            self.escaped_globals(&tree.order)
-        } else {
-            Vec::new()
-        };
-        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let n_insts = self.insts.len();
+        scratch.repl.clear();
+        scratch.repl.resize(n_insts, None);
+        scratch.facts.bits.clear();
+        scratch.facts.bits.resize(n_insts, 0);
+        scratch.facts.compares.clear();
+        scratch.known.reset(n_insts / 2);
+        scratch.read.reset(n_insts / 4);
+        scratch.undo_known.clear();
+        scratch.undo_bits.clear();
+        scratch.undo_compares.clear();
+
+        let repl = &mut scratch.repl;
+        let known = &mut scratch.known;
+        let read = &mut scratch.read;
+        let facts = &mut scratch.facts;
+        let undo_known = &mut scratch.undo_known;
+        let undo_bits = &mut scratch.undo_bits;
+        let undo_compares = &mut scratch.undo_compares;
+
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
-        if passes & FOLD != 0 {
+        if passes & FOLD != 0 && self.blocks.iter().any(|b| !b.phis.is_empty()) {
             let mut again = true;
             while again {
                 again = false;
@@ -910,7 +1315,7 @@ impl Module {
                         let mut one = None;
                         let mut same = true;
                         for &(v, _) in incoming {
-                            let v = resolve(&repl, v);
+                            let v = resolve(repl, v);
                             if v == V::Inst(p) {
                                 continue;
                             }
@@ -935,46 +1340,50 @@ impl Module {
                 }
             }
         }
-        // The values every path to the block being walked has computed
-        // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
-        // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
-        let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(usize, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
-                    for k in keys {
-                        known.remove(&k);
+                Step::Leave(known_from, learned) => {
+                    for (h, id) in undo_known.drain(known_from..) {
+                        known.remove(h, id);
                     }
-                    for v in learned.bits {
-                        facts.bits.remove(&v);
+                    for v in undo_bits.drain(learned.bits_from..) {
+                        facts.bits[v as usize] = 0;
                     }
-                    for k in learned.compares {
+                    for k in undo_compares.drain(learned.compares_from..) {
                         facts.compares.remove(&k);
                     }
                     continue;
                 }
             };
-            let mut added = Vec::new();
+            let known_from = undo_known.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
-            let mut learned = Learned::default();
+            let learned = Learned {
+                bits_from: undo_bits.len(),
+                compares_from: undo_compares.len(),
+            };
             if passes & FACTS != 0
                 && let [p] = tree.preds[b][..]
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(resolve(&repl, c), b == t, &mut facts, &mut learned, 8);
+                self.learn(
+                    resolve(repl, c),
+                    b == t,
+                    facts,
+                    undo_bits,
+                    undo_compares,
+                    8,
+                );
             }
-            let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
+            let known_bit = |facts: &Facts, v: V| match facts.get_bit(v) {
                 Some(true) => yes,
                 Some(false) => no,
                 None => v,
@@ -982,7 +1391,7 @@ impl Module {
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: FastMap<Vec<(usize, V)>, V> = FastMap::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -993,7 +1402,7 @@ impl Module {
                     };
                     let mut key: Vec<(usize, V)> = incoming
                         .iter()
-                        .map(|&(v, from)| (from, resolve(&repl, v)))
+                        .map(|&(v, from)| (from, resolve(repl, v)))
                         .collect();
                     key.sort();
                     // The type too: an undefined value of one type is not
@@ -1010,14 +1419,15 @@ impl Module {
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
+            let mut kept = std::mem::take(&mut self.blocks[b].body);
+            let mut kept_len = 0usize;
             let mut barriers = BarrierState::default();
             let mut dropped_kept = false;
-            for i in body {
+            for idx in 0..kept.len() {
+                let i = kept[idx];
                 map_operands(&mut self.insts[i as usize].op, |v| {
-                    let v = resolve(&repl, v);
-                    let bit = known_bit(&facts, v);
+                    let v = resolve(repl, v);
+                    let bit = known_bit(facts, v);
                     changed |= bit != v;
                     bit
                 });
@@ -1036,42 +1446,44 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let class = self.class(effects, i);
                 if passes & REUSE != 0
                     && class == Effect::Pure
-                    && let Some(key) = self.key(i)
+                    && let Some(hash) = self.key_hash(i, has_get_dims)
                 {
-                    if let Some(&first) = known.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                    match known.get_or_insert(self, hash, i) {
+                        Ok(first) => {
+                            repl[i as usize] = Some(V::Inst(first));
+                            changed = true;
+                            continue;
+                        }
+                        Err(()) => {
+                            undo_known.push((hash, i));
+                        }
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Some(key) = self.key(i)
+                    && let Some(hash) = self.key_hash(i, has_get_dims)
+                    && let Some(first) = read.get_or_insert(self, hash, i)
                 {
-                    if let Some(&first) = read.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
-                    }
-                    read.insert(key, V::Inst(i));
+                    repl[i as usize] = Some(V::Inst(first));
+                    changed = true;
+                    continue;
                 }
                 if class == Effect::Writes {
                     read.clear();
                 }
                 if passes & BARRIERS != 0 {
-                    match self.insts[i as usize].op.clone() {
+                    let inst_ty = self.insts[i as usize].ty;
+                    match &self.insts[i as usize].op {
                         Op::Load(_) if class == Effect::Pure => {
                             barriers.on_load(PtrRoot::ConstGlobal);
                         }
                         Op::Load(ptr) => {
-                            barriers.on_load(self.barrier_ptr_root(ptr, &escaped));
+                            barriers.on_load(self.barrier_ptr_root(*ptr, escaped));
                         }
                         Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) => {
                             barriers.reset();
@@ -1079,11 +1491,11 @@ impl Module {
                         Op::Call(f, args) => match class {
                             Effect::Reads | Effect::Lanes => barriers.reset(),
                             Effect::Pure => {
-                                if self.funcs[f as usize].attr != Some(Attr::ReadNone) {
+                                if self.funcs[*f as usize].attr != Some(Attr::ReadNone) {
                                     barriers.reset();
                                 }
                             }
-                            Effect::Writes => match write_kind(&self.funcs[f as usize]) {
+                            Effect::Writes => match write_kind(&self.funcs[*f as usize]) {
                                 WriteKind::Barrier => {
                                     let mode = if args.len() == 2
                                         && self.int_k(args[0]).is_some_and(|(_, op)| op == 80)
@@ -1092,9 +1504,7 @@ impl Module {
                                     } else {
                                         None
                                     };
-                                    if self.types[self.insts[i as usize].ty.0 as usize]
-                                        == TypeDef::Void
-                                    {
+                                    if self.types[inst_ty.0 as usize] == TypeDef::Void {
                                         if let (Some(prev), Some(m)) = (barriers.adj, mode)
                                             && (prev & m) == m
                                         {
@@ -1102,7 +1512,7 @@ impl Module {
                                             continue;
                                         }
                                         if let Some(m) = mode {
-                                            let next_pos = kept.len();
+                                            let next_pos = kept_len;
                                             barriers.rar = match barriers.rar {
                                                 RarState::AfterAnchor {
                                                     anchor_mode,
@@ -1173,10 +1583,10 @@ impl Module {
                                 }
                                 WriteKind::OutputOnly => barriers.on_non_lds_sink_store(),
                                 WriteKind::ResourceMemory => {
-                                    let name = self.funcs[f as usize]
+                                    let name = self.funcs[*f as usize]
                                         .name
                                         .strip_prefix("dx.op.")
-                                        .unwrap_or(&self.funcs[f as usize].name);
+                                        .unwrap_or(&self.funcs[*f as usize].name);
                                     if name.starts_with("atomic") {
                                         barriers.reset();
                                     } else {
@@ -1189,8 +1599,10 @@ impl Module {
                         _ => {}
                     }
                 }
-                kept.push(i);
+                kept[kept_len] = i;
+                kept_len += 1;
             }
+            kept.truncate(kept_len);
             if passes & BARRIERS != 0 && matches!(self.blocks[b].term, Some(Term::Ret)) {
                 match barriers.rar {
                     RarState::AfterMid {
@@ -1216,29 +1628,47 @@ impl Module {
             }
             self.blocks[b].body = kept;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                let c = known_bit(&facts, resolve(&repl, c));
+                let c = known_bit(facts, resolve(repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
-            for &c in tree.children[b].iter().rev() {
-                steps.push(Step::Enter(c));
+            let children = &tree.children[b];
+            if !steps.is_empty() || !children.is_empty() {
+                steps.push(Step::Leave(known_from, learned));
+                for &c in children.iter().rev() {
+                    steps.push(Step::Enter(c));
+                }
             }
         }
         if !changed {
             return false;
         }
         // Everything that read a replaced value reads its replacement
-        // (joins read values from blocks walked after them).
-        for blk in &mut self.blocks {
-            blk.phis.retain(|&p| repl[p as usize].is_none());
-            if let Some(Term::CondBr(c, t, f)) = blk.term {
-                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+        // (joins can read values from blocks walked after them, and
+        // unreachable blocks if any were skipped by the dominator walk).
+        let all_reached = tree.order.len() == self.blocks.len();
+        let has_phis = self.blocks.iter().any(|blk| !blk.phis.is_empty());
+        if has_phis || !all_reached {
+            for blk in &mut self.blocks {
+                if !blk.phis.is_empty() {
+                    blk.phis.retain(|&p| repl[p as usize].is_none());
+                }
+                if !all_reached
+                    && let Some(Term::CondBr(c, t, f)) = blk.term
+                {
+                    blk.term = Some(Term::CondBr(resolve(repl, c), t, f));
+                }
             }
-        }
-        let (blocks, insts) = (&self.blocks, &mut self.insts);
-        for blk in blocks {
-            for &i in blk.phis.iter().chain(&blk.body) {
-                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            let (blocks, insts) = (&self.blocks, &mut self.insts);
+            for blk in blocks {
+                if !all_reached {
+                    for &i in blk.phis.iter().chain(&blk.body) {
+                        map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
+                    }
+                } else {
+                    for &i in &blk.phis {
+                        map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
+                    }
+                }
             }
         }
         true
@@ -1298,8 +1728,20 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
+    #[allow(dead_code)]
     fn drop_dead(&mut self) {
-        let effects = self.effects();
+        self.drop_dead_with(None);
+    }
+
+    fn drop_dead_with(&mut self, effects: Option<&[Effect]>) {
+        let owned_effects;
+        let effects = match effects {
+            Some(e) => e,
+            None => {
+                owned_effects = self.effects();
+                &owned_effects
+            }
+        };
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -2770,5 +3212,46 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    #[ignore = "synthetic CPU release benchmark"]
+    fn bench_optimise_and_write() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Workload 1: batch of 200 complex multi-block programs (`random_program`)
+        let base_programs: Vec<Module> = (0..200).map(random_program).collect();
+        let num_progs = base_programs.len() as f64;
+        let mut total_insts = 0usize;
+        for m in &base_programs {
+            total_insts += m.insts.len();
+        }
+        let mut opt_elapsed = std::time::Duration::ZERO;
+        let mut write_elapsed = std::time::Duration::ZERO;
+        let mut out_bytes = 0usize;
+        let mut checksum = 0u64;
+        for mut m in base_programs {
+            let t0 = Instant::now();
+            m.optimise(ALL);
+            opt_elapsed += t0.elapsed();
+            let t1 = Instant::now();
+            let bytes = m.write();
+            write_elapsed += t1.elapsed();
+            out_bytes += bytes.len();
+            checksum = checksum.wrapping_add(bytes.iter().map(|&b| u64::from(b)).sum::<u64>());
+            black_box(bytes);
+        }
+        assert_eq!(out_bytes, 314784, "optimised bitcode size must match baseline");
+        assert_eq!(checksum, 0x17c61e0, "optimised bitcode checksum must match baseline");
+        println!(
+            "shader_pipeline_batch(200 programs, {total_insts} insts): opt={:?} ({:.2} us/prog) | \
+             write={:?} ({:.2} us/prog) | total={:?} | bytes={out_bytes} | sum={checksum:#x}",
+            opt_elapsed,
+            opt_elapsed.as_secs_f64() * 1e6 / num_progs,
+            write_elapsed,
+            write_elapsed.as_secs_f64() * 1e6 / num_progs,
+            opt_elapsed + write_elapsed,
+        );
     }
 }
