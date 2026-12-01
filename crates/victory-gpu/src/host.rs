@@ -308,8 +308,14 @@ struct Retired {
     /// The video memory it holds as far as the retiring code knows (0 if
     /// it did not say), counted in [`crate::memstat::RETIRED_BYTES`].
     bytes: u64,
-    #[allow(dead_code)]
-    object: Box<dyn std::any::Any>,
+    object: RetiredObject,
+}
+
+/// Only typed, free-threaded D3D12 COM references go to the background
+/// worker. Other owners retain their existing synchronous destruction path.
+enum RetiredObject {
+    Inline(Box<dyn std::any::Any>),
+    Resource(ID3D12Resource),
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -325,6 +331,16 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// is kept waiting for the GPU shows in the memory report and in the
 /// pressure that shortens the wait ([`KeepPolicy`]).
 pub(crate) fn retire_bytes<T: 'static>(object: T, bytes: u64) {
+    enqueue_retired(RetiredObject::Inline(Box::new(object)), bytes);
+}
+
+/// Descriptor-slot COM reference: no per-reference boxing, and eligible
+/// for background destruction only after the normal retirement checks.
+pub(crate) fn retire_resource(resource: ID3D12Resource) {
+    enqueue_retired(RetiredObject::Resource(resource), 0);
+}
+
+fn enqueue_retired(object: RetiredObject, bytes: u64) {
     // An object's destructor can retire resources with a later GPU use
     // than the object itself. Every retirement takes its own snapshot.
     let submission = STARTED.load(Ordering::Acquire);
@@ -336,7 +352,7 @@ pub(crate) fn retire_bytes<T: 'static>(object: T, bytes: u64) {
         frame,
         at: std::time::Instant::now(),
         bytes,
-        object: Box::new(object),
+        object,
     });
 }
 
@@ -426,6 +442,57 @@ fn expired(
         .count()
 }
 
+/// Bounded worker for already-eligible descriptor references. The original
+/// fence, frame and time/pressure conditions are unchanged. Inspired by
+/// fxceless/victory-fork #1349 (Ym1r1710) and trustno1 #4138 (steven-seagull27).
+/// Opt-in until same-scene A/B and device stability are verified.
+const REAP_BATCH: usize = 4096;
+const REAP_QUEUE: usize = 2;
+
+fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<Vec<ID3D12Resource>>> {
+    if cfg!(test) {
+        return None;
+    }
+    static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<Vec<ID3D12Resource>>>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        if !std::env::var_os("VICTORY_REAPER").is_some_and(|v| v == "1") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(REAP_QUEUE);
+        std::thread::Builder::new().name("victory-reaper".into())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    release_resources(batch);
+                }
+            }).ok()?;
+        Some(tx)
+    }).as_ref()
+}
+
+fn release_resources(batch: Vec<ID3D12Resource>) {
+    let n = batch.len() as u64;
+    drop(batch);
+    crate::memstat::sub(&crate::memstat::RETIRED_COUNT, n);
+}
+
+/// Nonblocking admission; saturation and worker failure return ownership
+/// to the caller for synchronous destruction, never leak or wait.
+fn try_reap<T>(sender: &std::sync::mpsc::SyncSender<T>, item: T) -> Option<T> {
+    match sender.try_send(item) {
+        Ok(()) => None,
+        Err(std::sync::mpsc::TrySendError::Full(item) |
+            std::sync::mpsc::TrySendError::Disconnected(item)) => Some(item),
+    }
+}
+
+fn hand_off_resources(sender: &std::sync::mpsc::SyncSender<Vec<ID3D12Resource>>, batch: &mut Vec<ID3D12Resource>) {
+    if !batch.is_empty() {
+        if let Some(returned) = try_reap(sender, std::mem::take(batch)) {
+            release_resources(returned);
+        }
+    }
+}
+
 /// Drops what waited for submissions up to `finished` and is old enough
 /// in presented frames.
 fn bury(finished: u64) {
@@ -455,11 +522,35 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    for r in &done {
-        crate::memstat::sub(&crate::memstat::RETIRED_BYTES, r.bytes);
-        crate::memstat::sub(&crate::memstat::RETIRED_COUNT, 1);
+    if done.is_empty() {
+        return;
     }
-    drop(done);
+    let sender = reaper();
+    let mut resources = Vec::new();
+    for r in done {
+        match r.object {
+            RetiredObject::Resource(resource) if sender.is_some() => {
+                debug_assert_eq!(r.bytes, 0);
+                resources.push(resource);
+                if resources.len() == REAP_BATCH {
+                    hand_off_resources(sender.unwrap(), &mut resources);
+                }
+            }
+            object => {
+                // Preserve the original synchronous path for arbitrary
+                // owners, including nested retirement and pooled slots.
+                match object {
+                    RetiredObject::Inline(object) => drop(object),
+                    RetiredObject::Resource(resource) => drop(resource),
+                }
+                crate::memstat::sub(&crate::memstat::RETIRED_BYTES, r.bytes);
+                crate::memstat::sub(&crate::memstat::RETIRED_COUNT, 1);
+            }
+        }
+    }
+    if let Some(sender) = sender {
+        hand_off_resources(sender, &mut resources);
+    }
 }
 
 /// Time spent in submissions since the last frame-rate line, in
@@ -1458,7 +1549,7 @@ mod tests {
             frame,
             at: std::time::Instant::now() - age,
             bytes: 0,
-            object: Box::new(()),
+            object: RetiredObject::Inline(Box::new(())),
         }
     }
 
@@ -1494,7 +1585,7 @@ mod tests {
             frame: 0,
             at: std::time::Instant::now(),
             bytes: 0,
-            object: Box::new(object),
+            object: RetiredObject::Inline(Box::new(object)),
         }
     }
 
@@ -1700,6 +1791,32 @@ mod tests {
             growth < 64,
             "handle count grew by {growth} ({before} -> {after}) over {CYCLES} list+wait cycles"
         );
+    }
+
+    #[test]
+    fn reaper_backpressure_returns_ownership_without_waiting_or_leaking() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        struct Probe(Arc<AtomicUsize>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::sync_channel(REAP_QUEUE);
+        for _ in 0..REAP_QUEUE {
+            assert!(try_reap(&tx, Probe(drops.clone())).is_none());
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(try_reap(&tx, Probe(drops.clone())).expect("full queue"));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        for _ in 0..REAP_QUEUE {
+            drop(rx.recv().unwrap());
+        }
+        drop(rx);
+        drop(try_reap(&tx, Probe(drops.clone())).expect("disconnected worker"));
+        assert_eq!(drops.load(Ordering::SeqCst), REAP_QUEUE + 2);
     }
 
     #[test]

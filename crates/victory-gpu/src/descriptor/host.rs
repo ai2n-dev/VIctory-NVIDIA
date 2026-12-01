@@ -258,7 +258,7 @@ impl Drop for HostHeap {
     fn drop(&mut self) {
         if let Ok(mut kept) = self.kept.lock() {
             for res in kept.drain(..).flatten() {
-                crate::host::retire(res);
+                crate::host::retire_resource(res);
             }
         }
         if let Ok(mut texs) = self.kept_textures.lock() {
@@ -1378,7 +1378,7 @@ impl HostHeap {
             }
         };
         if let Some(old) = old {
-            crate::host::retire(old);
+            crate::host::retire_resource(old);
         }
         if let Some(old_tex) = old_tex {
             crate::host::retire(old_tex);
