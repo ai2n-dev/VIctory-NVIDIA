@@ -281,7 +281,7 @@ impl Shader {
                             let half = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap_or([0; 8]));
                             format!("{:016x}{:016x}", half(0), half(8))
                         }),
-                        "shader translated"
+                        "host shader ready (cache or translation)"
                     ),
                     Err(e) => tracing::warn!(
                         stage = self.stage,
@@ -446,7 +446,7 @@ pub(crate) fn translate_linked(
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
     let target = crate::host::host().map_or(victory_shader::emit::Target::ANY, |h| h.target());
-    let result = match victory_shader::emit::translate_linked(
+    let result = match crate::shader_cache::linked_shader(
         &ms.container,
         ps.map(|p| p.container.as_slice()),
         target,

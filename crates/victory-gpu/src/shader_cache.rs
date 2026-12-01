@@ -249,6 +249,81 @@ fn cached(
     (converter.translate)(container)
 }
 
+/// Linked mesh/pixel translations need a different cache entry from
+/// either standalone shader: output pruning depends on both containers.
+type Linked = (HostShader, Option<HostShader>);
+
+#[cfg(windows)]
+pub(crate) fn linked_shader(ms: &[u8], ps: Option<&[u8]>, target: Target) -> Result<Linked, String> {
+    let translate = || victory_shader::emit::translate_linked(ms, ps, target)
+        .map_err(|e| e.to_string());
+    let Some(cache) = CACHE.get() else { return translate() };
+    let mut namespace = blake3::Hasher::new();
+    namespace.update(&key(build(), target));
+    // Preserve patch-dependent identity for both stages. This cache has
+    // never had an on-disk format, so it cannot collide with old entries.
+    namespace.update(format!("{:?}", victory_shader::native::diagnostic_patches()).as_bytes());
+    cached_linked(cache, namespace.finalize().as_bytes(), ms, ps, translate)
+}
+
+#[cfg(any(windows, test))]
+struct TranslateLinked<F>(F);
+
+#[cfg(any(windows, test))]
+impl<F: Fn() -> Result<Linked, String> + Send + Sync> Converter for TranslateLinked<F> {
+    fn id(&self) -> &'static str { "shader.linked.dxil" }
+    fn version(&self) -> u32 { 1 }
+    fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let (ms, ps) = (self.0)().map_err(anyhow::Error::msg)?;
+        let mesh = encode(&ms);
+        let pixel = ps.as_ref().map(encode).unwrap_or_default();
+        let mut out = Vec::with_capacity(8 + mesh.len() + pixel.len());
+        out.extend((mesh.len() as u64).to_le_bytes());
+        out.extend(mesh);
+        out.extend(pixel);
+        Ok(out)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn decode_linked(bytes: &[u8], has_pixel: bool) -> Option<Linked> {
+    let n = usize::try_from(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?)).ok()?;
+    let (ms, ps) = bytes.get(8..)?.split_at_checked(n)?;
+    let mesh = decode(ms)?;
+    if mesh.stage != HwStage::Ms { return None }
+    let pixel = if has_pixel {
+        let pixel = decode(ps)?;
+        if pixel.stage != HwStage::Ps { return None }
+        Some(pixel)
+    } else {
+        if !ps.is_empty() { return None }
+        None
+    };
+    Some((mesh, pixel))
+}
+
+#[cfg(any(windows, test))]
+fn cached_linked(
+    cache: &Cache, namespace: &[u8; 32], ms: &[u8], ps: Option<&[u8]>,
+    translate: impl Fn() -> Result<Linked, String> + Send + Sync,
+) -> Result<Linked, String> {
+    let mut input = namespace.to_vec();
+    input.extend((ms.len() as u64).to_le_bytes());
+    input.extend(ms);
+    input.push(u8::from(ps.is_some()));
+    if let Some(ps) = ps { input.extend(ps); }
+    let converter = TranslateLinked(translate);
+    for _ in 0..2 {
+        let path = cache.get_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?;
+        if let Some(pair) = std::fs::read(&path).ok().and_then(|b| decode_linked(&b, ps.is_some())) {
+            return Ok(pair);
+        }
+        tracing::warn!(path = %path.display(), "unreadable linked shader cache entry");
+        let _ = std::fs::remove_file(path);
+    }
+    (converter.0)()
+}
+
 const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
@@ -459,6 +534,33 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
+    }
+
+    #[test]
+    fn linked_cache_reuses_pair_and_separates_pixel_and_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("linked")).unwrap();
+        let runs = AtomicU64::new(0);
+        let mut mesh = shader();
+        mesh.stage = HwStage::Ms;
+        let pixel = shader();
+        let translate = || {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok((mesh.clone(), Some(pixel.clone())))
+        };
+        let namespace = [1u8; 32];
+        for _ in 0..2 {
+            let pair = cached_linked(&cache, &namespace, b"mesh", Some(b"pixel"), translate).unwrap();
+            assert_eq!(pair.0, mesh);
+            assert_eq!(pair.1, Some(pixel.clone()));
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        let _ = cached_linked(&cache, &namespace, b"mesh", Some(b"other pixel"), translate).unwrap();
+        let _ = cached_linked(&cache, &[2; 32], b"mesh", Some(b"pixel"), translate).unwrap();
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+        let pair = cached_linked(&cache, &namespace, b"mesh", None, || Ok((mesh.clone(), None))).unwrap();
+        assert_eq!(pair.0, mesh);
+        assert!(pair.1.is_none());
     }
 
     #[test]
