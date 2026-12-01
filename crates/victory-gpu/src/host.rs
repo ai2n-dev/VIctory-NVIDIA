@@ -6240,26 +6240,44 @@ struct Candidate {
     hwnd: usize,
     /// Carries [`TITLE_HOOK`]: a window the title made.
     hooked: bool,
-    /// Its client area is not empty.
-    sized: bool,
+    /// Client area in pixels; zero for an empty or unavailable rectangle.
+    area: u64,
+    /// Known system/auxiliary window, never a presentation target.
+    auxiliary: bool,
 }
 
-/// Which of `candidates` (in z-order, topmost first) is the title's: the
-/// one our hook marked, else the first with a client area. Pure, for testing.
+fn client_area(rect: RECT) -> u64 {
+    let width = (i64::from(rect.right) - i64::from(rect.left)).max(0) as u64;
+    let height = (i64::from(rect.bottom) - i64::from(rect.top)).max(0) as u64;
+    width.saturating_mul(height)
+}
+
+fn auxiliary_window_class(class: &[u16]) -> bool {
+    ["PseudoConsoleWindow", "UAC_InputIndicatorOverlayWnd", "TF_FloatingLangBar_WndTitle"]
+        .iter()
+        .any(|name| name.encode_utf16().eq(class.iter().copied()))
+}
+
+/// Prefer the title hook, even before its client area has been laid out.
+/// Otherwise choose the largest nonempty non-auxiliary client area.
+/// On a tie, keep the first candidate in z-order.
 fn pick_title_window(candidates: &[Candidate]) -> Option<usize> {
     candidates
         .iter()
-        .find(|c| c.hooked)
-        .or_else(|| candidates.iter().find(|c| c.sized))
+        .find(|c| c.hooked && !c.auxiliary)
+        .or_else(|| {
+            candidates
+                .iter()
+                .rev()
+                .filter(|c| !c.auxiliary && c.area != 0)
+                .max_by_key(|c| c.area)
+        })
         .map(|c| c.hwnd)
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one. Not simply the first visible one: started under a
-/// pseudoconsole (from Windows Terminal, or by a process that has one), this
-/// process also owns a visible `PseudoConsoleWindow` of 0x0 pixels. When
-/// that one was above the title's window in z-order, the swap chain was made
-/// for it, and the title's window stayed white with no frame ever shown.
+/// A visible top-level window of this process, preferably one the title
+/// made. Input indicators and pseudoconsole windows can be above the game
+/// in z-order, even with nonempty client areas. Never target those.
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
@@ -6269,10 +6287,22 @@ fn title_window() -> Option<HWND> {
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                let mut area = RECT::default();
-                let sized = GetClientRect(hwnd, &mut area).is_ok() && area.right > area.left && area.bottom > area.top;
+                let mut rect = RECT::default();
+                let area = if GetClientRect(hwnd, &mut rect).is_ok() {
+                    client_area(rect)
+                } else {
+                    0
+                };
+                let mut class = [0u16; 256];
+                let len = GetClassNameW(hwnd, &mut class);
+                let auxiliary = len > 0 && auxiliary_window_class(&class[..len as usize]);
                 let hooked = !GetPropW(hwnd, TITLE_HOOK).0.is_null();
-                (*(found.0 as *mut Vec<Candidate>)).push(Candidate { hwnd: hwnd.0 as usize, hooked, sized });
+                (*(found.0 as *mut Vec<Candidate>)).push(Candidate {
+                    hwnd: hwnd.0 as usize,
+                    hooked,
+                    area,
+                    auxiliary,
+                });
             }
         }
         true.into()
@@ -6281,10 +6311,11 @@ fn title_window() -> Option<HWND> {
     // SAFETY: the callback only adds to `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
     let picked = pick_title_window(&found);
-    if !found.iter().any(|c| c.hooked) {
+    if !found.iter().any(|c| c.hooked && !c.auxiliary) {
         tracing::info!(
             windows = found.len(),
-            "no window of the title's among ours: presenting to the first with a client area, if any"
+            ?picked,
+            "no hooked title window: selecting largest eligible client area"
         );
     }
     picked.map(|hwnd| HWND(hwnd as *mut _))
@@ -6292,35 +6323,52 @@ fn title_window() -> Option<HWND> {
 
 #[cfg(test)]
 mod title_window_tests {
-    use super::{Candidate, pick_title_window};
+    use super::{Candidate, RECT, auxiliary_window_class, client_area, pick_title_window};
 
-    fn window(hwnd: usize, hooked: bool, sized: bool) -> Candidate {
-        Candidate { hwnd, hooked, sized }
+    fn window(hwnd: usize, hooked: bool, area: u64) -> Candidate {
+        Candidate { hwnd, hooked, area, auxiliary: false }
     }
 
-    /// A pseudoconsole's 0x0 window above the title's in z-order.
     #[test]
     fn the_titles_window_wins_over_a_pseudo_console_above_it() {
-        let found = [window(1, false, false), window(2, true, true)];
+        let found = [window(1, false, 0), window(2, true, 100)];
         assert_eq!(pick_title_window(&found), Some(2));
     }
 
     #[test]
     fn the_titles_window_counts_even_while_its_client_area_is_empty() {
-        let found = [window(1, false, true), window(2, true, false)];
+        let found = [window(1, false, 100), window(2, true, 0)];
         assert_eq!(pick_title_window(&found), Some(2));
     }
 
     #[test]
-    fn without_one_of_the_titles_the_first_with_a_client_area() {
-        let found = [window(1, false, false), window(2, false, true), window(3, false, true)];
+    fn fallback_uses_largest_area_and_preserves_z_order_on_ties() {
+        let found = [window(1, false, 2500), window(2, false, 1920 * 1080), window(3, false, 1920 * 1080)];
         assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn auxiliary_windows_are_never_presentation_targets() {
+        let overlay = Candidate { auxiliary: true, ..window(1, true, 999_999) };
+        assert_eq!(pick_title_window(&[overlay, window(2, false, 100)]), Some(2));
+        assert_eq!(pick_title_window(&[overlay]), None);
+        for name in ["PseudoConsoleWindow", "UAC_InputIndicatorOverlayWnd", "TF_FloatingLangBar_WndTitle"] {
+            assert!(auxiliary_window_class(&name.encode_utf16().collect::<Vec<_>>()));
+        }
+        assert!(!auxiliary_window_class(&"sgaWindowClass".encode_utf16().collect::<Vec<_>>()));
     }
 
     #[test]
     fn a_pseudo_console_alone_is_no_window_to_present_to() {
-        assert_eq!(pick_title_window(&[window(1, false, false)]), None);
+        assert_eq!(pick_title_window(&[window(1, false, 0)]), None);
         assert_eq!(pick_title_window(&[]), None);
+    }
+
+    #[test]
+    fn area_handles_empty_and_inverted_rectangles() {
+        assert_eq!(client_area(RECT { left: 0, top: 0, right: 50, bottom: 50 }), 2500);
+        assert_eq!(client_area(RECT { left: 10, top: 0, right: 0, bottom: 50 }), 0);
+        assert_eq!(client_area(RECT { left: 0, top: 0, right: 100, bottom: 0 }), 0);
     }
 }
 
