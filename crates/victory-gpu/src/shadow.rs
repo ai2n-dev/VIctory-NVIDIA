@@ -39,7 +39,7 @@ pub(crate) struct Shadow {
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
-    pending: Mutex<Vec<(usize, usize)>>,
+    pending: Mutex<PendingRanges>,
     /// The copy's bytes before the submission ran, from an offset on,
     /// covering the ranges its shaders write: what the GPU wrote differs.
     before: Mutex<Before>,
@@ -215,6 +215,84 @@ fn retire_card_ranges(pending: &mut Vec<(usize, usize)>, declared: &[(usize, usi
 /// Completes declarations covered by one merged range of this submission.
 fn complete_copy_back(pending: &mut Vec<(usize, usize)>, start: usize, end: usize) {
     pending.retain(|&(from, to)| !(start <= from && to <= end));
+}
+
+/// Keep exact declarations for retirement, plus a sorted disjoint union
+/// for frequent CPU refresh queries. No pending range or snapshot is
+/// retired early. Never hold the mutex across actual memory copies.
+#[derive(Default)]
+struct PendingRanges {
+    declarations: Vec<(usize, usize)>,
+    union: Vec<(usize, usize)>,
+    dirty: bool,
+}
+
+impl PendingRanges {
+    fn is_empty(&self) -> bool {
+        self.declarations.is_empty()
+    }
+
+    fn push(&mut self, range: (usize, usize)) {
+        self.declarations.push(range);
+        if !self.dirty {
+            self.insert_union(range);
+        }
+    }
+
+    fn insert_union(&mut self, (mut from, mut to): (usize, usize)) {
+        // Empty declarations have no protected bytes. Keep their exact
+        // records, including their original retirement semantics.
+        if from >= to {
+            return;
+        }
+        let first = self.union.partition_point(|&(_, end)| end < from);
+        if let Some(&(start, end)) = self.union.get(first)
+            && start <= from && to <= end
+        {
+            return;
+        }
+        let mut last = first;
+        while let Some(&(start, end)) = self.union.get(last) {
+            if start > to {
+                break;
+            }
+            from = from.min(start);
+            to = to.max(end);
+            last += 1;
+        }
+        self.union.splice(first..last, std::iter::once((from, to)));
+    }
+
+    fn invalidate(&mut self) {
+        if self.declarations.is_empty() {
+            self.union.clear();
+            self.dirty = false;
+        } else {
+            self.dirty = true;
+        }
+    }
+
+    fn retire_card(&mut self, declared: &[(usize, usize)]) {
+        retire_card_ranges(&mut self.declarations, declared);
+        self.invalidate();
+    }
+
+    fn complete(&mut self, start: usize, end: usize) {
+        complete_copy_back(&mut self.declarations, start, end);
+        self.invalidate();
+    }
+
+    fn overlapping(&mut self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if self.dirty {
+            self.union.clear();
+            self.union.extend(self.declarations.iter().copied().filter(|&(a, b)| a < b));
+            merge_byte_ranges(&mut self.union);
+            self.dirty = false;
+        }
+        let first = self.union.partition_point(|&(_, end)| end <= from);
+        let last = first + self.union[first..].partition_point(|&(start, _)| start < to);
+        self.union[first..last].to_vec()
+    }
 }
 
 /// Compare CPU-readable mappings after the submission fence. Full pages can
@@ -726,7 +804,7 @@ impl Shadow {
 
     pub(crate) fn finish_card_pending(&self, declared: &[(usize, usize)]) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        retire_card_ranges(&mut pending, declared);
+        pending.retire_card(declared);
     }
 
     #[cfg(test)]
@@ -987,7 +1065,7 @@ impl Shadow {
         // Every submitted step that declared the range is done with it (one
         // submission runs at a time), and the snapshot with the last range.
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        complete_copy_back(&mut pending, address, address + len);
+        pending.complete(address, address + len);
         if pending.is_empty()
             && let Some((_, bytes)) = snapshot.take()
         {
@@ -1018,19 +1096,12 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let busy = self.pending.lock().unwrap_or_else(|e| e.into_inner())
+            .overlapping(from, to);
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
             let (mut at, mut bytes) = (from, 0);
             for (a, e) in busy {
                 if a > at {
@@ -2527,7 +2598,7 @@ impl Shadow {
         let end = address + len;
         let covered = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let covered = pending.iter().any(|&(a, b)| a <= address && end <= b);
+            let covered = pending.declarations.iter().any(|&(a, b)| a <= address && end <= b);
             pending.push((address, end));
             covered
         };
@@ -2625,7 +2696,7 @@ impl Shadow {
         });
         let written = written.into_inner();
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        complete_copy_back(&mut pending, address, address + len);
+        pending.complete(address, address + len);
         if pending.is_empty() {
             give_back_tiles(before.drain().map(|(_, buf)| buf));
         }
@@ -3274,6 +3345,39 @@ mod tests {
         let mut pending = vec![(0, 10), (1, 9), (0, 10), (10, 20)];
         retire_card_ranges(&mut pending, &[(0, 10)]);
         assert_eq!(pending, [(1, 9), (10, 20)]);
+    }
+
+    #[test]
+    fn indexed_pending_ranges_match_reference_through_retirement() {
+        let mut index = PendingRanges::default();
+        let mut seed = 0x12345678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as usize
+        };
+        for i in 0..4096 {
+            let from = next() % (128 * PAGE);
+            let to = from + PAGE + next() % (2 * PAGE);
+            index.push((from, to));
+            if i % 17 == 0 {
+                index.retire_card(&[(from, to - from)]);
+            }
+            if i % 29 == 0 {
+                index.complete(from, to);
+            }
+            let a = next() % (128 * PAGE);
+            let b = a + 1 + next() % (4 * PAGE);
+            let mut expected: Vec<_> = index.declarations.iter().copied()
+                .filter(|&(x, y)| x < b && y > a && x < y)
+                .map(|(x, y)| (x.max(a), y.min(b))).collect();
+            merge_byte_ranges(&mut expected);
+            let actual: Vec<_> = index.overlapping(a, b).into_iter()
+                .map(|(x, y)| (x.max(a), y.min(b))).collect();
+            assert_eq!(actual, expected);
+        }
+        index.complete(0, usize::MAX);
+        assert!(index.is_empty());
+        assert!(index.overlapping(0, PAGE).is_empty());
     }
 
     #[test]
