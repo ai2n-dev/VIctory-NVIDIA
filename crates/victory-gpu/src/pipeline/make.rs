@@ -186,6 +186,7 @@ fn start(p: &Arc<Pending>, demand: bool) {
             if state.promote(Arc::as_ptr(p) as usize) {
                 PROMOTED.fetch_add(1, Ordering::Relaxed);
                 receiver.1.notify_one();
+                receiver.2.notify_one();
             }
         }
     }
@@ -344,6 +345,12 @@ impl<T> PriorityQueue<T> {
         true
     }
 
+    /// A reserved worker never starts speculative work that could occupy it
+    /// when the render thread discovers a required pipeline.
+    fn pop_urgent(&mut self) -> Option<T> {
+        self.urgent.pop_front()
+    }
+
     fn pop(&mut self) -> Option<T> {
         if self.burst < 16 || self.background.is_empty() {
             if let Some(item) = self.urgent.pop_front() {
@@ -360,27 +367,31 @@ impl<T> PriorityQueue<T> {
     }
 }
 
-type Receiver = (Mutex<PriorityQueue<Arc<Pending>>>, Condvar);
+// Separate wakeups: a background enqueue must not wake only the reserved
+// demand worker and strand ordinary workers asleep.
+type Receiver = (Mutex<PriorityQueue<Arc<Pending>>>, Condvar, Condvar);
 
 /// Independent scheduling domains: ordinary pipelines and screen passes.
 static RECEIVER: [OnceLock<Receiver>; 2] = [const { OnceLock::new() }; 2];
 static PROMOTED: AtomicU64 = AtomicU64::new(0);
 
-fn receive(receiver: &Receiver) -> Arc<Pending> {
+fn receive(receiver: &Receiver, urgent_only: bool) -> Arc<Pending> {
     let mut state = receiver.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = state.pop() {
+        let next = if urgent_only { state.pop_urgent() } else { state.pop() };
+        if let Some(p) = next {
             return p;
         }
-        state = receiver.1.wait(state).unwrap_or_else(|e| e.into_inner());
+        let wake = if urgent_only { &receiver.2 } else { &receiver.1 };
+        state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
     }
 }
 
 /// What the workers (by thread) are making.
-static AT_WORK: Mutex<Vec<(u32, Arc<Pending>)>> = Mutex::new(Vec::new());
+static AT_WORK: Mutex<Vec<(u32, Arc<Pending>, bool)>> = Mutex::new(Vec::new());
 
 /// Starts worker `i`, for screen passes or for the others.
-fn worker(i: usize, screen: bool) {
+fn worker(i: usize, screen: bool, urgent_only: bool) {
     let spawned = std::thread::Builder::new()
         .name(format!("victory-pipelines-{i}"))
         .spawn(move || {
@@ -392,10 +403,10 @@ fn worker(i: usize, screen: bool) {
             }
             let Some(receiver) = RECEIVER[usize::from(screen)].get() else { return };
             loop {
-                let p = receive(receiver);
+                let p = receive(receiver, urgent_only);
                 // SAFETY: a plain call.
                 let id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-                AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).push((id, p.clone()));
+                AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).push((id, p.clone(), urgent_only));
                 p.make();
                 AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.0 != id);
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -419,13 +430,13 @@ pub(super) fn worker_lost(id: u32) {
     AT_WORK.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| {
         if w.0 == id {
             w.1.lost.store(true, Ordering::Relaxed);
-            lost = Some(w.1.screen);
+            lost = Some((w.1.screen, w.2));
         }
         w.0 != id
     });
-    if let Some(screen) = lost {
+    if let Some((screen, urgent_only)) = lost {
         WAITING.fetch_sub(1, Ordering::Relaxed);
-        worker(LOST.fetch_add(1, Ordering::Relaxed), screen);
+        worker(LOST.fetch_add(1, Ordering::Relaxed), screen, urgent_only);
     }
 }
 
@@ -434,21 +445,29 @@ pub(super) fn worker_lost(id: u32) {
 fn queue(p: Arc<Pending>) {
     static STARTED: [OnceLock<()>; 2] = [const { OnceLock::new() }; 2];
     let screen = p.screen;
-    let receiver = RECEIVER[usize::from(screen)].get_or_init(|| (Mutex::default(), Condvar::new()));
+    let receiver = RECEIVER[usize::from(screen)].get_or_init(|| (Mutex::default(), Condvar::new(), Condvar::new()));
     STARTED[usize::from(screen)].get_or_init(|| {
         let workers = if screen {
             2
         } else {
             std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8))
         };
+        // Reserve capacity without increasing the number of compiler
+        // threads. Leave the two screen workers and small hosts unchanged.
+        let reserve = !screen && workers >= 4
+            && std::env::var_os("VICTORY_PIPELINE_RESERVE_WORKER").is_none_or(|v| v != "0");
         for i in 0..workers {
-            worker(i + if screen { 50 } else { 0 }, screen);
+            worker(i + if screen { 50 } else { 0 }, screen, reserve && i == 0);
         }
+        tracing::info!(workers, screen, reserved_for_demand = reserve, "pipeline workers started");
     });
     let mut state = receiver.0.lock().unwrap_or_else(|e| e.into_inner());
     let demand = p.demanded.load(Ordering::Acquire);
     state.push(Arc::as_ptr(&p) as usize, p, demand);
     receiver.1.notify_one();
+    if demand {
+        receiver.2.notify_one();
+    }
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -489,6 +508,23 @@ mod tests {
         }
         assert_eq!(q.pop(), None);
         assert!(q.by_id.is_empty());
+    }
+
+    #[test]
+    fn reserved_worker_never_consumes_speculation() {
+        let mut q = PriorityQueue::default();
+        for id in 0..2921 {
+            q.push(id, id, false);
+        }
+        assert_eq!(q.pop_urgent(), None);
+        assert_eq!(q.pop(), Some(0));
+        assert!(q.promote(2920));
+        assert_eq!(q.pop_urgent(), Some(2920));
+        assert_eq!(q.pop_urgent(), None);
+        for id in 1..2920 {
+            assert_eq!(q.pop(), Some(id));
+        }
+        assert_eq!(q.pop(), None);
     }
 
     #[test]
