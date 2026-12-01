@@ -403,8 +403,10 @@ impl View {
 /// views, samplers) are kept for the run; they are bounded by the title's
 /// memory and sampler states.
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
+    /// Each entry's view, indexed parallel to `gens`.
+    views: Vec<View>,
+    /// Tightly packed generations (4 bytes each) for cache-dense stale checks.
+    gens: Vec<u32>,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
@@ -415,7 +417,8 @@ struct Views {
 // it. As a mutex it made the title's five recording threads take turns
 // (6,600 context switches a second each, PIX timing capture, 2026-11-25).
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
+    views: Vec::new(),
+    gens: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
@@ -443,12 +446,13 @@ fn record(handle: u64, view: View) {
         None => {
             let i = match views.free.pop() {
                 Some(i) => {
-                    views.list[i as usize].0 = view.clone();
+                    views.views[i as usize] = view.clone();
                     i
                 }
                 None => {
-                    views.list.push((view.clone(), 1));
-                    views.list.len() as u32 - 1
+                    views.views.push(view.clone());
+                    views.gens.push(1);
+                    views.views.len() as u32 - 1
                 }
             };
             for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -458,7 +462,7 @@ fn record(handle: u64, view: View) {
             i
         }
     };
-    let generation = views.list[i as usize].1;
+    let generation = views.gens[i as usize];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     drop(views);
@@ -475,14 +479,15 @@ pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
     host::bindless_viewed_changed();
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let view = views.views[i as usize].clone();
+        let generation = views.gens[i as usize];
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
         views.index.remove(&view);
-        views.list[i as usize].1 = generation.wrapping_add(1).max(1);
+        views.gens[i as usize] = generation.wrapping_add(1).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -494,14 +499,10 @@ pub(crate) fn forget(resource: usize) {
 #[cfg(windows)]
 fn stale_views(entries: &[(u32, (u32, u32))]) -> Vec<(u32, (u32, u32))> {
     let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+    let gens = &views.gens;
     entries
         .iter()
-        .filter(|(_, (i, generation))| {
-            views
-                .list
-                .get(*i as usize)
-                .is_none_or(|(_, current)| current != generation)
-        })
+        .filter(|(_, (i, generation))| gens.get(*i as usize).is_none_or(|current| current != generation))
         .copied()
         .collect()
 }
@@ -510,8 +511,8 @@ fn stale_views(entries: &[(u32, (u32, u32))]) -> Vec<(u32, (u32, u32))> {
 #[cfg(windows)]
 fn view_at(i: u32, generation: u32) -> Option<View> {
     let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
-    (*current == generation).then(|| view.clone())
+    let current = *views.gens.get(i as usize)?;
+    (current == generation).then(|| views.views[i as usize].clone())
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -522,8 +523,8 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     // SAFETY: the handle is a descriptor slot the title passes back.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
-    (tag == VIEW_TAG && *current == generation).then(|| view.clone())
+    let current = *views.gens.get(i as usize)?;
+    (tag == VIEW_TAG && current == generation).then(|| views.views[i as usize].clone())
 }
 
 /// A description of `N` words, if the title passes one.

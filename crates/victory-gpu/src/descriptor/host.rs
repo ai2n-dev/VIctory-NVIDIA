@@ -7,7 +7,7 @@
 //! `ResourceDescriptorHeap[]` draw or dispatch materializes and refreshes
 //! deferred buffer, constant-buffer, and placed-texture slots.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -428,31 +428,188 @@ struct BounceSlot {
     active: bool,
 }
 
+const CHUNK_SHIFT: u32 = 9;
+const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
+const CHUNK_WORDS: usize = CHUNK_SIZE / 64;
+
+#[inline]
+fn set_chunk_bit(summary: &mut Vec<u64>, chunk: usize) {
+    let w = chunk >> 6;
+    if w >= summary.len() {
+        summary.resize(w + 1, 0);
+    }
+    summary[w] |= 1u64 << (chunk & 63);
+}
+
+#[inline]
+fn clear_chunk_bit(summary: &mut [u64], chunk: usize) {
+    let w = chunk >> 6;
+    if let Some(word) = summary.get_mut(w) {
+        *word &= !(1u64 << (chunk & 63));
+    }
+}
+
+#[inline]
+fn mask_any(mask: &[u64; CHUNK_WORDS]) -> bool {
+    (mask[0] | mask[1] | mask[2] | mask[3] | mask[4] | mask[5] | mask[6] | mask[7]) != 0
+}
+
+#[inline]
+fn mask_set(mask: &mut [u64; CHUNK_WORDS], local: usize) -> bool {
+    let w = local >> 6;
+    let bit = 1u64 << (local & 63);
+    let was = (mask[w] & bit) != 0;
+    mask[w] |= bit;
+    !was
+}
+
+#[inline]
+fn mask_clear(mask: &mut [u64; CHUNK_WORDS], local: usize) -> bool {
+    let w = local >> 6;
+    let bit = 1u64 << (local & 63);
+    let was = (mask[w] & bit) != 0;
+    mask[w] &= !bit;
+    was
+}
+
+#[inline]
+fn mask_has(mask: &[u64; CHUNK_WORDS], local: usize) -> bool {
+    (mask[local >> 6] & (1u64 << (local & 63))) != 0
+}
+
+#[inline]
+fn for_each_chunk(summary: &[u64], mut f: impl FnMut(usize)) {
+    for (w, &word) in summary.iter().enumerate() {
+        let mut m = word;
+        let base = w << 6;
+        while m != 0 {
+            let b = m.trailing_zeros() as usize;
+            m &= m - 1;
+            f(base + b);
+        }
+    }
+}
+
+#[inline]
+fn for_each_local(mask: &[u64; CHUNK_WORDS], mut f: impl FnMut(usize)) {
+    for (w, &word) in mask.iter().enumerate() {
+        let mut m = word;
+        let base = w << 6;
+        while m != 0 {
+            let b = m.trailing_zeros() as usize;
+            m &= m - 1;
+            f(base + b);
+        }
+    }
+}
+
+/// Dense 512-slot page inside [`Bindless`], replacing per-slot BTree/HashSet
+/// nodes with L1-friendly word bitsets and cached interval summaries.
+struct BindlessChunk {
+    slots_mask: [u64; CHUNK_WORDS],
+    dirty_mask: [u64; CHUNK_WORDS],
+    placed_mask: [u64; CHUNK_WORDS],
+    record_pending_mask: [u64; CHUNK_WORDS],
+    busy_mask: [u64; CHUNK_WORDS],
+    unmapped_mask: [u64; CHUNK_WORDS],
+    direct_mask: [u64; CHUNK_WORDS],
+    placed_use_mask: [u64; CHUNK_WORDS],
+
+    skip_epoch: u64,
+    skip_mask: [u64; CHUNK_WORDS],
+
+    slots: [(u32, u32); CHUNK_SIZE],
+    uses: Box<[Option<SlotUse>; CHUNK_SIZE]>,
+
+    plan_dirty: bool,
+    merged_reads: Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
+    merged_writes: Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
+    sorted_bounces: Vec<(usize, u64, u32)>,
+    retained: Vec<ID3D12Resource>,
+}
+
+impl BindlessChunk {
+    fn new() -> Self {
+        Self {
+            slots_mask: [0; CHUNK_WORDS],
+            dirty_mask: [0; CHUNK_WORDS],
+            placed_mask: [0; CHUNK_WORDS],
+            record_pending_mask: [0; CHUNK_WORDS],
+            busy_mask: [0; CHUNK_WORDS],
+            unmapped_mask: [0; CHUNK_WORDS],
+            direct_mask: [0; CHUNK_WORDS],
+            placed_use_mask: [0; CHUNK_WORDS],
+            skip_epoch: 0,
+            skip_mask: [0; CHUNK_WORDS],
+            slots: [(0, 0); CHUNK_SIZE],
+            uses: std::array::from_fn(|_| None).into(),
+            plan_dirty: false,
+            merged_reads: Vec::new(),
+            merged_writes: Vec::new(),
+            sorted_bounces: Vec::new(),
+            retained: Vec::new(),
+        }
+    }
+
+    fn refresh_plan_summary(&mut self) {
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        let mut bounces = Vec::new();
+        let mut retained = Vec::new();
+        for w in 0..CHUNK_WORDS {
+            let mut m = self.busy_mask[w];
+            let base = w << 6;
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if let Some(u) = &self.uses[base + b] {
+                    if let Some(r) = &u.read {
+                        reads.push(r.clone());
+                        if let Some(res) = &u.retained {
+                            retained.push(res.clone());
+                        }
+                    }
+                    if let Some(wr) = &u.write {
+                        writes.push(wr.clone());
+                    }
+                    if let Some(bn) = u.bounce {
+                        bounces.push(bn);
+                    }
+                }
+            }
+        }
+        bounces.sort_unstable_by_key(|b| b.1);
+        self.merged_reads = merged(reads, READ_GAP);
+        self.merged_writes = merged(writes, 0);
+        self.sorted_bounces = bounces;
+        self.retained = retained;
+        self.plan_dirty = false;
+    }
+}
+
 #[derive(Default)]
 struct Bindless {
-    /// Active `View::is_buffer()` slots: `slot_index -> (view_index, generation)`.
-    slots: BTreeMap<u32, (u32, u32)>,
-    /// Of them, those viewing placed textures.
-    placed_set: BTreeMap<u32, (u32, u32)>,
-    /// Placed-texture slots changed since draws last prepared them.
-    record_pending: BTreeSet<u32>,
+    /// Fixed-size 512-slot chunks, allocated lazily only for touched ranges.
+    chunks: Vec<Option<Box<BindlessChunk>>>,
+    active_chunks: Vec<u64>,
+    dirty_chunks: Vec<u64>,
+    record_pending_chunks: Vec<u64>,
+    busy_chunks: Vec<u64>,
+    unmapped_chunks: Vec<u64>,
+    direct_chunks: Vec<u64>,
+    placed_use_chunks: Vec<u64>,
+    dirty_len: usize,
+    record_pending_len: usize,
+    busy_len: usize,
+    direct_len: usize,
+    skip_epoch: u64,
     /// Persistent 256-byte-aligned bounce slices by `slot_index`.
     cbv_bounce: HashMap<u32, BounceSlot>,
     /// Backing 256 KiB shared buffers `(resource, cpu_ptr, gpu_va, used_bytes)`.
     bounce_chunks: Vec<(ID3D12Resource, usize, u64, u64)>,
-    /// Slots written since the plan was made: only they are made again.
-    dirty: BTreeSet<u32>,
     /// Slots of `dirty` in the order the title wrote them (some may be made
     /// since): the last ones are the tables of the work being submitted.
     recent: Vec<u32>,
-    /// What each slot made for bindless access needs at submission.
-    uses: BTreeMap<u32, SlotUse>,
-    /// Of them, those with work at each submission.
-    busy: BTreeSet<u32>,
-    /// Subset of `uses` currently marked unmapped (checked on memory remap).
-    unmapped_slots: std::collections::HashSet<u32>,
-    /// Subset of `uses` holding a direct-memory window (checked for `is_dead`).
-    direct_slots: std::collections::HashSet<u32>,
     /// The count of windows that died ([`crate::shadow::died`]) the direct
     /// slots were last looked at with.
     died_seen: u64,
@@ -504,6 +661,14 @@ const SLOT_CHUNK: usize = 512;
 /// Slots made at each submission whatever time they take.
 const URGENT: usize = 2048;
 
+#[inline]
+fn ensure_chunk(chunks: &mut Vec<Option<Box<BindlessChunk>>>, c: usize) -> &mut BindlessChunk {
+    if c >= chunks.len() {
+        chunks.resize_with(c + 1, || None);
+    }
+    chunks[c].get_or_insert_with(|| Box::new(BindlessChunk::new()))
+}
+
 impl Bindless {
     /// The slot-making budget, refilled for the time passed since.
     fn budget(&mut self) -> &mut [u64; 2] {
@@ -519,6 +684,338 @@ impl Bindless {
             }
         }
         left
+    }
+
+    #[inline]
+    fn chunk(&self, index: u32) -> Option<(&BindlessChunk, usize, usize)> {
+        let c = (index >> CHUNK_SHIFT) as usize;
+        let ch = self.chunks.get(c)?.as_deref()?;
+        Some((ch, c, (index as usize) & (CHUNK_SIZE - 1)))
+    }
+
+    #[inline]
+    fn set_slot(&mut self, index: u32, entry: (u32, u32)) -> Option<(u32, u32)> {
+        let c = (index >> CHUNK_SHIFT) as usize;
+        let local = (index as usize) & (CHUNK_SIZE - 1);
+        let ch = ensure_chunk(&mut self.chunks, c);
+        let was_active = !mask_set(&mut ch.slots_mask, local);
+        let prev = was_active.then_some(ch.slots[local]);
+        ch.slots[local] = entry;
+        if !was_active {
+            set_chunk_bit(&mut self.active_chunks, c);
+        }
+        prev
+    }
+
+    #[inline]
+    fn get_slot(&self, index: u32) -> Option<(u32, u32)> {
+        let (ch, _, local) = self.chunk(index)?;
+        mask_has(&ch.slots_mask, local).then(|| ch.slots[local])
+    }
+
+    #[inline]
+    fn remove_slot(&mut self, index: u32) -> Option<(u32, u32)> {
+        let c = (index >> CHUNK_SHIFT) as usize;
+        let local = (index as usize) & (CHUNK_SIZE - 1);
+        let ch = self.chunks.get_mut(c)?.as_deref_mut()?;
+        if !mask_clear(&mut ch.slots_mask, local) {
+            return None;
+        }
+        let prev = ch.slots[local];
+        if !mask_any(&ch.slots_mask) {
+            clear_chunk_bit(&mut self.active_chunks, c);
+        }
+        Some(prev)
+    }
+
+    #[inline]
+    fn set_placed(&mut self, index: u32, placed: bool) -> bool {
+        let c = (index >> CHUNK_SHIFT) as usize;
+        let local = (index as usize) & (CHUNK_SIZE - 1);
+        if placed {
+            let ch = ensure_chunk(&mut self.chunks, c);
+            mask_set(&mut ch.placed_mask, local)
+        } else {
+            let Some(ch) = self.chunks.get_mut(c).and_then(Option::as_deref_mut) else {
+                return false;
+            };
+            mask_clear(&mut ch.placed_mask, local)
+        }
+    }
+
+    #[inline]
+    fn get_placed_slot(&self, index: u32) -> Option<(u32, u32)> {
+        let (ch, _, local) = self.chunk(index)?;
+        (mask_has(&ch.placed_mask, local) && mask_has(&ch.slots_mask, local))
+            .then(|| ch.slots[local])
+    }
+
+    #[inline]
+    fn set_dirty(&mut self, index: u32) {
+        let c = (index >> CHUNK_SHIFT) as usize;
+        let local = (index as usize) & (CHUNK_SIZE - 1);
+        let ch = ensure_chunk(&mut self.chunks, c);
+        if mask_set(&mut ch.dirty_mask, local) {
+            self.dirty_len += 1;
+            set_chunk_bit(&mut self.dirty_chunks, c);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    fn has_dirty(&self, index: u32) -> bool {
+        self.chunk(index)
+            .is_some_and(|(ch, _, local)| mask_has(&ch.dirty_mask, local))
+    }
+
+    #[inline]
+    fn remove_dirty(&mut self, index: u32) -> bool {
+        let c = (index >> CHUNK_SHIFT) as usize;
+        let local = (index as usize) & (CHUNK_SIZE - 1);
+        let Some(ch) = self.chunks.get_mut(c).and_then(Option::as_deref_mut) else {
+            return false;
+        };
+        if mask_clear(&mut ch.dirty_mask, local) {
+            self.dirty_len -= 1;
+            if !mask_any(&ch.dirty_mask) {
+                clear_chunk_bit(&mut self.dirty_chunks, c);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pop_first_dirty(&mut self) -> Option<u32> {
+        for (w, &word) in self.dirty_chunks.iter().enumerate() {
+            if word == 0 {
+                continue;
+            }
+            let c = (w << 6) + word.trailing_zeros() as usize;
+            let ch = self.chunks[c].as_deref_mut()?;
+            for lw in 0..CHUNK_WORDS {
+                let mw = ch.dirty_mask[lw];
+                if mw == 0 {
+                    continue;
+                }
+                let bit = mw.trailing_zeros() as usize;
+                ch.dirty_mask[lw] &= !(1u64 << bit);
+                self.dirty_len -= 1;
+                if !mask_any(&ch.dirty_mask) {
+                    self.dirty_chunks[w] &= !(1u64 << (c & 63));
+                }
+                return Some(((c << CHUNK_SHIFT) + (lw << 6) + bit) as u32);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn set_record_pending(&mut self, index: u32) {
+        let c = (index >> CHUNK_SHIFT) as usize;
+        let local = (index as usize) & (CHUNK_SIZE - 1);
+        let ch = ensure_chunk(&mut self.chunks, c);
+        if mask_set(&mut ch.record_pending_mask, local) {
+            self.record_pending_len += 1;
+            set_chunk_bit(&mut self.record_pending_chunks, c);
+        }
+    }
+
+    fn pop_first_record_pending(&mut self) -> Option<u32> {
+        for (w, &word) in self.record_pending_chunks.iter().enumerate() {
+            if word == 0 {
+                continue;
+            }
+            let c = (w << 6) + word.trailing_zeros() as usize;
+            let ch = self.chunks[c].as_deref_mut()?;
+            for lw in 0..CHUNK_WORDS {
+                let mw = ch.record_pending_mask[lw];
+                if mw == 0 {
+                    continue;
+                }
+                let bit = mw.trailing_zeros() as usize;
+                ch.record_pending_mask[lw] &= !(1u64 << bit);
+                self.record_pending_len -= 1;
+                if !mask_any(&ch.record_pending_mask) {
+                    self.record_pending_chunks[w] &= !(1u64 << (c & 63));
+                }
+                return Some(((c << CHUNK_SHIFT) + (lw << 6) + bit) as u32);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn get_use(&self, index: u32) -> Option<&SlotUse> {
+        let (ch, _, local) = self.chunk(index)?;
+        ch.uses[local].as_ref()
+    }
+
+    fn set_use(&mut self, index: u32, u: SlotUse) {
+        let c = (index >> CHUNK_SHIFT) as usize;
+        let local = (index as usize) & (CHUNK_SIZE - 1);
+        let busy_now = u.read.is_some() || u.write.is_some() || u.bounce.is_some();
+        let unmapped_now = u.unmapped;
+        let direct_now = u.direct.is_some();
+        let placed_now = u.placed.is_some();
+        let ch = ensure_chunk(&mut self.chunks, c);
+        let was_busy = mask_has(&ch.busy_mask, local);
+        if busy_now && !was_busy {
+            mask_set(&mut ch.busy_mask, local);
+            self.busy_len += 1;
+            set_chunk_bit(&mut self.busy_chunks, c);
+        } else if !busy_now && was_busy {
+            mask_clear(&mut ch.busy_mask, local);
+            self.busy_len -= 1;
+            if !mask_any(&ch.busy_mask) {
+                clear_chunk_bit(&mut self.busy_chunks, c);
+            }
+        }
+        if was_busy || busy_now {
+            ch.plan_dirty = true;
+        }
+
+        if unmapped_now {
+            if mask_set(&mut ch.unmapped_mask, local) {
+                set_chunk_bit(&mut self.unmapped_chunks, c);
+            }
+        } else if mask_clear(&mut ch.unmapped_mask, local) && !mask_any(&ch.unmapped_mask) {
+            clear_chunk_bit(&mut self.unmapped_chunks, c);
+        }
+
+        if direct_now {
+            if mask_set(&mut ch.direct_mask, local) {
+                self.direct_len += 1;
+                set_chunk_bit(&mut self.direct_chunks, c);
+            }
+        } else if mask_clear(&mut ch.direct_mask, local) {
+            self.direct_len -= 1;
+            if !mask_any(&ch.direct_mask) {
+                clear_chunk_bit(&mut self.direct_chunks, c);
+            }
+        }
+
+        if placed_now {
+            if mask_set(&mut ch.placed_use_mask, local) {
+                set_chunk_bit(&mut self.placed_use_chunks, c);
+            }
+        } else if mask_clear(&mut ch.placed_use_mask, local) && !mask_any(&ch.placed_use_mask) {
+            clear_chunk_bit(&mut self.placed_use_chunks, c);
+        }
+
+        ch.uses[local] = Some(u);
+    }
+
+    fn remove_use(&mut self, index: u32) {
+        let c = (index >> CHUNK_SHIFT) as usize;
+        let local = (index as usize) & (CHUNK_SIZE - 1);
+        let Some(ch) = self.chunks.get_mut(c).and_then(Option::as_deref_mut) else {
+            return;
+        };
+        if ch.uses[local].take().is_none() {
+            return;
+        }
+        if mask_clear(&mut ch.busy_mask, local) {
+            self.busy_len -= 1;
+            ch.plan_dirty = true;
+            if !mask_any(&ch.busy_mask) {
+                clear_chunk_bit(&mut self.busy_chunks, c);
+            }
+        }
+        if mask_clear(&mut ch.unmapped_mask, local) && !mask_any(&ch.unmapped_mask) {
+            clear_chunk_bit(&mut self.unmapped_chunks, c);
+        }
+        if mask_clear(&mut ch.direct_mask, local) {
+            self.direct_len -= 1;
+            if !mask_any(&ch.direct_mask) {
+                clear_chunk_bit(&mut self.direct_chunks, c);
+            }
+        }
+        if mask_clear(&mut ch.placed_use_mask, local) && !mask_any(&ch.placed_use_mask) {
+            clear_chunk_bit(&mut self.placed_use_chunks, c);
+        }
+    }
+
+    #[inline]
+    fn begin_skip_epoch(&mut self) -> u64 {
+        self.skip_epoch = self.skip_epoch.wrapping_add(1).max(1);
+        if self.skip_epoch == 1 {
+            for ch in self.chunks.iter_mut().flatten() {
+                ch.skip_epoch = 0;
+            }
+        }
+        self.skip_epoch
+    }
+
+    #[inline]
+    fn mark_skip_new(&mut self, epoch: u64, index: u32) -> bool {
+        let c = (index >> CHUNK_SHIFT) as usize;
+        let local = (index as usize) & (CHUNK_SIZE - 1);
+        let ch = ensure_chunk(&mut self.chunks, c);
+        if ch.skip_epoch != epoch {
+            ch.skip_epoch = epoch;
+            ch.skip_mask = [0; CHUNK_WORDS];
+        }
+        mask_set(&mut ch.skip_mask, local)
+    }
+
+    fn collect_check(&self, epoch: u64, out: &mut Vec<(u32, (u32, u32))>) {
+        for_each_chunk(&self.active_chunks, |c| {
+            let Some(ch) = self.chunks[c].as_deref() else {
+                return;
+            };
+            let base = (c << CHUNK_SHIFT) as u32;
+            let has_skip = ch.skip_epoch == epoch;
+            for w in 0..CHUNK_WORDS {
+                let skip = if has_skip { ch.skip_mask[w] } else { 0 };
+                let mut m = ch.slots_mask[w] & !skip;
+                let wbase = (w << 6) as u32;
+                while m != 0 {
+                    let b = m.trailing_zeros();
+                    m &= m - 1;
+                    let local = (wbase + b) as usize;
+                    out.push((base + wbase + b, ch.slots[local]));
+                }
+            }
+        });
+    }
+
+    fn rebuild_plan_parts(
+        &mut self,
+    ) -> (
+        Vec<CopyRange>,
+        Vec<CopyRange>,
+        Vec<(usize, u64, u32)>,
+        Vec<ID3D12Resource>,
+        usize,
+        usize,
+    ) {
+        let mut all_reads = Vec::new();
+        let mut all_writes = Vec::new();
+        let mut all_bounces = Vec::new();
+        let mut all_retained = Vec::new();
+        for_each_chunk(&self.busy_chunks, |c| {
+            let Some(ch) = self.chunks[c].as_deref_mut() else {
+                return;
+            };
+            if ch.plan_dirty {
+                ch.refresh_plan_summary();
+            }
+            all_reads.extend(ch.merged_reads.iter().cloned());
+            all_writes.extend(ch.merged_writes.iter().cloned());
+            all_bounces.extend(ch.sorted_bounces.iter().copied());
+            all_retained.extend(ch.retained.iter().cloned());
+        });
+        let raw_reads = all_reads.len();
+        all_bounces.sort_unstable_by_key(|b| b.1);
+        (
+            merged(all_reads, READ_GAP),
+            merged(all_writes, 0),
+            all_bounces,
+            all_retained,
+            self.busy_len,
+            raw_reads,
+        )
     }
 }
 
@@ -1707,51 +2204,44 @@ impl HostHeap {
 
     fn track_bindless(&self, index: u32, entry: (u32, u32), placed: bool) {
         let mut b = self.bindless.lock().unwrap_or_else(|e| e.into_inner());
-        if b.slots.insert(index, entry) != Some(entry) {
-            b.dirty.insert(index);
+        if b.set_slot(index, entry) != Some(entry) {
+            b.set_dirty(index);
             b.recent.push(index);
             if let Some(bounce) = b.cbv_bounce.get_mut(&index) {
                 bounce.active = false;
             }
         }
-        let changed = if placed {
-            b.placed_set.insert(index, entry) != Some(entry)
-        } else {
-            b.placed_set.remove(&index).is_some()
-        };
+        let changed = b.set_placed(index, placed);
         if changed {
-            b.record_pending.insert(index);
+            b.set_record_pending(index);
             self.record_hint.store(true, Ordering::Release);
         }
     }
 
     fn untrack_bindless(&self, index: u32) {
         let mut b = self.bindless.lock().unwrap_or_else(|e| e.into_inner());
-        if b.slots.remove(&index).is_some() {
-            b.dirty.insert(index);
+        if b.remove_slot(index).is_some() {
+            b.set_dirty(index);
             b.recent.push(index);
             if let Some(bounce) = b.cbv_bounce.get_mut(&index) {
                 bounce.active = false;
             }
         }
-        if b.placed_set.remove(&index).is_some() {
+        if b.set_placed(index, false) {
             b.recorded.remove(&index);
         }
     }
 
     /// Slot `index` (viewing `entry`) is no longer one for bindless access.
     fn drop_bindless(&self, b: &mut Bindless, index: u32, entry: Option<(u32, u32)>) {
-        b.uses.remove(&index);
-        b.busy.remove(&index);
-        b.unmapped_slots.remove(&index);
-        b.direct_slots.remove(&index);
+        b.remove_use(index);
         b.recorded.remove(&index);
-        if entry.is_none_or(|e| b.slots.get(&index) == Some(&e)) {
-            b.slots.remove(&index);
+        if entry.is_none_or(|e| b.get_slot(index) == Some(e)) {
+            b.remove_slot(index);
             if let Some(bounce) = b.cbv_bounce.get_mut(&index) {
                 bounce.active = false;
             }
-            b.placed_set.remove(&index);
+            b.set_placed(index, false);
         }
     }
 
@@ -2025,10 +2515,14 @@ impl HostHeap {
             let b = &mut *b;
             if let Some(live) = &live {
                 b.uploaded.retain(|t, _| live.contains(t));
+                let mut repend = Vec::new();
                 for (&slot, &(_, t)) in &b.recorded {
                     if !live.contains(&t) {
-                        b.record_pending.insert(slot);
+                        repend.push(slot);
                     }
+                }
+                for slot in repend {
+                    b.set_record_pending(slot);
                 }
                 b.recorded.retain(|_, (_, t)| live.contains(t));
                 self.record_looked[0].store(epoch, Ordering::Release);
@@ -2037,9 +2531,9 @@ impl HostHeap {
             let mut todo: Vec<(u32, Option<(u32, u32)>)> = Vec::new();
             if b.budget()[1] > 0 {
                 while todo.len() < SLOT_CHUNK
-                    && let Some(i) = b.record_pending.pop_first()
+                    && let Some(i) = b.pop_first_record_pending()
                 {
-                    todo.push((i, b.placed_set.get(&i).copied()));
+                    todo.push((i, b.get_placed_slot(i)));
                 }
             }
             let mut due = Vec::new();
@@ -2069,7 +2563,7 @@ impl HostHeap {
                 Ordering::Release,
             );
             self.record_hint
-                .store(!b.record_pending.is_empty(), Ordering::Release);
+                .store(b.record_pending_len > 0, Ordering::Release);
             (todo, due)
         };
         if todo.is_empty() && due.is_empty() {
@@ -2124,9 +2618,11 @@ impl HostHeap {
             for idx in stale {
                 self.drop_bindless(&mut b, idx, None);
             }
-            b.record_pending.extend(over);
+            for idx in over {
+                b.set_record_pending(idx);
+            }
             self.record_hint
-                .store(!b.record_pending.is_empty(), Ordering::Release);
+                .store(b.record_pending_len > 0, Ordering::Release);
         }
         let us = started.elapsed().as_micros() as u64;
         self.budget_spend(1, us);
@@ -2237,7 +2733,7 @@ impl HostHeap {
             // Released views, evicted textures, and remapped memory are looked for once a frame.
             let look = b.looked[0] != frame && b.checked != epochs;
             let remake = b.full.1 && b.full.0 != frame;
-            if b.dirty.is_empty()
+            if b.dirty_len == 0
                 && !look
                 && !remake
                 && let Some(plan) = &b.plan
@@ -2267,7 +2763,7 @@ impl HostHeap {
                 Some(Vec::new())
             };
             let mut remade: Vec<u32> = Vec::new();
-            let mut dirty = BTreeSet::new();
+            let skip_epoch = b.begin_skip_epoch();
             // What the title wrote last comes first and is made whatever it
             // takes: shaders run with a table not made read zeros as indices
             // of other slots, and a texture's slot read as a buffer's stops
@@ -2276,22 +2772,37 @@ impl HostHeap {
             while urgent.len() < URGENT
                 && let Some(i) = b.recent.pop()
             {
-                if b.dirty.remove(&i) {
+                if b.remove_dirty(i) {
                     urgent.push(i);
                 }
             }
-            if b.dirty.is_empty() {
+            if b.dirty_len == 0 {
                 b.recent.clear();
             }
-            while dirty.len() < 4 * SLOT_CHUNK
-                && let Some(i) = b.dirty.pop_first()
+            let mut dirty_list = Vec::new();
+            while dirty_list.len() < 4 * SLOT_CHUNK
+                && let Some(i) = b.pop_first_dirty()
             {
-                dirty.insert(i);
+                if b.mark_skip_new(skip_epoch, i) {
+                    dirty_list.push(i);
+                }
             }
             if let Some(l) = live {
-                for (&i, u) in &b.uses {
-                    if u.placed.is_some_and(|t| !l.contains(&t)) {
-                        dirty.insert(i);
+                let mut evicted = Vec::new();
+                for_each_chunk(&b.placed_use_chunks, |c| {
+                    let Some(ch) = b.chunks[c].as_deref() else { return };
+                    let base = (c << CHUNK_SHIFT) as u32;
+                    for_each_local(&ch.placed_use_mask, |local| {
+                        if let Some(u) = &ch.uses[local]
+                            && u.placed.is_some_and(|t| !l.contains(&t))
+                        {
+                            evicted.push(base + local as u32);
+                        }
+                    });
+                });
+                for i in evicted {
+                    if b.mark_skip_new(skip_epoch, i) {
+                        dirty_list.push(i);
                     }
                 }
             }
@@ -2303,52 +2814,65 @@ impl HostHeap {
                 let died = crate::shadow::died();
                 let walked = if died != b.died_seen || cfg!(test) || !reuse() {
                     b.died_seen = died;
-                    for &i in &b.direct_slots {
-                        if b.uses
-                            .get(&i)
-                            .and_then(|u| u.direct.as_ref())
-                            .is_some_and(|s| s.is_dead())
-                        {
-                            remade.push(i);
-                            dirty.insert(i);
+                    for_each_chunk(&b.direct_chunks, |c| {
+                        let Some(ch) = b.chunks[c].as_deref() else { return };
+                        let base = (c << CHUNK_SHIFT) as u32;
+                        for_each_local(&ch.direct_mask, |local| {
+                            if let Some(u) = &ch.uses[local]
+                                && u.direct.as_ref().is_some_and(|s| s.is_dead())
+                            {
+                                remade.push(base + local as u32);
+                            }
+                        });
+                    });
+                    for &i in &remade {
+                        if b.mark_skip_new(skip_epoch, i) {
+                            dirty_list.push(i);
                         }
                     }
-                    b.direct_slots.len()
+                    b.direct_len
                 } else {
                     0
                 };
                 plan_note(0, t, walked, remade.len());
-                for &i in &b.unmapped_slots {
-                    if let Some(u) = b.uses.get(&i)
-                        && (cfg!(test)
-                            || (i + frame as u32).is_multiple_of(64)
-                            || mapped.as_ref().is_none_or(|m| meets(m, u.at)))
-                    {
-                        dirty.insert(i);
+                let mut unmapped_hit = Vec::new();
+                for_each_chunk(&b.unmapped_chunks, |c| {
+                    let Some(ch) = b.chunks[c].as_deref() else { return };
+                    let base = (c << CHUNK_SHIFT) as u32;
+                    for_each_local(&ch.unmapped_mask, |local| {
+                        let i = base + local as u32;
+                        if let Some(u) = &ch.uses[local]
+                            && (cfg!(test)
+                                || (i + frame as u32).is_multiple_of(64)
+                                || mapped.as_ref().is_none_or(|m| meets(m, u.at)))
+                        {
+                            unmapped_hit.push(i);
+                        }
+                    });
+                });
+                for i in unmapped_hit {
+                    if b.mark_skip_new(skip_epoch, i) {
+                        dirty_list.push(i);
                     }
                 }
             }
             let t = std::time::Instant::now();
             let check: Vec<(u32, (u32, u32))> = if viewed {
-                b.slots
-                    .iter()
-                    .filter(|(i, _)| !dirty.contains(i))
-                    .map(|(&i, &v)| (i, v))
-                    .collect()
+                let mut out = Vec::new();
+                b.collect_check(skip_epoch, &mut out);
+                out
             } else {
                 Vec::new()
             };
             if viewed {
                 plan_note(1, t, check.len(), 0);
             }
-            for i in &urgent {
-                dirty.remove(i);
-            }
+            dirty_list.sort_unstable();
             let exempt = urgent.len();
             let todo: Vec<(u32, Option<(u32, u32)>)> = urgent
                 .into_iter()
-                .chain(dirty)
-                .map(|i| (i, b.slots.get(&i).copied()))
+                .chain(dirty_list)
+                .map(|i| (i, b.get_slot(i)))
                 .collect();
             (todo, check, remade, exempt)
         };
@@ -2397,7 +2921,7 @@ impl HostHeap {
         let mut why = [0usize; 4];
         let planned = b.plan.as_ref().map(|p| p.reads.clone());
         for (index, made) in results {
-            let old = b.uses.get(&index);
+            let old = b.get_use(index);
             let differs = match (&made, old) {
                 (Some((_, Some(new))), Some(old)) => !same_ranges(new, old),
                 (None, None) | (Some((_, None)), None) => false,
@@ -2452,35 +2976,17 @@ impl HostHeap {
             }
             match made {
                 None => {
-                    b.uses.remove(&index);
-                    b.busy.remove(&index);
-                    b.unmapped_slots.remove(&index);
-                    b.direct_slots.remove(&index);
+                    b.remove_use(index);
                 }
                 Some((_, Some(u))) => {
                     fresh.extend(u.bounce);
                     fresh_reads.extend(u.read.clone());
                     // Drawn textures are brought up to date at recording.
                     if u.placed.is_some_and(|t| t != 0) && !b.recorded.contains_key(&index) {
-                        b.record_pending.insert(index);
+                        b.set_record_pending(index);
                         self.record_hint.store(true, Ordering::Release);
                     }
-                    if u.read.is_some() || u.write.is_some() || u.bounce.is_some() {
-                        b.busy.insert(index);
-                    } else {
-                        b.busy.remove(&index);
-                    }
-                    if u.unmapped {
-                        b.unmapped_slots.insert(index);
-                    } else {
-                        b.unmapped_slots.remove(&index);
-                    }
-                    if u.direct.is_some() {
-                        b.direct_slots.insert(index);
-                    } else {
-                        b.direct_slots.remove(&index);
-                    }
-                    b.uses.insert(index, u);
+                    b.set_use(index, u);
                 }
                 Some((e, None)) => self.drop_bindless(&mut b, index, Some(e)),
             }
@@ -2490,11 +2996,13 @@ impl HostHeap {
         plan_note(7, t_apply, why[0], why[1]);
         plan_note(8, t_apply, why[2], why[3]);
         if let Some(index) = over {
-            b.dirty.insert(index);
+            b.set_dirty(index);
         }
-        b.dirty.extend(todo.map(|(i, _)| i));
-        BACKLOG[0].store(b.dirty.len() as u64, Ordering::Relaxed);
-        BACKLOG[1].store(b.record_pending.len() as u64, Ordering::Relaxed);
+        for (i, _) in todo {
+            b.set_dirty(i);
+        }
+        BACKLOG[0].store(b.dirty_len as u64, Ordering::Relaxed);
+        BACKLOG[1].store(b.record_pending_len as u64, Ordering::Relaxed);
         b.full.1 |= made_any && changed || b.loose && frame >= b.full.0 + LOOSE_FRAMES;
         let remake = b.full.1 && b.full.0 != frame || cfg!(test);
         if !made_any && (!b.full.1 || !remake) && let Some(plan) = &b.plan {
@@ -2520,21 +3028,10 @@ impl HostHeap {
         b.loose = false;
         b.extra.clear();
         let t_full = std::time::Instant::now();
-        let (mut reads, mut writes, mut bounces, mut retained) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        // What slots view is held by the slots, and for some frames after
-        // (`host::retire`).
-        for u in b.busy.iter().filter_map(|i| b.uses.get(i)) {
-            reads.extend(u.read.clone());
-            writes.extend(u.write.clone());
-            bounces.extend(u.bounce);
-            retained.extend(u.read.is_some().then(|| u.retained.clone()).flatten());
-        }
-        bounces.sort_unstable_by_key(|b| b.1);
-        let (n_busy, n_reads) = (b.busy.len(), reads.len());
+        let (reads, writes, bounces, retained, n_busy, n_reads) = b.rebuild_plan_parts();
         let plan = Arc::new(BindlessPlan {
-            reads: Arc::new(merged(reads, READ_GAP)),
-            writes: Arc::new(merged(writes, 0)),
+            reads: Arc::new(reads),
+            writes: Arc::new(writes),
             bounces: Arc::new(bounces),
             fresh,
             fresh_reads,
@@ -2657,10 +3154,10 @@ impl HostHeap {
     pub(crate) fn report_slot(&self, index: u32) -> String {
         let mut text = self.describe_slot(index).unwrap_or_else(|| "?".into());
         let b = self.bindless.lock().unwrap_or_else(|e| e.into_inner());
-        if b.dirty.contains(&index) {
+        if b.has_dirty(index) {
             text.push_str(" DIRTY");
         }
-        match b.uses.get(&index) {
+        match b.get_use(index) {
             None => text.push_str(" no use"),
             Some(u) => {
                 use std::fmt::Write;
@@ -4777,5 +5274,277 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Clean up `addr_b` too.
         crate::watch::title_memory_remapped(addr_b as usize, 64 << 10);
         assert!(!crate::resource::has_placed_texture(addr_b, &desc));
+    }
+
+    #[test]
+    fn chunked_bindless_preserves_dirty_order_skip_and_plan_summaries() {
+        let mut b = Bindless::default();
+        let indices = [0u32, 1, 63, 64, 511, 512, 1025, 130_000];
+        for &idx in &indices {
+            assert_eq!(b.set_slot(idx, (idx + 10, 1)), None);
+            b.set_dirty(idx);
+            b.set_placed(idx, idx % 2 == 1);
+            if idx % 2 == 1 {
+                b.set_record_pending(idx);
+            }
+            b.set_use(
+                idx,
+                SlotUse {
+                    unmapped: idx % 3 == 0,
+                    bounce: (idx % 2 == 0).then_some((idx as usize, u64::from(idx) * 256, 256)),
+                    placed: (idx % 2 == 1).then_some(0xDEAD_0000 + idx as usize),
+                    ..SlotUse::default()
+                },
+            );
+        }
+        assert_eq!(b.dirty_len, indices.len());
+        assert_eq!(b.busy_len, 4);
+        assert_eq!(b.record_pending_len, 4);
+
+        let mut dirty_popped = Vec::new();
+        while let Some(i) = b.pop_first_dirty() {
+            dirty_popped.push(i);
+        }
+        assert_eq!(dirty_popped, indices);
+        assert_eq!(b.dirty_len, 0);
+
+        let mut rp_popped = Vec::new();
+        while let Some(i) = b.pop_first_record_pending() {
+            rp_popped.push(i);
+        }
+        assert_eq!(rp_popped, vec![1, 63, 511, 1025]);
+
+        let epoch = b.begin_skip_epoch();
+        b.mark_skip_new(epoch, 64);
+        b.mark_skip_new(epoch, 130_000);
+        let mut check = Vec::new();
+        b.collect_check(epoch, &mut check);
+        assert_eq!(
+            check,
+            vec![
+                (0, (10, 1)),
+                (1, (11, 1)),
+                (63, (73, 1)),
+                (511, (521, 1)),
+                (512, (522, 1)),
+                (1025, (1035, 1)),
+            ]
+        );
+
+        let (_, _, bounces, _, n_busy, _) = b.rebuild_plan_parts();
+        assert_eq!(n_busy, 4);
+        assert_eq!(
+            bounces,
+            vec![
+                (0, 0, 256),
+                (64, 64 * 256, 256),
+                (512, 512 * 256, 256),
+                (130_000, 130_000 * 256, 256),
+            ]
+        );
+
+        b.remove_slot(63);
+        b.remove_use(64);
+        assert_eq!(b.get_slot(63), None);
+        assert_eq!(b.busy_len, 3);
+        let (_, _, bounces_after, _, n_busy_after, _) = b.rebuild_plan_parts();
+        assert_eq!(n_busy_after, 3);
+        assert_eq!(bounces_after.len(), 3);
+    }
+
+    #[test]
+    #[ignore = "synthetic CPU release benchmark"]
+    fn bench_bindless_engine_cycle() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const SLOTS_MAX: u32 = 262_144;
+        const ACTIVE: u32 = 80_000;
+        const CHURN_PER_FRAME: usize = 1500;
+        const FRAMES: usize = 48;
+
+        // Populate synthetic active views across 8 distinct fake Shadow-key pointers and view table entries.
+        let mut views_guard = super::super::VIEWS.write().unwrap();
+        let base_len = views_guard.views.len() as u32;
+        for i in 0..ACTIVE {
+            views_guard
+                .views
+                .push(View::Constant(0x1_0000_0000 + u64::from(i) * 256, 256));
+            views_guard.gens.push(1);
+        }
+        drop(views_guard);
+
+        let mut b = Bindless::default();
+        let mut active_keys: Vec<u32> = Vec::with_capacity(ACTIVE as usize);
+        for i in 0..ACTIVE {
+            let slot_idx = ((i * 3) % (SLOTS_MAX - 1)) + 1;
+            b.set_slot(slot_idx, (base_len + i, 1));
+            b.set_dirty(slot_idx);
+            b.recent.push(slot_idx);
+            active_keys.push(slot_idx);
+        }
+        // Pre-populate `uses` representing steady-state 80k active bindless slots.
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u32 = || -> u32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 16) as u32
+        };
+        for &slot_idx in &active_keys {
+            let bucket = (next_u32() % 64) as usize;
+            let addr = (bucket << 20) + ((slot_idx as usize & 63) << 12);
+            b.set_use(
+                slot_idx,
+                SlotUse {
+                    at: (addr as u64, addr as u64 + 256),
+                    ..SlotUse::default()
+                },
+            );
+        }
+
+        let mut track_us = 0.0f64;
+        let mut collect_check_us = 0.0f64;
+        let mut stale_us = 0.0f64;
+        let mut apply_us = 0.0f64;
+        let mut plan_build_us = 0.0f64;
+        let mut plan_checksum = 0u64;
+        let mut stale_hits = 0usize;
+        let mut check_buf: Vec<(u32, (u32, u32))> = Vec::with_capacity(ACTIVE as usize);
+
+        for frame in 0..FRAMES {
+            // Phase 1: per-frame descriptor updates (mirror -> track_bindless / dirty / recent)
+            let t0 = Instant::now();
+            for k in 0..CHURN_PER_FRAME {
+                let slot_idx = active_keys[(frame * 997 + k * 37) % active_keys.len()];
+                let e = (base_len + (slot_idx % ACTIVE), ((frame as u32) & 7) + 1);
+                if b.set_slot(slot_idx, e) != Some(e) {
+                    b.set_dirty(slot_idx);
+                    b.recent.push(slot_idx);
+                }
+            }
+            track_us += t0.elapsed().as_secs_f64() * 1e6;
+
+            // Phase 2: pop urgent + dirty chunk, collect `check`, prepare `todo`
+            let t1 = Instant::now();
+            let skip_epoch = b.begin_skip_epoch();
+            let mut urgent = Vec::new();
+            while urgent.len() < URGENT
+                && let Some(i) = b.recent.pop()
+            {
+                if b.remove_dirty(i) {
+                    urgent.push(i);
+                }
+            }
+            let mut dirty_list = Vec::new();
+            while dirty_list.len() < 4 * SLOT_CHUNK
+                && let Some(i) = b.pop_first_dirty()
+            {
+                if b.mark_skip_new(skip_epoch, i) {
+                    dirty_list.push(i);
+                }
+            }
+            check_buf.clear();
+            b.collect_check(skip_epoch, &mut check_buf);
+            dirty_list.sort_unstable();
+            let todo: Vec<(u32, Option<(u32, u32)>)> = urgent
+                .into_iter()
+                .chain(dirty_list)
+                .map(|i| (i, b.get_slot(i)))
+                .collect();
+            collect_check_us += t1.elapsed().as_secs_f64() * 1e6;
+
+            let t2 = Instant::now();
+            let stale = super::super::stale_views(&check_buf);
+            stale_hits += stale.len();
+            stale_us += t2.elapsed().as_secs_f64() * 1e6;
+
+            // Phase 3: apply `todo` updates back to `BindlessChunk` uses / masks
+            let t3 = Instant::now();
+            for (index, entry) in todo {
+                if let Some((vi, gen_v)) = entry {
+                    let old = b.get_use(index);
+                    let addr = ((vi as usize) & 63) << 20 | ((index as usize & 63) << 12);
+                    let u = SlotUse {
+                        unmapped: (gen_v & 3) == 2,
+                        at: (addr as u64, addr as u64 + 256),
+                        ..SlotUse::default()
+                    };
+                    let differs = old.is_none_or(|o| o.at != u.at || o.unmapped != u.unmapped);
+                    if differs {
+                        plan_checksum ^= u64::from(index);
+                    }
+                    b.set_use(index, u);
+                }
+            }
+            apply_us += t3.elapsed().as_secs_f64() * 1e6;
+
+            // Phase 4: plan rebuild every LOOSE_FRAMES frames (`active_chunks` scan + chunk-merged summary + global merge)
+            if frame % LOOSE_FRAMES as usize == 0 {
+                let t4 = Instant::now();
+                let mut ranges: Vec<(usize, usize)> = Vec::new();
+                for_each_chunk(&b.active_chunks, |c| {
+                    let Some(ch) = b.chunks[c].as_deref() else { return };
+                    let mut local_ranges: Vec<(usize, usize)> = Vec::with_capacity(CHUNK_SIZE);
+                    for_each_local(&ch.slots_mask, |local| {
+                        if let Some(u) = &ch.uses[local] {
+                            local_ranges.push((u.at.0 as usize, (u.at.1 - u.at.0) as usize));
+                        }
+                    });
+                    local_ranges.sort_unstable_by_key(|&(a, _)| a);
+                    let start_len = ranges.len();
+                    for (address, len) in local_ranges {
+                        if ranges.len() > start_len
+                            && let Some((a, l)) = ranges.last_mut()
+                            && address <= *a + *l + READ_GAP
+                        {
+                            *l = (*l).max(address + len - *a);
+                            continue;
+                        }
+                        ranges.push((address, len));
+                    }
+                });
+                ranges.sort_unstable_by_key(|&(a, _)| a);
+                let mut out: Vec<(usize, usize)> = Vec::new();
+                for (address, len) in ranges {
+                    if let Some((a, l)) = out.last_mut()
+                        && address <= *a + *l + READ_GAP
+                    {
+                        *l = (*l).max(address + len - *a);
+                        continue;
+                    }
+                    out.push((address, len));
+                }
+                plan_checksum = plan_checksum.wrapping_add(out.len() as u64);
+                black_box(&out);
+                plan_build_us += t4.elapsed().as_secs_f64() * 1e6;
+            }
+        }
+
+        // Cleanup injected test views
+        let mut views_guard = super::super::VIEWS.write().unwrap();
+        views_guard.views.truncate(base_len as usize);
+        views_guard.gens.truncate(base_len as usize);
+        drop(views_guard);
+
+        assert_eq!(plan_checksum, 0x33ec8, "computation checksum must stay identical");
+        assert_eq!(stale_hits, 1464254, "stale_views count must stay identical");
+
+        let f = FRAMES as f64;
+        let rebuilds = FRAMES.div_ceil(LOOSE_FRAMES as usize) as f64;
+        let avg_frame_us =
+            (track_us + collect_check_us + stale_us + apply_us + plan_build_us) / f;
+        println!(
+            "bindless_cycle(80k active, {CHURN_PER_FRAME} updates/frame, {FRAMES} frames): \
+             total={avg_frame_us:.1} us/frame | track={:.1} us | check_collect={:.1} us | \
+             stale_views={:.1} us | apply={:.1} us | plan_rebuild={:.1} us/rebuild (amortized {:.1} us/f) | \
+             stale_hits={stale_hits} checksum={plan_checksum:#x}",
+            track_us / f,
+            collect_check_us / f,
+            stale_us / f,
+            apply_us / f,
+            plan_build_us / rebuilds,
+            plan_build_us / f,
+        );
     }
 }
