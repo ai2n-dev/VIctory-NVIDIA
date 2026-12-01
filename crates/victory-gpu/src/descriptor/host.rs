@@ -587,8 +587,61 @@ impl BindlessChunk {
     }
 }
 
+/// Most views occupy a single slot. Allocate a set only for actual fan-out.
+enum SlotRefs {
+    One(u32),
+    Many(HashSet<u32>),
+}
+
+impl SlotRefs {
+    fn add(&mut self, slot: u32) {
+        match self {
+            Self::One(old) if *old == slot => {}
+            Self::One(old) => {
+                *self = Self::Many(HashSet::from([*old, slot]));
+            }
+            Self::Many(slots) => { slots.insert(slot); }
+        }
+    }
+
+    /// Whether no references remain.
+    fn remove(&mut self, slot: u32) -> bool {
+        match self {
+            Self::One(old) => *old == slot,
+            Self::Many(slots) => {
+                slots.remove(&slot);
+                if slots.len() == 1 {
+                    let remaining = *slots.iter().next().unwrap();
+                    *self = Self::One(remaining);
+                    false
+                } else {
+                    slots.is_empty()
+                }
+            }
+        }
+    }
+
+    fn each(&self, mut f: impl FnMut(u32)) {
+        match self {
+            Self::One(slot) => f(*slot),
+            Self::Many(slots) => {
+                for &slot in slots { f(slot); }
+            }
+        }
+    }
+}
+
+fn indexed_view_retire() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDEXED_VIEW_RETIRE").is_some_and(|v| v == "1"))
+}
+
 #[derive(Default)]
 struct Bindless {
+    /// Reverse references for exact (view id, generation) retirement.
+    /// Only populated for the indexed path (and CPU regression tests).
+    by_view: HashMap<(u32, u32), SlotRefs>,
+    retired_seen: u64,
     /// Fixed-size 512-slot chunks, allocated lazily only for touched ranges.
     chunks: Vec<Option<Box<BindlessChunk>>>,
     active_chunks: Vec<u64>,
@@ -704,7 +757,25 @@ impl Bindless {
         if !was_active {
             set_chunk_bit(&mut self.active_chunks, c);
         }
+        if (cfg!(test) || indexed_view_retire()) && prev != Some(entry) {
+            if let Some(old) = prev {
+                self.unlink_view(index, old);
+            }
+            use std::collections::hash_map::Entry;
+            match self.by_view.entry(entry) {
+                Entry::Occupied(mut e) => e.get_mut().add(index),
+                Entry::Vacant(e) => { e.insert(SlotRefs::One(index)); }
+            }
+        }
         prev
+    }
+
+    fn unlink_view(&mut self, index: u32, entry: (u32, u32)) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.by_view.entry(entry)
+            && e.get_mut().remove(index)
+        {
+            e.remove();
+        }
     }
 
     #[inline]
@@ -724,6 +795,9 @@ impl Bindless {
         let prev = ch.slots[local];
         if !mask_any(&ch.slots_mask) {
             clear_chunk_bit(&mut self.active_chunks, c);
+        }
+        if cfg!(test) || indexed_view_retire() {
+            self.unlink_view(index, prev);
         }
         Some(prev)
     }
@@ -1014,6 +1088,31 @@ impl Bindless {
                 }
             }
         });
+    }
+
+    /// Exact invalidation candidates, not every active slot in the heap.
+    /// Recheck the current slot and skip work already in this submission.
+    fn collect_retired(
+        &self,
+        retired: &[(u32, u32)],
+        epoch: u64,
+        out: &mut Vec<(u32, (u32, u32))>,
+    ) {
+        for &entry in retired {
+            if let Some(refs) = self.by_view.get(&entry) {
+                refs.each(|index| {
+                    let Some((ch, _, local)) = self.chunk(index) else { return };
+                    if ch.skip_epoch == epoch && mask_has(&ch.skip_mask, local) {
+                        return;
+                    }
+                    if self.get_slot(index) == Some(entry) {
+                        out.push((index, entry));
+                    }
+                });
+            }
+        }
+        out.sort_unstable_by_key(|&(index, _)| index);
+        out.dedup();
     }
 
     fn rebuild_plan_parts(
@@ -2901,6 +3000,7 @@ impl HostHeap {
                 && let Some(i) = b.recent.pop()
             {
                 if b.remove_dirty(i) {
+                    b.mark_skip_new(skip_epoch, i);
                     urgent.push(i);
                 }
             }
@@ -2987,7 +3087,20 @@ impl HostHeap {
             let t = std::time::Instant::now();
             let check: Vec<(u32, (u32, u32))> = if viewed {
                 let mut out = Vec::new();
-                b.collect_check(skip_epoch, &mut out);
+                if indexed_view_retire() {
+                    // VIEWS never takes a heap lock: record drops its guard
+                    // before mirror, and forget only publishes an epoch.
+                    let (retired, seen) = super::retired_since(b.retired_seen);
+                    if let Some(retired) = retired {
+                        b.collect_retired(&retired, skip_epoch, &mut out);
+                    } else {
+                        // Journal overflow: the old authoritative scan.
+                        b.collect_check(skip_epoch, &mut out);
+                    }
+                    b.retired_seen = seen;
+                } else {
+                    b.collect_check(skip_epoch, &mut out);
+                }
                 out
             } else {
                 Vec::new()
@@ -5435,6 +5548,56 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Clean up `addr_b` too.
         crate::watch::title_memory_remapped(addr_b as usize, 64 << 10);
         assert!(!crate::resource::has_placed_texture(addr_b, &desc));
+    }
+
+    #[test]
+    fn indexed_retirement_tracks_fanout_overwrites_and_generation_reuse() {
+        let mut b = Bindless::default();
+        b.set_slot(1, (7, 1));
+        b.set_slot(512, (7, 1));
+        b.set_slot(999, (7, 2));
+        b.set_slot(1024, (8, 1));
+        b.set_slot(512, (9, 1));
+        let epoch = b.begin_skip_epoch();
+        let mut out = Vec::new();
+        b.collect_retired(&[(7, 1), (7, 1)], epoch, &mut out);
+        assert_eq!(out, vec![(1, (7, 1))]);
+        b.set_slot(513, (7, 1));
+        b.mark_skip_new(epoch, 1);
+        out.clear();
+        b.collect_retired(&[(7, 1), (7, 2)], epoch, &mut out);
+        assert_eq!(out, vec![(513, (7, 1)), (999, (7, 2))]);
+        b.remove_slot(1);
+        b.remove_slot(513);
+        assert!(!b.by_view.contains_key(&(7, 1)));
+        assert!(b.by_view.contains_key(&(7, 2)));
+        assert_eq!(b.get_slot(512), Some((9, 1)));
+    }
+
+    #[test]
+    fn indexed_retirement_matches_full_scan_filtered_by_identity() {
+        let mut b = Bindless::default();
+        for i in 0..20_000u32 {
+            b.set_slot(i * 3, (i % 97, i % 5 + 1));
+        }
+        for i in (0..20_000u32).step_by(9) {
+            b.set_slot(i * 3, (1000, 1));
+        }
+        for i in (0..20_000u32).step_by(11) {
+            b.remove_slot(i * 3);
+        }
+        let epoch = b.begin_skip_epoch();
+        for i in (0..20_000u32).step_by(7) {
+            b.mark_skip_new(epoch, i * 3);
+        }
+        let retired = [(7, 1), (11, 3), (12, 5), (1000, 1)];
+        let mut full = Vec::new();
+        b.collect_check(epoch, &mut full);
+        full.retain(|(_, entry)| retired.contains(entry));
+        full.sort_unstable_by_key(|&(index, _)| index);
+        let mut indexed = Vec::new();
+        b.collect_retired(&retired, epoch, &mut indexed);
+        assert_eq!(indexed, full);
     }
 
     #[test]
