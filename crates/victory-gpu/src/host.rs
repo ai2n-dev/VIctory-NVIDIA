@@ -159,11 +159,11 @@ struct Finish {
 unsafe impl Send for Finish {}
 
 /// Whether the title's submissions may return before the host GPU is done
-/// (`VICTORY_ASYNC_SUBMIT=1`; off by default until RC0 async baseline passes).
+/// (on by default; set `VICTORY_ASYNC_SUBMIT=0` to force synchronous waits).
 #[cfg(not(test))]
 fn async_submit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "0"))
 }
 
 // Tests run submissions synchronously, whatever the environment says,
@@ -183,7 +183,7 @@ fn async_submit() -> bool {
 #[cfg(not(test))]
 fn async_card_compare() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_CARD_COMPARE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_ASYNC_CARD_COMPARE").is_some_and(|v| v == "0"))
 }
 
 #[cfg(test)]
@@ -4583,7 +4583,7 @@ fn independent_upload_fills(fills: &[UploadFill]) -> bool {
 
 fn parallel_upload_fills() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_FILLS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_PARALLEL_FILLS").is_some_and(|v| v == "0"))
 }
 
 #[cfg(test)]
@@ -5058,9 +5058,9 @@ impl RootKeyed for std::sync::Arc<crate::shadow::Shadow> {
 fn parallel_refresh() -> bool {
     static MODE: OnceLock<u8> = OnceLock::new();
     match *MODE.get_or_init(|| match std::env::var("VICTORY_PARALLEL_REFRESH").as_deref() {
-        Ok("1") => 1,
+        Ok("0") => 0,
         Ok("alt") => 2,
-        _ => 0,
+        _ => 1,
     }) {
         0 => false,
         1 => true,

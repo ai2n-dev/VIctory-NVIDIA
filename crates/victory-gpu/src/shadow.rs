@@ -150,7 +150,7 @@ fn compare_dense_pages(
 
 fn parallel_dense_compare() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_DENSE_COMPARE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_PARALLEL_DENSE_COMPARE").is_some_and(|v| v == "0"))
 }
 
 /// Merges overlapping or adjacent byte ranges without covering gaps.
@@ -483,7 +483,7 @@ fn snapshot_tiles(views: &[&[u8]], buffers: &mut [Vec<u8>], parallel: bool) {
 
 fn parallel_snapshots() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_SNAPSHOTS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_PARALLEL_SNAPSHOTS").is_some_and(|v| v == "0"))
 }
 
 /// Returns tile snapshots to their pool.

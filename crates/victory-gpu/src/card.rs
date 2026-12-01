@@ -578,9 +578,9 @@ impl Drop for CardEngine {
 
 impl CardEngine {
     pub(crate) fn new(host: &Host) -> windows::core::Result<Self> {
-        let direct = std::env::var_os("VICTORY_CARD_DIRECT_FLAGS").is_some_and(|v| v == "1");
+        let direct = !std::env::var_os("VICTORY_CARD_DIRECT_FLAGS").is_some_and(|v| v == "0");
         let prefetch = !cfg!(test)
-            && std::env::var_os("VICTORY_CARD_PREFETCH_READBACK").is_some_and(|v| v == "1");
+            && !std::env::var_os("VICTORY_CARD_PREFETCH_READBACK").is_some_and(|v| v == "0");
         Self::new_with_options(host, direct, prefetch)
     }
 
