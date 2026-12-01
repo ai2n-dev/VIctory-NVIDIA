@@ -200,6 +200,13 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    // Learn actual demand, including the very first draw/dispatch that
+    // misses its deadline. Otherwise a one-shot lighting/compute pass
+    // that is dropped is never added to the next run's prewarm manifest.
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::AcqRel) {
+        super::library::note_used(&p.key);
+        super::library::request_save();
+    }
     if p.made.get().is_none() {
         start(p, true);
         if p.lost.load(Ordering::Relaxed) {
@@ -209,12 +216,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // set up what later ones loop over.
         wait(p, crate::frame::current());
     }
-    let made = p.made.get()?.as_ref();
-    // A load first: after the first draw this only reads.
-    if made.is_some() && !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
-        super::library::note_used(&p.key);
-    }
-    made
+    p.made.get()?.as_ref()
 }
 
 /// Queue once; first actual use can promote an early queued job.

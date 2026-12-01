@@ -77,7 +77,9 @@ pub(crate) extern "system" fn set_interval(
             us => Duration::from_micros(u64::from(us)),
         }
     };
-    tracing::info!(?interval, uncapped = uncapped(), "frame interval");
+    tracing::info!(requested_us = length, requested_period = _period,
+        effective_us = interval.as_micros() as u64,
+        configured_fps = ?fps_override(), uncapped = uncapped(), "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()

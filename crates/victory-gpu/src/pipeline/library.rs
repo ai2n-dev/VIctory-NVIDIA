@@ -51,7 +51,9 @@ unsafe impl Send for Library {}
 const LIBRARY_FILE: &str = "host-pipelines.bin";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
-const EARLY_MAX: usize = 8192;
+// A large world can require more than 8192 unique graphics/compute states.
+ // Keep the manifest bounded, but do not stop learning after the first scene.
+const EARLY_MAX: usize = 32768;
 
 fn library() -> Option<&'static Mutex<Library>> {
     static LIBRARY: OnceLock<Option<Mutex<Library>>> = OnceLock::new();
@@ -649,7 +651,8 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
-/// The title pipeline with `key` was drawn or dispatched with.
+/// The title attempted a draw/dispatch with this pipeline, whether or not
+/// the host job was ready. Record demand independently of cache success.
 pub(crate) fn note_used(key: &str) {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
