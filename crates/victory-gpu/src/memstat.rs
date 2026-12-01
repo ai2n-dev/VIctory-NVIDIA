@@ -148,6 +148,11 @@ pub fn report() -> String {
             mib(crate::texture::staged_bytes()),
             mib(crate::shadow::pool_bytes()),
         );
+        #[cfg(feature = "diagnostics")]
+        {
+            let [caller, worker, handed, fallback] = crate::host::reaper_stats();
+            let _ = write!(line, ", retirement totals: caller {caller} us, reaper {worker} us, handed {handed}, fallback {fallback}");
+        }
         if let Some([local, system]) = crate::host::video_memory() {
             let _ = write!(
                 line,

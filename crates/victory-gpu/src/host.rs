@@ -449,6 +449,22 @@ fn expired(
 const REAP_BATCH: usize = 4096;
 const REAP_QUEUE: usize = 2;
 
+// Monotonic counters: caller wall time (including selection), background
+// Release time, handed-off references and inline fallback references.
+static REAP_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn reaper_stats() -> [u64; 4] {
+    std::array::from_fn(|i| REAP_STATS[i].load(Ordering::Relaxed))
+}
+
+struct BuryTimer(std::time::Instant);
+impl Drop for BuryTimer {
+    fn drop(&mut self) {
+        REAP_STATS[0].fetch_add(self.0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
 fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<Vec<ID3D12Resource>>> {
     if cfg!(test) {
         return None;
@@ -462,7 +478,9 @@ fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<Vec<ID3D12Resource>>>
         std::thread::Builder::new().name("victory-reaper".into())
             .spawn(move || {
                 while let Ok(batch) = rx.recv() {
+                    let start = std::time::Instant::now();
                     release_resources(batch);
+                    REAP_STATS[1].fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
                 }
             }).ok()?;
         Some(tx)
@@ -487,8 +505,12 @@ fn try_reap<T>(sender: &std::sync::mpsc::SyncSender<T>, item: T) -> Option<T> {
 
 fn hand_off_resources(sender: &std::sync::mpsc::SyncSender<Vec<ID3D12Resource>>, batch: &mut Vec<ID3D12Resource>) {
     if !batch.is_empty() {
+        let count = batch.len() as u64;
         if let Some(returned) = try_reap(sender, std::mem::take(batch)) {
+            REAP_STATS[3].fetch_add(count, Ordering::Relaxed);
             release_resources(returned);
+        } else {
+            REAP_STATS[2].fetch_add(count, Ordering::Relaxed);
         }
     }
 }
@@ -496,6 +518,8 @@ fn hand_off_resources(sender: &std::sync::mpsc::SyncSender<Vec<ID3D12Resource>>,
 /// Drops what waited for submissions up to `finished` and is old enough
 /// in presented frames.
 fn bury(finished: u64) {
+    // Keep instrumentation identical for synchronous and reaper A/B runs.
+    let _timer = cfg!(feature = "diagnostics").then(|| BuryTimer(std::time::Instant::now()));
     // Diagnostics (`VICTORY_KEEP_RETIRED`): nothing is freed, to tell a use
     // after free from a wild address.
     if cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_KEEP_RETIRED").is_some() {
