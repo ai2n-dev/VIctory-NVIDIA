@@ -681,7 +681,7 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = make::shared(shaders.clone(), graphics);
     #[cfg(windows)]
     make::early(&host);
     let pipeline = Box::new(Pipeline {

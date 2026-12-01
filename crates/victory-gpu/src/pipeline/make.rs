@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -54,6 +54,51 @@ pub(crate) struct Pending {
 unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
+
+/// Exact compute identity: the shader interner retains its Arc for the
+/// process lifetime. A weak entry does not extend a PSO's lifetime.
+/// Only compute pipelines without graphics state participate: never infer
+/// graphics-state equivalence from a shortened diagnostic hash.
+#[derive(Default)]
+struct ComputeJobs {
+    jobs: HashMap<usize, Weak<Pending>>,
+}
+
+impl ComputeJobs {
+    fn get_or_create(&mut self, id: usize, create: impl FnOnce() -> Pending) -> Arc<Pending> {
+        if let Some(p) = self.jobs.get(&id).and_then(Weak::upgrade) {
+            if !p.lost.load(Ordering::Acquire) {
+                return p;
+            }
+        }
+        // Bound the index even if the title cycles through many shaders.
+        // Dropping an index entry never drops a live job or GPU resource.
+        const MAX: usize = 16384;
+        if self.jobs.len() >= MAX {
+            self.jobs.retain(|_, p| p.strong_count() != 0);
+        }
+        let p = Arc::new(create());
+        if self.jobs.len() < MAX || self.jobs.contains_key(&id) {
+            self.jobs.insert(id, Arc::downgrade(&p));
+        }
+        p
+    }
+}
+
+pub(crate) fn shared(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Arc<Pending> {
+    if graphics.is_none() {
+        if let [s] = shaders.as_slice() {
+            if s.stage == "compute" {
+                static JOBS: OnceLock<Mutex<ComputeJobs>> = OnceLock::new();
+                let id = Arc::as_ptr(s) as usize;
+                return JOBS.get_or_init(Mutex::default)
+                    .lock().unwrap_or_else(|e| e.into_inner())
+                    .get_or_create(id, || Pending::new(shaders, None));
+            }
+        }
+    }
+    Arc::new(Pending::new(shaders, graphics))
+}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
@@ -492,6 +537,23 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_live_compute_jobs_share_one_pending_and_release_normally() {
+        let mut jobs = ComputeJobs::default();
+        let a = jobs.get_or_create(1, || Pending::new(Vec::new(), None));
+        let b = jobs.get_or_create(1, || panic!("duplicate compute job"));
+        assert!(Arc::ptr_eq(&a, &b));
+        let c = jobs.get_or_create(2, || Pending::new(Vec::new(), None));
+        assert!(!Arc::ptr_eq(&a, &c));
+        a.lost.store(true, Ordering::Release);
+        let fresh = jobs.get_or_create(1, || Pending::new(Vec::new(), None));
+        assert!(!Arc::ptr_eq(&a, &fresh));
+        drop(fresh);
+        assert!(jobs.jobs.get(&1).unwrap().upgrade().is_none());
+        let next = jobs.get_or_create(1, || Pending::new(Vec::new(), None));
+        assert!(!Arc::ptr_eq(&a, &next));
+    }
 
     #[test]
     fn demanded_pipeline_bypasses_2921_early_jobs_without_duplicate_build() {
