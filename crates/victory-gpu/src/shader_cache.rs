@@ -55,6 +55,38 @@ pub fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Non-translation switches (adapter/device selection, debug/dumping,
+/// test harnesses) must NOT fragment the shader cache across launchers.
+fn is_translation_switch(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(
+            name,
+            "VICTORY_SHADER_LOOP_LIMIT"
+                | "VICTORY_RAYS"
+                | "VICTORY_WAVE64_MODE"
+                | "VICTORY_SHADER_OPT"
+                | "VICTORY_PORT_CBV"
+                | "VICTORY_SHADER_PATCH"
+                | "VICTORY_WHY"
+                | "VICTORY_ADAPTER"
+                | "VICTORY_WARP"
+                | "VICTORY_D3D12_DEBUG"
+                | "VICTORY_SHADER_OPT_TRACE"
+                | "VICTORY_DXIL"
+                | "VICTORY_DIFF_ONLY"
+                | "VICTORY_EMIT_DUMP"
+                | "VICTORY_CONSOLE_DXC"
+                | "VICTORY_PC_DXC"
+                | "VICTORY_REF_PS"
+                | "VICTORY_REF_VS"
+                | "VICTORY_FUZZ_CASES"
+                | "VICTORY_FUZZ_MODS"
+                | "VICTORY_FUZZ_OPS"
+                | "VICTORY_FUZZ_OUT"
+                | "VICTORY_OPCODE_AUDIT_WORKER"
+        )
+}
+
 /// Stable cache identity: the source fingerprint, encoding ABI and settings.
 /// The legacy diagnostic override is retained for explicitly matched old
 /// executables only. Normal builds never hash the whole EXE.
@@ -80,11 +112,7 @@ fn build() -> &'static [u8; 32] {
         // remain scoped to the matching containers in host_shader().
         let mut settings = Vec::new();
         for name in victory_shader::TRANSLATOR_SWITCHES.split(',') {
-            if name.is_empty() || matches!(name,
-                "VICTORY_SHADER_LOOP_LIMIT" | "VICTORY_RAYS" | "VICTORY_WAVE64_MODE"
-                | "VICTORY_SHADER_OPT" | "VICTORY_PORT_CBV" | "VICTORY_SHADER_PATCH"
-                | "VICTORY_WHY")
-            {
+            if !is_translation_switch(name) {
                 continue;
             }
             if let Some(value) = std::env::var_os(name) {
@@ -478,6 +506,18 @@ mod tests {
         assert_eq!(key(&build, nvidia), key(&build, nvidia));
         assert_ne!(key(&build, nvidia), key(&build, rdna));
         assert_ne!(key(&build, nvidia), key(&[8; 32], nvidia));
+    }
+
+    #[test]
+    fn non_translation_switches_do_not_fragment_shader_cache_key() {
+        let kept: Vec<&str> = victory_shader::TRANSLATOR_SWITCHES
+            .split(',')
+            .filter(|n| is_translation_switch(n))
+            .collect();
+        assert!(!kept.contains(&"VICTORY_ADAPTER"));
+        assert!(!kept.contains(&"VICTORY_WARP"));
+        assert!(!kept.contains(&"VICTORY_D3D12_DEBUG"));
+        assert!(kept.contains(&"VICTORY_BUILT_BOUNDS"));
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

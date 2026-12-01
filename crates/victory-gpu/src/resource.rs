@@ -405,6 +405,7 @@ impl PlacedFootprint {
     }
 
     /// The bytes it spans in a buffer: every row pitched but the last.
+    #[allow(dead_code)]
     pub(crate) fn bytes(&self) -> Option<u64> {
         self.layout().map(|(_, _, total)| total)
     }

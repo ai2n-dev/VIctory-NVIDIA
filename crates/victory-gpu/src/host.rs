@@ -3601,8 +3601,23 @@ impl HostList {
         );
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            let work = self.work.load(Ordering::Relaxed);
+            let writes = self.writes.load(Ordering::Relaxed);
+            let queries = self.queries.lock().unwrap_or_else(|e| e.into_inner()).len();
+            #[cfg(feature = "diagnostics")]
+            let tail: Vec<String> = self
+                .notes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .rev()
+                .take(4)
+                .map(|(s, _)| s.clone())
+                .collect();
+            #[cfg(not(feature = "diagnostics"))]
+            let tail: Vec<String> = Vec::new();
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid (work={work}, writes={writes}, open_queries={queries}, recent_notes={tail:?})"
             ));
         }
         self.closed.store(true, Ordering::Release);

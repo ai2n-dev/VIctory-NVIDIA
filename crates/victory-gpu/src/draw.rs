@@ -2020,6 +2020,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if max == 0 {
+            return false;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -2282,6 +2285,7 @@ impl State {
             )
         });
         let arg_buffer = rect_args.as_ref().unwrap_or(&bounded);
+        let arg_offset = if rect_args.is_some() { 0 } else { bounded_at };
         if !inline && crate::indirect::hoist_mode() == 2 {
             let barrier = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -2297,7 +2301,7 @@ impl State {
                 &signature,
                 max,
                 arg_buffer,
-                bounded_at,
+                arg_offset,
                 counter.as_ref().map(|(s, _)| &s.buffer),
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
@@ -2510,13 +2514,59 @@ const QUAD_STRIP: u32 = 20;
 
 /// Fixed-function state, straight onto the host list.
 fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
+    let valid = viewports.iter().all(|v| {
+        v.Width >= 0.0
+            && v.Height >= 0.0
+            && v.MinDepth >= 0.0
+            && v.MaxDepth <= 1.0
+            && v.MinDepth <= v.MaxDepth
+            && v.TopLeftX.is_finite()
+            && v.TopLeftY.is_finite()
+            && v.Width.is_finite()
+            && v.Height.is_finite()
+    });
+    if valid {
+        // SAFETY: an open list; parameters validated above.
+        unsafe { list.list.RSSetViewports(viewports) };
+    } else {
+        let clamped: Vec<D3D12_VIEWPORT> = viewports
+            .iter()
+            .map(|v| {
+                let min_d = if v.MinDepth.is_finite() { v.MinDepth.clamp(0.0, 1.0) } else { 0.0 };
+                let max_d = if v.MaxDepth.is_finite() { v.MaxDepth.clamp(min_d, 1.0) } else { 1.0 };
+                D3D12_VIEWPORT {
+                    TopLeftX: if v.TopLeftX.is_finite() { v.TopLeftX } else { 0.0 },
+                    TopLeftY: if v.TopLeftY.is_finite() { v.TopLeftY } else { 0.0 },
+                    Width: if v.Width.is_finite() { v.Width.max(0.0) } else { 0.0 },
+                    Height: if v.Height.is_finite() { v.Height.max(0.0) } else { 0.0 },
+                    MinDepth: min_d,
+                    MaxDepth: max_d,
+                }
+            })
+            .collect();
+        // SAFETY: an open list; clamped valid viewports.
+        unsafe { list.list.RSSetViewports(&clamped) };
+    }
 }
 
 fn scissors(list: &HostList, rects: &[RECT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    let valid = rects.iter().all(|r| r.right >= r.left && r.bottom >= r.top);
+    if valid {
+        // SAFETY: an open list.
+        unsafe { list.list.RSSetScissorRects(rects) };
+    } else {
+        let clamped: Vec<RECT> = rects
+            .iter()
+            .map(|r| RECT {
+                left: r.left,
+                top: r.top,
+                right: r.right.max(r.left),
+                bottom: r.bottom.max(r.top),
+            })
+            .collect();
+        // SAFETY: an open list; clamped valid scissor rects.
+        unsafe { list.list.RSSetScissorRects(&clamped) };
+    }
 }
 
 fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {

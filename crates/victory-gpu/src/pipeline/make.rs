@@ -122,8 +122,21 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
+/// Waiting allowed per title frame (default 25 ms, override via `VICTORY_PIPELINE_WAIT_MS`).
+const DEFAULT_WAIT_MS: u64 = 25;
+
 /// Waiting allowed per title frame, over all threads.
-const BUDGET: Duration = Duration::from_millis(500);
+fn ordinary_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PIPELINE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_WAIT_MS)
+            .min(5_000);
+        Duration::from_millis(ms)
+    })
+}
 
 /// The same for passes over the screen (below the title's 30 s watchdog).
 const SCREEN_BUDGET: Duration = Duration::from_secs(20);
@@ -175,12 +188,13 @@ pub(crate) fn early(p: &Arc<Pending>) {
 }
 
 /// Inspired by trustno1-coder/VIctory-NVIDIA 77e13a97 (GPL-3.0).
-/// In the experimental policy a pending pipeline cannot consume a fresh
-/// full budget every frame. Reserve both budgets before sleeping so
-/// concurrent recording threads cannot all spend the same allowance.
+/// Enabled by default (`VICTORY_PIPELINE_WAIT_ONCE=0` opts out): a pending
+/// pipeline cannot consume a fresh full budget on every frame. Reserve both
+/// budgets before sleeping so concurrent recording threads cannot stall the
+/// render loop down to 2 FPS while background compilation drains.
 fn bounded_wait_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
 }
 
 #[derive(Default)]
@@ -221,7 +235,7 @@ fn wait_bounded(p: &Pending, frame: u64) {
     static SPENT: [Mutex<WaitBudget>; 2] =
         [const { Mutex::new(WaitBudget { frame: None, spent: 0 }) }; 2];
     let kind = usize::from(p.screen);
-    let budget = [BUDGET, SCREEN_BUDGET][kind].as_micros() as u64;
+    let budget = [ordinary_budget(), SCREEN_BUDGET][kind].as_micros() as u64;
     if p.wait_us.load(Ordering::Relaxed) >= budget {
         return;
     }
@@ -248,7 +262,7 @@ fn wait(p: &Pending, frame: u64) {
     static FRAME: [AtomicU64; 2] = [const { AtomicU64::new(u64::MAX) }; 2];
     static WAITED_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let kind = usize::from(p.screen);
-    let budget = [BUDGET, SCREEN_BUDGET][kind];
+    let budget = [ordinary_budget(), SCREEN_BUDGET][kind];
     let waited = &WAITED_US[kind];
     if FRAME[kind].swap(frame, Ordering::Relaxed) != frame {
         waited.store(0, Ordering::Relaxed);

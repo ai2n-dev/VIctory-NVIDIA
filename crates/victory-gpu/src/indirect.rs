@@ -211,6 +211,9 @@ fn validate_layout(
     src_offset: u64,
     count_offset: Option<u64>,
 ) -> Option<u64> {
+    if records == 0 {
+        return None;
+    }
     let min = min_stride(kind)?;
     if stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
         return None;

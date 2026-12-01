@@ -510,12 +510,16 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
             let (texture, before) = list.transition(b.first, wanted)?;
+            let after = crate::host::legal_state(texture, wanted);
+            if before == after {
+                return None;
+            }
             Some(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                last: u64::from(after),
             })
         }
         1 => Some(Barrier {
@@ -575,16 +579,35 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            // Flush sub-batches whenever the same resource appears twice in
+            // one call because we collapse subresource indices to ALL_SUBRESOURCES.
+            let mut start = 0;
+            while start < host.len() {
+                let mut end = start;
+                while end < host.len() {
+                    let cur = host[end];
+                    let conflict = cur.kind == 0
+                        && host[start..end]
+                            .iter()
+                            .any(|prev| prev.kind == 0 && prev.first == cur.first);
+                    if conflict {
+                        break;
+                    }
+                    end += 1;
+                }
+                let slice = &host[start..end];
+                // SAFETY: the same layout; borrowed resource pointers, never
+                // released through this slice.
+                let batch = unsafe {
+                    std::slice::from_raw_parts(
+                        slice.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                        slice.len(),
+                    )
+                };
+                // SAFETY: an open list and live resources.
+                unsafe { list.list.ResourceBarrier(batch) };
+                start = end;
+            }
         }
     }
     0
@@ -663,8 +686,24 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         ) {
+            use windows::core::Interface;
             // shortcut: not between textures without their largest mips.
             if crate::resource::skipped_mips(dst) + crate::resource::skipped_mips(src) > 0 {
+                return;
+            }
+            if to.as_raw() == from.as_raw() {
+                return;
+            }
+            // SAFETY: live D3D12 textures.
+            let (td, fd) = unsafe { (to.GetDesc(), from.GetDesc()) };
+            if td.Dimension != fd.Dimension
+                || td.Width != fd.Width
+                || td.Height != fd.Height
+                || td.DepthOrArraySize != fd.DepthOrArraySize
+                || td.MipLevels != fd.MipLevels
+                || td.SampleDesc.Count != fd.SampleDesc.Count
+            {
+                tracing::debug!("skipped incompatible CopyResource");
                 return;
             }
             if crate::texture::title_written(from) {
@@ -700,6 +739,19 @@ pub(crate) struct CopyLocation {
     resource: This,
     kind: u32,
     footprint: crate::resource::PlacedFootprint,
+}
+
+/// Subresource count of a host D3D12 texture description (no plane multiplier needed: host copies are single-plane or standard).
+#[cfg(windows)]
+fn texture_subresources(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let mips = u32::from(desc.MipLevels.max(1));
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize.max(1))
+    };
+    mips.saturating_mul(slices)
 }
 
 /// Size of the source box, or of the selected mip/array/plane subresource
@@ -921,35 +973,119 @@ extern "system" fn copy_texture_region(
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             return;
         };
+        // SAFETY: live destination texture.
+        let to_desc = unsafe { to.GetDesc() };
+        let to_subs = texture_subresources(&to_desc);
+        if dst.kind != FOOTPRINT && (dst.footprint.offset as u32) >= to_subs {
+            return;
+        }
+        // Validate non-empty source box when provided.
+        if !source_box.is_null() {
+            // SAFETY: title passed optional source box.
+            let [l, t, f, r, b, bk] = unsafe { *source_box };
+            if r <= l || b <= t || bk <= f {
+                return;
+            }
+        }
         let mut from = src;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
         if src.kind == FOOTPRINT {
-            let Some(bytes) = src.footprint.bytes() else {
+            if src.footprint.width == 0 || src.footprint.height == 0 || src.footprint.depth == 0 {
+                return;
+            }
+            let Some((lines, row_bytes, total)) = src.footprint.layout() else {
                 return;
             };
-            let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
+            if total == 0 || lines == 0 || row_bytes == 0 {
+                return;
+            }
+            if lines > 1 && u64::from(src.footprint.row_pitch) < row_bytes {
+                return;
+            }
+            let host_format = crate::resource::pc_format(src.footprint.format);
+            if crate::resource::element(host_format)
+                != crate::resource::element(src.footprint.format)
+            {
+                return;
+            }
+            let Ok(row_bytes_u32) = u32::try_from(row_bytes) else {
                 return;
             };
-            let Some((buffer, at, staging)) = list.upload(bytes) else {
+            // D3D12 requires placed footprints' row pitch to be 256-byte aligned.
+            let Some(host_pitch) = src
+                .footprint
+                .row_pitch
+                .max(row_bytes_u32)
+                .checked_next_multiple_of(256)
+            else {
                 return;
             };
-            // The list owns this mapped D3D12 upload memory. Wine can report
-            // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize);
+            let Some(data) = buffer_range(src.resource, src.footprint.offset, total) else {
+                return;
+            };
+            let staging_bytes = if host_pitch == src.footprint.row_pitch {
+                total
+            } else {
+                let Some(b) = u64::from(host_pitch)
+                    .checked_mul(lines - 1)
+                    .and_then(|n| n.checked_add(row_bytes))
+                else {
+                    return;
+                };
+                b
+            };
+            let Some((buffer, at, staging)) = list.upload(staging_bytes) else {
+                return;
+            };
+            if host_pitch == src.footprint.row_pitch {
+                // The list owns this mapped D3D12 upload memory. Wine can report
+                // its address as MEM_FREE, so use the host-upload path.
+                list.defer_fill(staging, data, total as usize);
+            } else {
+                let src_base = data as usize;
+                let dst_base = staging as usize;
+                let src_pitch = src.footprint.row_pitch as usize;
+                let dst_pitch = host_pitch as usize;
+                let row_len = row_bytes as usize;
+                let line_count = lines as usize;
+                list.defer_host(move || {
+                    for line in 0..line_count {
+                        crate::host::copy_mapped(
+                            (dst_base + line * dst_pitch) as *mut u8,
+                            (src_base + line * src_pitch) as *const u8,
+                            row_len,
+                            false,
+                        );
+                    }
+                });
+            }
             from.resource = buffer.as_raw().cast_const().cast();
             from.footprint.offset = at;
+            from.footprint.format = host_format;
+            from.footprint.row_pitch = host_pitch;
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
-                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + at, bytes));
+                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + at, staging_bytes));
             }
             _upload = buffer;
         } else {
             let Some(texture) = crate::resource::host_resource(src.resource) else {
                 return;
             };
+            // SAFETY: live source texture.
+            let from_desc = unsafe { texture.GetDesc() };
+            if (src.footprint.offset as u32) >= texture_subresources(&from_desc) {
+                return;
+            }
+            if to.as_raw() == texture.as_raw()
+                && dst.kind != FOOTPRINT
+                && (dst.footprint.offset as u32) == (src.footprint.offset as u32)
+            {
+                return;
+            }
             if crate::resource::skipped_mips(src.resource) > 0 {
                 return;
             }
@@ -1055,7 +1191,10 @@ extern "system" fn resolve(
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = DXGI_FORMAT(format as i32);
+            if dst_sub >= texture_subresources(&a) || src_sub >= texture_subresources(&b) {
+                return;
+            }
+            let format = DXGI_FORMAT(crate::resource::pc_format(format) as i32);
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
@@ -1093,6 +1232,33 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+#[cfg(windows)]
+enum ClearRects {
+    All,
+    Only(Vec<windows::Win32::Foundation::RECT>),
+    Skip,
+}
+
+#[cfg(windows)]
+fn filter_clear_rects(count: u32, rects: *const Rect) -> ClearRects {
+    if count == 0 || rects.is_null() {
+        return ClearRects::All;
+    }
+    // SAFETY: the title passes `count` rectangles, laid out as the host's.
+    let slice: &[windows::Win32::Foundation::RECT] =
+        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) };
+    let valid: Vec<_> = slice
+        .iter()
+        .copied()
+        .filter(|r| r.right > r.left && r.bottom > r.top)
+        .collect();
+    if valid.is_empty() {
+        ClearRects::Skip
+    } else {
+        ClearRects::Only(valid)
+    }
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -1120,23 +1286,18 @@ extern "system" fn clear_rtv(
         let Some(color) = (unsafe { color.as_ref() }) else {
             return;
         };
-        let rects = (count > 0 && !rects.is_null()).then(|| {
-            // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-        });
+        let rects_storage = match filter_clear_rects(count, rects) {
+            ClearRects::All => None,
+            ClearRects::Only(v) => Some(v),
+            ClearRects::Skip => return,
+        };
         const RENDER_TARGET: u32 = 0x4;
+        ensure_state(list, record.resource, RENDER_TARGET);
         let rtv = host.rtv(texture, record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
-            if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
-                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
-                    texture,
-                    State(before as i32),
-                    State(RENDER_TARGET as i32),
-                )]);
-            }
-            list.list.ClearRenderTargetView(rtv, color, rects);
+            list.list
+                .ClearRenderTargetView(rtv, color, rects_storage.as_deref());
         }
     }
     #[cfg(not(windows))]
@@ -1171,17 +1332,26 @@ extern "system" fn clear_dsv(
         ) else {
             return;
         };
-        let rects = (count > 0 && !rects.is_null()).then(|| {
-            // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-        });
+        if flags & 3 == 0 {
+            return;
+        }
+        let rects_storage = match filter_clear_rects(count, rects) {
+            ClearRects::All => None,
+            ClearRects::Only(v) => Some(v),
+            ClearRects::Skip => return,
+        };
         const DEPTH_WRITE: u32 = 0x10;
         ensure_state(list, record.resource, DEPTH_WRITE);
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
-            list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            list.list.ClearDepthStencilView(
+                dsv,
+                D3D12_CLEAR_FLAGS(flags as i32 & 3),
+                depth,
+                stencil,
+                rects_storage.as_deref(),
+            )
         };
     }
     #[cfg(not(windows))]
@@ -2030,6 +2200,32 @@ pub(crate) fn has_newer_table(list: This) -> bool {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn filter_clear_rects_drops_empty_or_inverted_rects() {
+        assert!(matches!(filter_clear_rects(0, std::ptr::null()), ClearRects::All));
+        let empty_only = [
+            Rect { left: 10, top: 10, right: 10, bottom: 20 },
+            Rect { left: 20, top: 10, right: 10, bottom: 20 },
+            Rect { left: 0, top: 30, right: 10, bottom: 20 },
+        ];
+        assert!(matches!(
+            filter_clear_rects(empty_only.len() as u32, empty_only.as_ptr()),
+            ClearRects::Skip
+        ));
+        let mixed = [
+            Rect { left: 10, top: 10, right: 10, bottom: 20 },
+            Rect { left: 0, top: 0, right: 64, bottom: 32 },
+        ];
+        match filter_clear_rects(mixed.len() as u32, mixed.as_ptr()) {
+            ClearRects::Only(v) => {
+                assert_eq!(v.len(), 1);
+                assert_eq!((v[0].left, v[0].top, v[0].right, v[0].bottom), (0, 0, 64, 32));
+            }
+            _ => panic!("expected one valid clear rect"),
+        }
+    }
 
     /// Mesh programs read only the x group id, so a mesh dispatch runs its
     /// x groups; one with no groups in any dimension runs nothing.
