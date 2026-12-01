@@ -642,6 +642,9 @@ struct Bindless {
     /// Only populated for the indexed path (and CPU regression tests).
     by_view: HashMap<(u32, u32), SlotRefs>,
     retired_seen: u64,
+    /// Full constant/read refresh cadence belongs to this heap, not to
+    /// unrelated heaps. All generations of its plans share the stamp.
+    copied_frame: Arc<AtomicU64>,
     /// Fixed-size 512-slot chunks, allocated lazily only for touched ranges.
     chunks: Vec<Option<Box<BindlessChunk>>>,
     active_chunks: Vec<u64>,
@@ -1332,7 +1335,9 @@ pub(crate) struct BindlessPlan {
     /// Of them, those new in this plan.
     fresh: Vec<(usize, u64, u32)>,
     fresh_reads: Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
-    /// The frame (plus one) the bounces were last copied in.
+    /// The frame (plus one) this heap last refreshed its whole plan.
+    heap_copied_frame: Arc<AtomicU64>,
+    /// Whether this individual plan's fresh entries have been copied.
     copied_in: AtomicU64,
     /// The host resources the slots view, held while a submission runs.
     _retained: Arc<Vec<ID3D12Resource>>,
@@ -1345,6 +1350,10 @@ unsafe impl Send for BindlessPlan {}
 // SAFETY: as above.
 unsafe impl Sync for BindlessPlan {}
 
+fn claim_heap_frame(stamp: &AtomicU64, frame: u64) -> bool {
+    stamp.swap(frame, Ordering::AcqRel) != frame
+}
+
 impl BindlessPlan {
     /// Copies the misaligned constant buffers into their bounce slices.
     ///
@@ -1355,9 +1364,9 @@ impl BindlessPlan {
     /// does not change) rather than what is new.
     pub(crate) fn copy_constants(&self) -> (&[CopyRange], bool) {
         let frame = crate::queue::presented() + 1;
-        // Counted for all plans: each is the one before with a few changes.
-        static FRAME: AtomicU64 = AtomicU64::new(0);
-        let all = FRAME.swap(frame, Ordering::AcqRel) != frame;
+        // Share cadence across successive plans of one heap only.
+        // A different heap must refresh its own unchanged ranges too.
+        let all = claim_heap_frame(&self.heap_copied_frame, frame);
         let fresh = self.copied_in.swap(frame, Ordering::AcqRel) == 0;
         let (bounces, reads) = match (all || cfg!(test), fresh) {
             (true, _) => (&*self.bounces, &*self.reads),
@@ -3263,6 +3272,7 @@ impl HostHeap {
                 bounces: plan.bounces.clone(),
                 fresh,
                 fresh_reads,
+                heap_copied_frame: b.copied_frame.clone(),
                 copied_in: AtomicU64::new(0),
                 _retained: plan._retained.clone(),
                 _extra: b.extra.clone(),
@@ -3281,6 +3291,7 @@ impl HostHeap {
             bounces: Arc::new(bounces),
             fresh,
             fresh_reads,
+            heap_copied_frame: b.copied_frame.clone(),
             copied_in: AtomicU64::new(0),
             _retained: Arc::new(retained),
             _extra: Vec::new(),
@@ -5548,6 +5559,19 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Clean up `addr_b` too.
         crate::watch::title_memory_remapped(addr_b as usize, 64 << 10);
         assert!(!crate::resource::has_placed_texture(addr_b, &desc));
+    }
+
+    #[test]
+    fn constant_refresh_epoch_is_per_heap_and_shared_across_plan_versions() {
+        let a = Bindless::default();
+        let b = Bindless::default();
+        let a_next_plan = a.copied_frame.clone();
+        assert!(claim_heap_frame(&a.copied_frame, 1));
+        assert!(claim_heap_frame(&b.copied_frame, 1), "unrelated heap also refreshes");
+        assert!(!claim_heap_frame(&a_next_plan, 1), "same heap already refreshed");
+        assert!(claim_heap_frame(&a_next_plan, 2));
+        assert!(claim_heap_frame(&b.copied_frame, 2));
+        assert!(!claim_heap_frame(&a.copied_frame, 2));
     }
 
     #[test]
