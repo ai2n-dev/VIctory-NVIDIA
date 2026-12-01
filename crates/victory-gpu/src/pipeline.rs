@@ -160,8 +160,15 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// Every container seen, by full content hash. Unrelated shader creation
+/// threads must not serialize behind scans of large, unrelated containers.
+const SHADER_SHARDS: usize = 64;
+type ShaderShard = Mutex<HashMap<[u8; 32], Arc<Shader>>>;
+static SHADERS: OnceLock<[ShaderShard; SHADER_SHARDS]> = OnceLock::new();
+
+fn shader_shard(key: &[u8; 32]) -> usize {
+    usize::from(key[0]) & (SHADER_SHARDS - 1)
+}
 
 /// `VICTORY_SHADER_SWAP=<folder>`: a container whose hash (16 digits, as
 /// logged) names a file `<hash>.dxbc` there is replaced by that file's
@@ -197,12 +204,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         Some(other) => (other, blake3::hash(other)),
         None => (bytes, full),
     };
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            Arc::new(Shader {
+    let shard = &SHADERS.get_or_init(|| std::array::from_fn(|_| Mutex::default()))
+        [shader_shard(full.as_bytes())];
+    if let Some(shader) = shard.lock().unwrap_or_else(|e| e.into_inner())
+        .get(full.as_bytes()).cloned()
+    {
+        return shader;
+    }
+    // Construct outside the lock, including all container scans. A racing
+    // insertion wins below: only the interned Arc leaves this function.
+    let candidate = Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
@@ -224,8 +235,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                     .any(|w| w == crate::ambient::REFLECTED),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
-            })
-        })
+    });
+    shard.lock().unwrap_or_else(|e| e.into_inner())
+        .entry(*full.as_bytes())
+        .or_insert(candidate)
         .clone()
 }
 
@@ -900,6 +913,23 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shader_interner_returns_one_arc_under_concurrent_creation() {
+        use std::sync::{Arc, Barrier};
+        let barrier = Arc::new(Barrier::new(8));
+        let threads: Vec<_> = (0..8).map(|_| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                super::shader("compute", b"concurrent synthetic shader interner test")
+            })
+        }).collect();
+        let shaders: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(shaders.iter().all(|s| Arc::ptr_eq(&shaders[0], s)));
+        let other = super::shader("compute", b"distinct synthetic shader interner test");
+        assert!(!Arc::ptr_eq(&shaders[0], &other));
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
