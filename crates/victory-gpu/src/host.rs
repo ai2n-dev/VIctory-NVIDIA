@@ -1892,6 +1892,21 @@ mod tests {
         assert!(crate::memstat::RETIRED_COUNT.load(Ordering::Relaxed) > before_count);
         assert!(crate::memstat::RETIRED_BYTES.load(Ordering::Relaxed) >= before_bytes + 4096);
     }
+
+    #[test]
+    fn clamp_chunk_sizing_uses_56k_pool_with_256k_fallback() {
+        assert_eq!(super::clamp_chunk_size(64, true), Some((super::CLAMP_POOL_CHUNK, true)));
+        assert_eq!(
+            super::clamp_chunk_size(super::CLAMP_POOL_CHUNK, true),
+            Some((super::CLAMP_POOL_CHUNK, true))
+        );
+        assert_eq!(
+            super::clamp_chunk_size(super::CLAMP_POOL_CHUNK + 16, true),
+            Some((super::CLAMP_LEGACY_CHUNK, false))
+        );
+        assert_eq!(super::clamp_chunk_size(64, false), Some((super::CLAMP_LEGACY_CHUNK, false)));
+        assert_eq!(super::clamp_chunk_size(super::CLAMP_LEGACY_CHUNK + 16, true), None);
+    }
 }
 
 /// A host command list and its allocator, always used together.
@@ -1961,12 +1976,13 @@ pub(crate) fn warn_depth_bounds() {
 }
 
 /// A list's buffers for hoisted clamped indirect arguments with their
-/// states, how many are in use since the reset, the bytes taken of the last
-/// of those, whether the list has the barrier that precedes the clamps, and
-/// whether it has the clamps' root signature, pipeline and budget bound.
+/// states and capacities, how many are in use since the reset, the bytes taken
+/// of the last of those, whether the list has the barrier that precedes the
+/// clamps, and whether it has the clamps' root signature, pipeline and budget
+/// bound.
 #[derive(Default)]
 struct ClampChunks {
-    all: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    all: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES, u64)>,
     used: usize,
     at: u64,
     barrier: bool,
@@ -1994,6 +2010,35 @@ fn trim_indirect_scratch() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_SMALL_TRIM").is_some_and(|v| v == "1"))
 }
 
+/// Pooled 56 KiB clamp chunk size (avoids D3D12 64 KiB -> 256 KiB committed
+/// alignment waste; credits: caiocpl/victory-low-end, VIctory-NVIDIA e6bda107e).
+const CLAMP_POOL_CHUNK: u64 = 56 << 10;
+const CLAMP_LEGACY_CHUNK: u64 = 256 << 10;
+const CLAMP_SPARES_MOST: usize = 1024;
+
+struct SpareClamp(ID3D12Resource, D3D12_RESOURCE_STATES);
+
+// SAFETY: D3D12 committed buffers on a single host device are free-threaded;
+// buffers only enter CLAMP_SPARES after wait_for_last_submission / allocator Reset.
+unsafe impl Send for SpareClamp {}
+
+static CLAMP_SPARES: Mutex<Vec<SpareClamp>> = Mutex::new(Vec::new());
+
+fn clamp_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_CLAMP_POOL").is_some_and(|v| v == "0"))
+}
+
+fn clamp_chunk_size(bytes: u64, pooled: bool) -> Option<(u64, bool)> {
+    if bytes > CLAMP_LEGACY_CHUNK {
+        return None;
+    }
+    if pooled && bytes <= CLAMP_POOL_CHUNK {
+        Some((CLAMP_POOL_CHUNK, true))
+    } else {
+        Some((CLAMP_LEGACY_CHUNK, false))
+    }
+}
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
 const PRELUDE_IDLE_LIMIT: usize = 128;
@@ -2038,6 +2083,7 @@ const STAMPS: u32 = 16384;
 impl Drop for HostList {
     fn drop(&mut self) {
         self.wait_for_last_submission();
+        self.give_clamp_buffers();
         crate::cardmeter::release(&self.list);
         crate::memstat::sub(&crate::memstat::LISTS, 1);
         self.release_kept();
@@ -3586,7 +3632,9 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.work.store(0, Ordering::Relaxed);
         self.writes.store(0, Ordering::Relaxed);
-        {
+        if clamp_pool() {
+            self.give_clamp_buffers();
+        } else {
             let mut chunks = self.clamp_chunks.lock().unwrap_or_else(|e| e.into_inner());
             chunks.used = 0;
             chunks.at = 0;
@@ -4025,26 +4073,80 @@ impl HostList {
         self.writes.load(Ordering::Relaxed)
     }
 
+    /// Returns idle pooled clamp buffers (56 KiB) to [`CLAMP_SPARES`] after
+    /// the list has finished executing.
+    fn give_clamp_buffers(&self) {
+        let mut returned = Vec::new();
+        {
+            let mut chunks = self.clamp_chunks.lock().unwrap_or_else(|e| e.into_inner());
+            chunks.used = 0;
+            chunks.at = 0;
+            chunks.barrier = false;
+            chunks.bound = false;
+            if clamp_pool() {
+                let mut i = 0;
+                while i < chunks.all.len() {
+                    if chunks.all[i].2 == CLAMP_POOL_CHUNK {
+                        let (buf, state, _) = chunks.all.swap_remove(i);
+                        returned.push(SpareClamp(buf, state));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        if returned.is_empty() {
+            return;
+        }
+        let mut spares = CLAMP_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        let room = CLAMP_SPARES_MOST.saturating_sub(spares.len());
+        let overflow = returned.split_off(room.min(returned.len()));
+        spares.extend(returned);
+        drop(spares);
+        drop(overflow);
+    }
+
     /// Room for `bytes` of clamped indirect arguments in this list's
     /// buffers, writable by shaders from here on in the list: the buffer and
     /// the offset. None for more than a buffer holds.
     pub(crate) fn clamp_room(&self, bytes: u64) -> Option<(ID3D12Resource, u64)> {
-        const CHUNK: u64 = 256 << 10;
         let bytes = bytes.next_multiple_of(16);
-        if bytes > CHUNK {
-            return None;
-        }
+        let pooled_enabled = clamp_pool();
+        let (chunk_size, from_pool) = clamp_chunk_size(bytes, pooled_enabled)?;
         let mut chunks = self.clamp_chunks.lock().unwrap_or_else(|e| e.into_inner());
-        if chunks.used > 0 && chunks.at + bytes <= CHUNK {
-            let at = chunks.at;
-            chunks.at += bytes;
-            return Some((chunks.all[chunks.used - 1].0.clone(), at));
+        if chunks.used > 0 {
+            let cap = chunks.all[chunks.used - 1].2;
+            if chunks.at + bytes <= cap {
+                let at = chunks.at;
+                chunks.at += bytes;
+                return Some((chunks.all[chunks.used - 1].0.clone(), at));
+            }
         }
         // The next buffer, writable.
         if chunks.used == chunks.all.len() {
-            let buffer = host()?.uav_buffer(CHUNK)?;
+            let entry = if from_pool {
+                let spare = {
+                    let mut spares = CLAMP_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+                    spares.pop()
+                };
+                if let Some(SpareClamp(buffer, state)) = spare {
+                    (buffer, state, CLAMP_POOL_CHUNK)
+                } else {
+                    let buffer = host()?.uav_buffer(CLAMP_POOL_CHUNK)?;
+                    name(&buffer, || "hoisted indirect arguments (56K)".to_string());
+                    (buffer, D3D12_RESOURCE_STATE_COMMON, CLAMP_POOL_CHUNK)
+                }
+            } else {
+                let buffer = host()?.uav_buffer(chunk_size)?;
+                name(&buffer, || "hoisted indirect arguments".to_string());
+                (buffer, D3D12_RESOURCE_STATE_COMMON, chunk_size)
+            };
+            chunks.all.push(entry);
+        } else if chunks.all[chunks.used].2 < bytes {
+            let buffer = host()?.uav_buffer(chunk_size)?;
             name(&buffer, || "hoisted indirect arguments".to_string());
-            chunks.all.push((buffer, D3D12_RESOURCE_STATE_COMMON));
+            let slot = chunks.used;
+            chunks.all[slot] = (buffer, D3D12_RESOURCE_STATE_COMMON, chunk_size);
         }
         let i = chunks.used;
         chunks.used += 1;
@@ -4058,7 +4160,7 @@ impl HostList {
                 ..Default::default()
             });
         }
-        let (buffer, state) = &mut chunks.all[i];
+        let (buffer, state, _) = &mut chunks.all[i];
         if *state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
             barriers.push(transition(buffer, *state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             *state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -4086,8 +4188,8 @@ impl HostList {
         let used = chunks.used;
         let barriers: Vec<_> = chunks.all[..used]
             .iter_mut()
-            .filter(|(_, state)| *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-            .map(|(buffer, state)| {
+            .filter(|(_, state, _)| *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            .map(|(buffer, state, _)| {
                 *state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
                 transition(
                     buffer,
