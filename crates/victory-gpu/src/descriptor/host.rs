@@ -26,6 +26,52 @@ pub(crate) type CopyRange = (Arc<crate::shadow::Shadow>, usize, usize);
 struct DynamicBits {
     words: Vec<u64>,
     len: usize,
+    /// Hierarchical free-run summaries. Leaves cover 256 physical slots;
+    /// internal nodes compose their children's exact prefix/suffix/max.
+    tree: Vec<FreeSpan>,
+    leaves: usize,
+}
+
+const RUN_BLOCK: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+struct FreeSpan {
+    len: usize,
+    prefix: usize,
+    suffix: usize,
+    best: usize,
+}
+
+impl FreeSpan {
+    fn word(taken: u64) -> Self {
+        let free = !taken;
+        let mut rest = free;
+        let mut best = 0;
+        while rest != 0 {
+            rest >>= rest.trailing_zeros();
+            let n = rest.trailing_ones();
+            best = best.max(n as usize);
+            if n == 64 {
+                break;
+            }
+            rest >>= n;
+        }
+        Self {
+            len: 64,
+            prefix: free.trailing_ones() as usize,
+            suffix: free.leading_ones() as usize,
+            best,
+        }
+    }
+
+    fn join(a: Self, b: Self) -> Self {
+        Self {
+            len: a.len + b.len,
+            prefix: if a.prefix == a.len { a.len + b.prefix } else { a.prefix },
+            suffix: if b.suffix == b.len { b.len + a.suffix } else { b.suffix },
+            best: a.best.max(b.best).max(a.suffix + b.prefix),
+        }
+    }
 }
 
 impl DynamicBits {
@@ -35,7 +81,93 @@ impl DynamicBits {
         if tail != 0 {
             *words.last_mut().expect("non-empty when tail != 0") = !0u64 << tail;
         }
-        Self { words, len }
+        let leaves = len.div_ceil(RUN_BLOCK).max(1).next_power_of_two();
+        let mut this = Self { words, len, tree: vec![FreeSpan::default(); leaves * 2], leaves };
+        for at in 0..leaves {
+            this.tree[leaves + at] = this.block(at);
+        }
+        for at in (1..leaves).rev() {
+            this.tree[at] = FreeSpan::join(this.tree[at * 2], this.tree[at * 2 + 1]);
+        }
+        this
+    }
+
+    fn block(&self, at: usize) -> FreeSpan {
+        let mut span = FreeSpan::default();
+        for word in at * 4..at * 4 + 4 {
+            span = FreeSpan::join(span, FreeSpan::word(self.words.get(word).copied().unwrap_or(u64::MAX)));
+        }
+        span
+    }
+
+    /// Refresh each affected block and each ancestor once after a mutation.
+    fn update_index(&mut self, first: usize, end: usize) {
+        if first >= end {
+            return;
+        }
+        let mut lo = self.leaves + first / RUN_BLOCK;
+        let mut hi = self.leaves + (end - 1) / RUN_BLOCK;
+        for at in lo..=hi {
+            self.tree[at] = self.block(at - self.leaves);
+        }
+        while lo > 1 {
+            lo /= 2;
+            hi /= 2;
+            for at in lo..=hi {
+                self.tree[at] = FreeSpan::join(self.tree[at * 2], self.tree[at * 2 + 1]);
+            }
+        }
+    }
+
+    /// Exact first fit, with subtree rejection instead of a full bitmap walk.
+    /// Carry is the free suffix of the already visited portion of the query.
+    fn indexed_run_in(&self, start: usize, end: usize, n: usize) -> Option<usize> {
+        self.indexed_run_counted(start, end, n).0
+    }
+
+    fn indexed_run_counted(&self, start: usize, end: usize, n: usize) -> (Option<usize>, usize) {
+        let end = end.min(self.len);
+        if n == 0 || end.saturating_sub(start) < n || self.tree[1].best < n {
+            return (None, 0);
+        }
+        let mut query = RunQuery { start, end, n, carry: 0, visits: 0 };
+        let found = self.search_node(1, 0, self.leaves * RUN_BLOCK, &mut query);
+        (found, query.visits)
+    }
+
+    fn search_node(&self, node: usize, lo: usize, hi: usize, q: &mut RunQuery) -> Option<usize> {
+        if hi <= q.start || lo >= q.end {
+            return None;
+        }
+        q.visits += 1;
+        let span = self.tree[node];
+        if q.start <= lo && hi <= q.end {
+            if q.carry + span.prefix >= q.n {
+                return Some(lo - q.carry);
+            }
+            if span.best < q.n {
+                q.carry = if span.prefix == span.len { q.carry + span.len } else { span.suffix };
+                return None;
+            }
+        }
+        if node >= self.leaves {
+            // Partial leaves and the one containing the first fit. At most
+            // 256 slots per leaf; no range can include physical padding.
+            for at in lo.max(q.start)..hi.min(q.end) {
+                if self.words[at / 64] & (1u64 << (at % 64)) == 0 {
+                    q.carry += 1;
+                    if q.carry == q.n {
+                        return Some(at + 1 - q.n);
+                    }
+                } else {
+                    q.carry = 0;
+                }
+            }
+            return None;
+        }
+        let mid = lo + (hi - lo) / 2;
+        self.search_node(node * 2, lo, mid, q)
+            .or_else(|| self.search_node(node * 2 + 1, mid, hi, q))
     }
 
     /// First contiguous run of `n` free (`0`) bits inside `[start, end)`.
@@ -112,6 +244,7 @@ impl DynamicBits {
             self.words[w_idx] |= mask;
             idx += take;
         }
+        self.update_index(first, end);
     }
 
     /// Clears `[first, end)` (clamped to `self.len`) and returns how many bits
@@ -130,8 +263,17 @@ impl DynamicBits {
             self.words[w_idx] = prev & !mask;
             idx += take;
         }
+        self.update_index(first, end);
         cleared
     }
+}
+
+struct RunQuery {
+    start: usize,
+    end: usize,
+    n: usize,
+    carry: usize,
+    visits: usize,
 }
 
 static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
@@ -1156,28 +1298,16 @@ impl HostHeap {
         if n >= *no_run {
             return None;
         }
-        // A bounded probe at the cursor remains cheap even after a
-        // different heap has exhausted the full-walk failure budget.
-        // Its result is always the first run in the usual search order.
+        // Near hits retain the original fast path. The indexed fallback
+        // proves absence of a run, so no global per-frame failure budget is
+        // needed (it previously refused valid tables in unrelated heaps).
         let first = if let Some(first) = free_dynamic_near_cursor(taken, *next as usize, n) {
             first
         } else {
-            // Releases come all the time and each allows a search again:
-            // no more than a few failed full walks a frame.
-            static FAILED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-            const WALKS: u64 = 8;
-            let frame = crate::queue::presented();
-            if FAILED[0].swap(frame, Ordering::Relaxed) != frame {
-                FAILED[1].store(0, Ordering::Relaxed);
-            }
-            if FAILED[1].load(Ordering::Relaxed) >= WALKS {
-                return None;
-            }
             let Some(first) = free_dynamic_run(taken, *next as usize, n) else {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(n, spare, "no free dynamic descriptor slots: a table is not made"));
                 *no_run = n;
-                FAILED[1].fetch_add(1, Ordering::Relaxed);
                 return None;
             };
             first
@@ -3538,8 +3668,8 @@ fn free_dynamic_run(taken: &DynamicBits, cursor: usize, n: usize) -> Option<usiz
     }
     let second_end = cursor.saturating_add(n - 1).min(end);
     taken
-        .find_run_in(cursor, end, n)
-        .or_else(|| taken.find_run_in(0, second_end, n))
+        .indexed_run_in(cursor, end, n)
+        .or_else(|| taken.indexed_run_in(0, second_end, n))
 }
 
 #[cfg(test)]
@@ -3926,6 +4056,51 @@ void main() {
                     });
                     assert_eq!(free_dynamic_run(&bits, at, count), expected);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_search_handles_fragmentation_at_nvidia_scale() {
+        let len = 393216;
+        let mut bits = DynamicBits::new(len);
+        bits.set_range(0, len);
+        for at in (0..len).step_by(128) {
+            bits.clear_range(at, at + 32);
+        }
+        // All small gaps are rejected by the root summary.
+        assert_eq!(bits.indexed_run_counted(0, len, 64), (None, 0));
+        let hole = len - 512;
+        bits.clear_range(hole, hole + 100);
+        let (result, visits) = bits.indexed_run_counted(0, len, 64);
+        assert_eq!(result, bits.find_run_in(0, len, 64));
+        assert_eq!(result, Some(hole));
+        assert!(visits < 64, "indexed search visited {visits} nodes");
+        bits.set_range(hole, 100);
+        assert_eq!(bits.indexed_run_counted(0, len, 64), (None, 0));
+    }
+
+    #[test]
+    fn indexed_search_matches_old_scan_on_fragmented_heap() {
+        let len = 8193;
+        let mut bits = DynamicBits::new(len);
+        let mut seed = 0x12345678u32;
+        for _ in 0..3000 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let at = seed as usize % len;
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let count = ((seed >> 12) as usize % 513 + 1).min(len - at);
+            if seed & 8 == 0 {
+                bits.set_range(at, count);
+            } else {
+                bits.clear_range(at, at + count);
+            }
+            for n in [1, 7, 31, 64, 257, 513] {
+                let end = at.saturating_add(4097).min(len);
+                assert_eq!(bits.indexed_run_in(at, end, n), bits.find_run_in(at, end, n));
+                let wrap_end = at.saturating_add(n - 1).min(len);
+                assert_eq!(free_dynamic_run(&bits, at, n),
+                    bits.find_run_in(at, len, n).or_else(|| bits.find_run_in(0, wrap_end, n)));
             }
         }
     }
