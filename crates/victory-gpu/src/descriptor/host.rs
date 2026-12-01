@@ -1361,6 +1361,18 @@ impl HostHeap {
         self.keep_owner(index, resource, tex);
     }
 
+    /// Whether rewritten identical `kept` / `kept_textures` entries drop their
+    /// duplicate handle inline instead of pushing into `RETIRED`
+    /// (credits: ProjectLeonida/mandy `VICTORY_RETIRE_LEAN`, default on; `=0` off).
+    fn retire_lean() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            !std::env::var_os("VICTORY_RETIRE_LEAN").is_some_and(|v| v == "0")
+                && !(cfg!(feature = "diagnostics")
+                    && std::env::var_os("VICTORY_KEEP_RETIRED").is_some())
+        })
+    }
+
     fn keep_owner(
         &self,
         index: u32,
@@ -1368,23 +1380,39 @@ impl HostHeap {
         texture: Option<Arc<crate::resource::HostTexture>>,
     ) {
         // A running submission may still read the old resource through
-        // this slot; it is retired outside the lock.
-        let old = {
+        // this slot; different resources are retired outside the lock, while
+        // rewriting the exact same object only drops the duplicate reference.
+        let lean = Self::retire_lean();
+        let res_raw = resource.as_ref().map(windows::core::Interface::as_raw);
+        let (old, same_res) = {
             let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-            kept.get_mut(index as usize)
-                .and_then(|slot| std::mem::replace(slot, resource))
+            let old = kept
+                .get_mut(index as usize)
+                .and_then(|slot| std::mem::replace(slot, resource));
+            let same = lean
+                && res_raw.is_some()
+                && old.as_ref().map(windows::core::Interface::as_raw) == res_raw;
+            (old, same)
         };
-        let old_tex = {
+        let (old_tex, same_tex) = {
             let mut texs = self.kept_textures.lock().unwrap_or_else(|e| e.into_inner());
             match texture {
-                Some(t) => texs.insert(index, t),
-                None => texs.remove(&index),
+                Some(t) => {
+                    let same = lean
+                        && texs.get(&index).is_some_and(|prev| std::sync::Arc::ptr_eq(prev, &t));
+                    (texs.insert(index, t), same)
+                }
+                None => (texs.remove(&index), false),
             }
         };
-        if let Some(old) = old {
+        if same_res {
+            drop(old);
+        } else if let Some(old) = old {
             crate::host::retire_resource(old);
         }
-        if let Some(old_tex) = old_tex {
+        if same_tex {
+            drop(old_tex);
+        } else if let Some(old_tex) = old_tex {
             crate::host::retire(old_tex);
         }
     }

@@ -403,8 +403,8 @@ fn waits_for_time_only(r: &Retired, finished: u64, frame: u64, keep_time: std::t
 
 /// Percent of the video memory budget from which retired objects stop
 /// waiting for [`KEEP_TIME`] (the host already keeps uploads out of video memory
-/// above 85 %).
-const PRESSURE_PERCENT: u64 = 90;
+/// above 82 %; lowered threshold for 12 GB GPUs).
+const PRESSURE_PERCENT: u64 = 82;
 
 /// Whether video memory is used up to [`PRESSURE_PERCENT`] of its budget, asked of
 /// the driver at most every 200 ms.
