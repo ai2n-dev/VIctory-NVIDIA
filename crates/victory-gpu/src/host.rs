@@ -1818,6 +1818,22 @@ mod tests {
     }
 
     #[test]
+    fn indirect_scratch_small_allocation_preserves_requested_capacity() {
+        for size in [0, 16, 4096, 65280, 65281, 65536, 65537, 100000, 262144] {
+            let legacy = indirect_scratch_capacity(0, size, false);
+            assert_eq!(legacy, size.max(65536).next_multiple_of(65536));
+            let trimmed = indirect_scratch_capacity(0, size, true);
+            assert!(trimmed >= size);
+            assert!(trimmed <= legacy);
+            assert_eq!(trimmed % 256, 0);
+        }
+        assert_eq!(indirect_scratch_capacity(0, 65280, true), 65280);
+        assert_eq!(indirect_scratch_capacity(0, 65281, true), 65536);
+        assert_eq!(indirect_scratch_capacity(65280, 65536, true), 131072);
+        assert_eq!(indirect_scratch_capacity(65536, 100000, false), 131072);
+    }
+
+    #[test]
     fn reaper_backpressure_returns_ownership_without_waiting_or_leaking() {
         use std::sync::atomic::AtomicUsize;
         use std::sync::Arc;
@@ -1955,6 +1971,27 @@ struct ClampChunks {
     at: u64,
     barrier: bool,
     bound: bool,
+}
+
+/// Small indirect buffers can cost more than their requested size on some
+/// drivers. Keep the 64 KiB baseline unless explicitly testing the smaller
+/// allocation. Adapted from caiocpl/victory-low-end 738b5f9c (GPL-3.0).
+fn indirect_scratch_min(trim: bool) -> u64 {
+    if trim { (64 << 10) - 256 } else { 64 << 10 }
+}
+
+fn indirect_scratch_capacity(previous: u64, needed: u64, trim: bool) -> u64 {
+    let minimum = indirect_scratch_min(trim);
+    if previous == 0 && needed <= minimum {
+        minimum
+    } else {
+        previous.saturating_mul(2).max(needed).max(minimum).next_multiple_of(64 << 10)
+    }
+}
+
+fn trim_indirect_scratch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_SMALL_TRIM").is_some_and(|v| v == "1"))
 }
 
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
@@ -4266,7 +4303,8 @@ impl HostList {
     /// list. Smaller buffers replaced mid-list stay alive until
     /// [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
-        let needed = size.max(64 << 10);
+        let trim = trim_indirect_scratch();
+        let needed = size.max(indirect_scratch_min(trim));
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((buffer, cap)) = &*slot
             && *cap >= needed
@@ -4274,10 +4312,7 @@ impl HostList {
             return Some(buffer.clone());
         }
         let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
+        let alloc = indirect_scratch_capacity(prev, needed, trim);
         let buffer = host()?.uav_buffer(alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
