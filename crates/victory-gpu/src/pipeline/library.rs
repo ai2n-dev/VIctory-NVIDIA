@@ -468,6 +468,37 @@ fn save_guard<T>(lock: &Mutex<T>, now: bool) -> Option<std::sync::MutexGuard<'_,
     }
 }
 
+/// Coalesced periodic maintenance, off the compiler workers. The one-slot
+/// channel never grows with the number of PSOs. A final save(true) still
+/// uses the existing LAST mutex to serialize with an in-progress save.
+/// This does not relax D3D12 library synchronization.
+pub(crate) fn request_save() {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    static REQUEST: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
+    let Some(sender) = REQUEST.get_or_init(|| {
+        let (tx, rx) = sync_channel::<()>(1);
+        match std::thread::Builder::new().name("victory-pipeline-cache".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                save(false);
+            }
+        }) {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                tracing::warn!(error = %e, "no pipeline cache maintenance worker");
+                None
+            }
+        }
+    }) else {
+        // Preserve cache publication if a maintenance thread cannot start.
+        save(false);
+        return;
+    };
+    match sender.try_send(()) {
+        Ok(()) | Err(std::sync::mpsc::TrySendError::Full(())) => {}
+        Err(std::sync::mpsc::TrySendError::Disconnected(())) => save(false),
+    }
+}
+
 /// Writes only the dirty cache components. Early-use records can change
 /// without a new host PSO (including on hosts without pipeline libraries).
 pub(crate) fn save(now: bool) {
