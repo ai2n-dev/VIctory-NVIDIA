@@ -1,4 +1,4 @@
-name: Import pinned comparison sources
+name: Refresh pinned comparison sources
 on:
   push:
     branches: [cto/import-comparison]
@@ -12,7 +12,7 @@ concurrency:
 jobs:
   import:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -31,34 +31,63 @@ jobs:
             ref="refs/heads/dev/$name"
             echo "::group::$name"
             existing="$(git -c http.extraHeader="AUTHORIZATION: basic $auth" ls-remote "$target" "$ref")"
-            if [[ -n "$existing" ]]; then
-              if [[ "${existing%%$'\t'*}" == "$sha" ]]; then
-                echo "Already imported: $sha"
-              else
-                echo "::error::Existing branch has a different head; no overwrite: $name"
-                failed=1
-              fi
+            old="${existing%%$'\t'*}"
+            if [[ "$old" == "$sha" ]]; then
+              echo "Already current: $sha"
+              echo "$name: current $sha" >> "$GITHUB_STEP_SUMMARY"
               echo "::endgroup::"
               continue
             fi
-            if git fetch --no-tags "https://github.com/$repo.git" "$sha" &&
-               [[ "$(git rev-parse FETCH_HEAD)" == "$sha" ]] &&
-               git -c http.extraHeader="AUTHORIZATION: basic $auth" push "$target" "$sha:$ref"; then
-              git -c http.extraHeader="AUTHORIZATION: basic $auth" ls-remote "$target" "$ref"
+            if ! git fetch --no-tags "https://github.com/$repo.git" "$sha" ||
+               [[ "$(git rev-parse FETCH_HEAD)" != "$sha" ]]; then
+              echo "::error::Verified upstream fetch failed: $name"
+              echo "$name: fetch failed" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+              echo "::endgroup::"
+              continue
+            fi
+            if [[ -n "$old" ]]; then
+              if ! git -c http.extraHeader="AUTHORIZATION: basic $auth" fetch --no-tags "$target" "$ref" ||
+                 [[ "$(git rev-parse FETCH_HEAD)" != "$old" ]]; then
+                echo "::error::Branch changed during preflight: $name"
+                failed=1
+                echo "::endgroup::"
+                continue
+              fi
+              if ! git merge-base --is-ancestor "$old" "$sha"; then
+                echo "::warning::Independent history; preserving existing branch: $name"
+                ref="refs/heads/dev/$name-current"
+              fi
+            fi
+            # Ordinary push only: concurrent changes or non-fast-forward
+            # updates are rejected. Never run or check out donor code.
+            if git -c http.extraHeader="AUTHORIZATION: basic $auth" push "$target" "$sha:$ref"; then
+              published="$(git -c http.extraHeader="AUTHORIZATION: basic $auth" ls-remote "$target" "$ref")"
+              if [[ "${published%%$'\t'*}" == "$sha" ]]; then
+                echo "$ref: verified $sha" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "::error::Readback mismatch: $name"
+                failed=1
+              fi
             else
-              echo "::error::Import failed: $name"
+              echo "::error::Push rejected: $name"
+              echo "$name: push rejected" >> "$GITHUB_STEP_SUMMARY"
               failed=1
             fi
             echo "::endgroup::"
           done <<'PINNED'
           broadside-rt Kemerd/Broadside-RT 3c6961ebd1cf1f1f2685e250b47400de5e8b7fea
-          moisesvi moisessalescarvalho123456-create/MoisesVI 67b57151904d4df79ca11e6847242e6096afb7df
-          anyxboxx LooperSalty/AnyXboxX 66b92fbe48c82ecbb334eba19c872f0c538ff1fb
-          victory-lap ReZOnGithub/VIctory-lap 80a18ab224cce84f2d59054f80508f11e0117810
-          cool-fox DoubleGhosty/cool_fox 4ad7ecca71d35b8b6e6d096e6a7e9813aa69e7ae
-          vice-tay TaynanGT/Vice-Tay fe7c6e52198f2070805ffafc4e55a7163291bad0
-          kelvaroq stellarr-studio/kelvaroq 6fdf85a5f99d09cf4eb9e5ac6e9fe2f41e178817
-          dexnom DexNom/VIctory 4ad869278a348826516e9c3255ff3fd5a947c7c7
-          mandy bolado-dev/mandy-port b60310b06323a7630585d11a8d8836a5607b7908
+          moisesvi moisessalescarvalho123456-create/MoisesVI 327032910eec8065fa1785bb2a459a1ca2d12e18
+          victory-lap ReZOnGithub/VIctory-lap f112dd02d7cb3bf1fa0aa1453f59840d56924437
+          cool-fox DoubleGhosty/cool_fox 821654fe9a9910566723e0834306977af91c2469
+          kelvaroq stellarr-studio/kelvaroq dfc39e1aac7dfd9bbacfecf363ac610af5815380
+          mandy ProjectLeonida/mandy 516c9eaabfd9134ef971a9446d6b9fae715e1231
+          bebrik-hybrid Bebrik229/VIctory-NVIDIA-Hybrid a6d4abe71545c7b232a157934a451ba28a2b6a89
+          foxhound readmet3xt-lab/foxhound 7dbcdcb1db820785b7134db9a33a34c2c6a9b64d
+          revictory ReTerryDavis/ReVIctory 925ac0a32f6a05c31373a2843bc555f57afba4f7
+          minivi Androtim/MiniVI d18d629106df1665740180571e7b8146d6787efc
+          leila tshadofr/Leila 9f22c1ab143fc49abb7dbb12741015423403ca4c
+          low-end caiocpl/victory-low-end 738b5f9cc39e2fb17dcf92494efc1ef430f03ba3
+          victory-xmem lobomfz/VIctory-xmem 07e9727677907d0e4e2d81aaa33a5bf6740c3bea
           PINNED
           exit "$failed"
