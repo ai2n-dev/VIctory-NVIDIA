@@ -89,5 +89,6 @@ jobs:
           leila tshadofr/Leila 9f22c1ab143fc49abb7dbb12741015423403ca4c
           low-end caiocpl/victory-low-end 738b5f9cc39e2fb17dcf92494efc1ef430f03ba3
           victory-xmem lobomfz/VIctory-xmem 07e9727677907d0e4e2d81aaa33a5bf6740c3bea
+          vael omonkeyz/Vael 312bc8fe23df80249b4befe8368a33c636a7b736
           PINNED
           exit "$failed"
